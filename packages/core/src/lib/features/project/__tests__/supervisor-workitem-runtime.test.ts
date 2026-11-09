@@ -187,6 +187,24 @@ describe('ProjectSupervisorWorkItemRuntime', () => {
     })] });
   });
 
+  it('routes a numbered reply to the corresponding candidate template', async () => {
+    const frozen = contract(['track-trends', 'deep-dive-analysis']);
+    const create = vi.fn(async () => ({ ok: true as const, receipt: receipt(run(frozen)) }));
+    const runtime = new ProjectSupervisorWorkItemRuntime({
+      contractCatalog: { listProject: async () => [{ contract: frozen }] },
+      contractPort: { verifyIntegrity: async () => ({ valid: true }) },
+      taskCreation: { create },
+      executionPort: { executeWorkItem: vi.fn(), inspect: vi.fn(), recover: vi.fn() },
+    });
+
+    await runtime.bind(input('1'));
+
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      taskTemplateId: 'track-trends',
+      objective: '1',
+    }));
+  });
+
   it('routes a natural-language objective to the uniquely matching approved template', async () => {
     const frozen = contract(['track-trends', 'deep-dive-analysis']);
     frozen.semanticContext.taskTemplates[0]!.objective = '浏览 GitHub Trending 并记录值得关注的项目';
@@ -250,6 +268,7 @@ describe('ProjectSupervisorWorkItemRuntime', () => {
 
   it.each([
     ['帮我看一下今天 GitHub Trending 有哪些值得关注的新项目', 'track-trends'],
+    ['看一下今天的热榜', 'track-trends'],
     ['梳理待看清单，推荐几个值得深入研究的候选', 'triage-watchlist'],
     ['深挖 xerj 的源码和整体架构', 'deep-dive-analysis'],
     ['识别这个项目的技术理念并建立概念标签', 'tag-philosophy'],

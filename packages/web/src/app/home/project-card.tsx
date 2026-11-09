@@ -158,7 +158,7 @@ export function ProjectCard({ project, onClick, onDelete, onSolutionDesign, onCo
         </div>
 
         {/* Action Buttons */}
-        {(onSolutionDesign || onCollaborate) && project.ontologySize > 0 && (
+        {(onSolutionDesign || onCollaborate) && (project.ontologySize > 0 || project.hasSolution) && (
           <div className="mt-4 pt-3 border-t border-white/10 space-y-2">
             {onCollaborate && project.hasSolution && (
               <button

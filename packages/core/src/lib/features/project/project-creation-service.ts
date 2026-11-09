@@ -674,7 +674,7 @@ export class ProjectCreationService {
     }
 
     return {
-      id: `ontology_${session.projectId}`,
+      id: `ontology-${session.projectId}`,
       name: session.data.name || '项目本体',
       schemaVersion: '1.0.0',
       version: '1.0.0',

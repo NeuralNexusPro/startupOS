@@ -5,12 +5,18 @@ import { addElectronForwarder } from '@originos/core/modules/collaboration-runti
 import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
 import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
 import { loadProjectSolutionTopologyProjection } from '@originos/core/lib/features/solution';
+import { createOntologyCrossPackageService } from './ontology-cross-package-ipc';
 
 // Dynamic import wrapper — collaboration-runtime is a heavy module
 let facade: typeof import('@originos/core/modules/collaboration-runtime/facade') | null = null;
 
 async function getFacade() {
   if (!facade) {
+    // The collaboration facade consumes the formal Supervisor WorkItem port
+    // registered by the project contract composition. Web routes perform this
+    // wiring at their route boundary; Desktop must do it before the first
+    // session is executed, otherwise every run is rejected as a design gap.
+    createOntologyCrossPackageService();
     facade = await import('@originos/core/modules/collaboration-runtime/facade');
   }
   return facade;
@@ -222,7 +228,7 @@ export class CollaborationService {
 
     ipcMain.handle(
       IPC_CHANNELS.COLLAB_SESSION_MESSAGE_POST,
-      async (_event, request: { sessionId: string; message: string; workerId?: string; llmConfig?: unknown; intent?: 'new_objective' | 'continue_previous' | 'hitl_response' }): Promise<IpcResponse<unknown>> => {
+      async (_event, request: { sessionId: string; message: string; workerId?: string; llmConfig?: unknown; intent?: 'auto' | 'new_objective' | 'continue_previous' | 'status_query' | 'hitl_response' }): Promise<IpcResponse<unknown>> => {
         try {
           if (!request.sessionId || !request.message) {
             return {

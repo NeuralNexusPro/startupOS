@@ -113,7 +113,7 @@ export async function sendCollaborationMessage(
   message: string,
   workerId?: string,
   llmConfig?: import('../../pi-agent/llm-config').RuntimeLLMConfig | null,
-  intent: CollaborationMessageIntent = workerId ? 'hitl_response' : 'new_objective',
+  intent: CollaborationMessageIntent = workerId ? 'hitl_response' : 'auto',
 ): Promise<IpcResponse<unknown>> {
   const normalizedLlmConfig = normalizeRuntimeLLMConfig(llmConfig);
 

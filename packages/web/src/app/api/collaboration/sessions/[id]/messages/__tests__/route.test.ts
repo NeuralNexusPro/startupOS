@@ -37,7 +37,7 @@ describe("POST /api/collaboration/sessions/[id]/messages — Story 9.31", () => 
       "请创建一个新项目",
       undefined,
       undefined,
-      "new_objective",
+      "auto",
     );
   });
 

@@ -18,7 +18,10 @@ import {
   type ProjectContractRuntimeHostCapabilities,
 } from '../contract-bound-runtime-composition';
 
-import type { WorkItemExecutionStage } from '../../../../modules/collaboration-runtime/facade';
+import {
+  collaborationArtifactPath,
+  type WorkItemExecutionStage,
+} from '../../../../modules/collaboration-runtime/facade';
 import type {
   VersionedContractVerifier,
   VersionedEvidenceSchema,
@@ -303,6 +306,13 @@ async function harness(frozen = contract()): Promise<Harness> {
         };
       },
       getOrCreateTaskRuntime: async () => ({
+        getSnapshot: () => ({
+          projection: {
+            taskId: 'task-1',
+            currentStep: 'step-1',
+            steps: [{ id: 'step-1', text: 'Execute contract', status: 'active' }],
+          },
+        }),
         recordVerifiedEvidence: async (input: { readonly requestId: string }) => {
           evidenceCalls.push(input.requestId);
           if (test.evidenceBehavior) {return test.evidenceBehavior(input.requestId);}
@@ -422,14 +432,12 @@ describe('contract-bound production recovery', () => {
     const test = await harness();
     const { composition, run } = await start(test);
     test.promptBehavior = async (request, content) => {
-      const filePath = path.join(
+      const filePath = collaborationArtifactPath(
         test.root,
-        'projects',
         request.projectId,
-        'collaboration-artifacts',
         request.runId,
         request.workItemId,
-        `${request.attemptId}.json`,
+        request.attemptId,
       );
       await fs.mkdir(path.dirname(filePath), { recursive: true });
       await fs.writeFile(filePath, JSON.stringify({
@@ -551,23 +559,24 @@ describe('contract-bound production recovery', () => {
       .filter(({ status }) => status === 'accepted')).toHaveLength(1);
   });
 
-  it('isolates concurrent WorkItems for the same Agent and aggregates Run completion', async () => {
-    const test = await harness(contract({ nodeIds: ['prepare-a', 'prepare-b'] }));
-    const { composition, run } = await start(test);
-    const [first] = await Promise.all(run.workItems.map((item, index) =>
+  it('isolates concurrent Runs for the same Agent and aggregates each Run completion', async () => {
+    const test = await harness();
+    const composition = test.composition();
+    const first = await start(test, composition);
+    const second = await start(test, composition);
+    const completed = await Promise.all([first.run, second.run].map((run, index) =>
       composition.executionPort.executeWorkItem({
         runId: run.runId,
-        workItemId: item.id,
+        workItemId: run.workItems[0]!.id,
         requestId: `parallel-${index}`,
         payloadHash: HASH,
       })
     ));
-    expect(first.workItems.find(({ id }) => id === run.workItems[0]!.id)?.status)
-      .toBe('completed');
-    expect((await composition.executionPort.inspect(run.runId)).terminalStatus)
-      .toBe('completed');
+    expect(completed.every(({ terminalStatus }) => terminalStatus === 'completed')).toBe(true);
     expect(new Set(test.executionKeys).size).toBe(2);
-    expect(test.executionKeys.every((key) => key.startsWith(`${run.runId}:`))).toBe(true);
+    expect(test.executionKeys.every((key) =>
+      key.startsWith(`${first.run.runId}:`) || key.startsWith(`${second.run.runId}:`)
+    )).toBe(true);
     expect(await new CanonicalOntologyStore(test.root).readFacts('project-1')).toHaveLength(2);
   });
 

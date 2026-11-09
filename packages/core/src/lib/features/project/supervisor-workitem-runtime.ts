@@ -85,6 +85,18 @@ function objectiveTerms(value: string): ReadonlySet<string> {
   return terms;
 }
 
+function objectiveSemanticTags(value: string): ReadonlySet<string> {
+  const normalized = normalizeObjective(value);
+  const tags = new Set<string>();
+  if (normalized.includes('githubtrending')
+    || normalized.includes('github热榜')
+    || normalized.includes('热榜')
+    || normalized.includes('趋势榜')) {
+    tags.add('github-trending');
+  }
+  return tags;
+}
+
 function longestCommonRun(left: string, right: string): number {
   if (!left || !right) return 0;
   let previous = new Array<number>(right.length + 1).fill(0);
@@ -117,11 +129,22 @@ function candidateScore(candidate: Candidate, objective: string): number {
   for (const term of objectiveTerms(objective)) {
     if (templateTerms.has(term)) overlap += term.length * term.length;
   }
+  const templateSemanticTags = objectiveSemanticTags(templateText);
+  for (const tag of objectiveSemanticTags(objective)) {
+    if (templateSemanticTags.has(tag)) overlap += 64;
+  }
   const commonRun = longestCommonRun(
     normalizeObjective(template.objective),
     normalizedObjective,
   );
   return overlap + commonRun * commonRun * 2;
+}
+
+function candidateIndexReply(objective: string, candidateCount: number): number | undefined {
+  const match = objective.trim().match(/^(?:选(?:择)?\s*)?(?:第\s*)?(\d+)\s*(?:项|号)?\s*[、.。)]?$/u);
+  if (!match) return undefined;
+  const index = Number(match[1]) - 1;
+  return Number.isInteger(index) && index >= 0 && index < candidateCount ? index : undefined;
 }
 
 function attemptPayloadHash(
@@ -370,6 +393,10 @@ export class ProjectSupervisorWorkItemRuntime implements SupervisorWorkItemRunti
       )] };
     }
     if (candidates.length === 1) return { ok: true, candidate: candidates[0]! };
+    const selectedIndex = candidateIndexReply(objective, candidates.length);
+    if (selectedIndex !== undefined) {
+      return { ok: true, candidate: candidates[selectedIndex]! };
+    }
     const normalized = normalizeObjective(objective);
     const exact = candidates.filter(({ template }) =>
       normalizeObjective(template.objective) === normalized);

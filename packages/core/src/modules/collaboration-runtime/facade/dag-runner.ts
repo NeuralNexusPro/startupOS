@@ -408,8 +408,14 @@ async function reportDesignGaps(
     id: `formal-design-gap-${Date.now()}`,
     sessionId,
     seq: 0,
-    type: 'SESSION_ERROR',
-    payload: { authority: 'collaboration-workitem-ledger', stage: 'binding', gaps },
+    type: 'SUPERVISOR_DECIDE',
+    payload: {
+      authority: 'collaboration-workitem-ledger',
+      decision: 'clarify_or_plan_before_binding',
+      reason: 'No approved execution contract can safely bind this free-form objective yet.',
+      stage: 'planning',
+      gaps,
+    },
     source: 'supervisor',
     timestamp: new Date().toISOString(),
   });
@@ -419,7 +425,7 @@ async function reportDesignGaps(
     seq: 0,
     type: 'ASSISTANT_MESSAGE',
     payload: {
-      content: `当前任务还不能安全执行：${gaps.map((item) => `${item.message} ${item.remediation}`).join('；')}`,
+      content: `我已接收这个目标，但尚不能把它安全映射到已发布的执行合同：${gaps.map((item) => `${item.message} ${item.remediation}`).join('；')}。请补充目标范围、期望交付物或选择适用方案；系统不会把这类规划问题显示为执行失败。`,
     },
     source: 'supervisor',
     timestamp: new Date().toISOString(),

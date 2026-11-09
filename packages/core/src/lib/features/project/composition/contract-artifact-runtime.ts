@@ -251,7 +251,7 @@ function buildWorkerPrompt(
         'Do not fabricate an outcome, actionId, or ontology output.',
       ]
     : [
-        'The final object MUST match: {"outcome":{"actionId":"<one bound action id>","inputFactRefs":[],"outputs":[{"factId":"<stable business fact id>","factTypeId":"<one expected output fact type id>","value":{"<business field>":"<actual value>"},"source":{"sourceType":"runtime","sourceId":"<work item id>"}}],"expectedRevision":0},"result":"success"}.',
+        'The final object MUST match: {"outcome":{"actionId":"<one bound action id>","inputFactRefs":[],"outputs":[{"factId":"<stable business fact id>","factTypeId":"<one expected output fact type id>","value":{"<business field>":"<actual value>"},"source":{"sourceType":"runtime","sourceId":"<work item id>"}}],"expectedRevision":0},"result":"success"}. The runtime deterministically reconciles inputFactRefs from the frozen ledger; do not invent fact versions.',
         'For a batch or list objective, return one outputs entry for every selected business record. Entries may share the same factTypeId, but each must have a distinct stable factId. Never collapse a requested batch into one sample record.',
         'Omit currentStateId when there is no state. Never return currentStateId:null.',
         'Each outputs entry is a canonical fact draft. Do not return factType wrappers, instanceIds, operation summaries, or placeholder values.',

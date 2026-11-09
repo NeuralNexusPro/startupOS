@@ -247,6 +247,79 @@ export class ArtifactOutcomeDrafts implements FrozenOutcomeDraftPort {
     this.store = new CanonicalOntologyStore(dataRoot);
   }
 
+  private async resolvedInputFactRefs(
+    input: Parameters<FrozenOutcomeDraftPort['resolve']>[0],
+  ): Promise<readonly CanonicalFactReference[]> {
+    const selected = new Map<string, { ref: CanonicalFactReference; revision: number }>();
+    const remember = (ref: CanonicalFactReference, revision: number): void => {
+      const key = [
+        ref.ontologyId,
+        ref.ontologyVersion,
+        ref.conceptId,
+        ref.factTypeId,
+        ref.factId,
+      ].join('\u0000');
+      const current = selected.get(key);
+      if (!current || revision > current.revision) selected.set(key, { ref, revision });
+    };
+    for (const raw of input.workItem.inputRefs) {
+      const exact = parseOntologyFactRef(raw);
+      if (exact) remember(exact, Number.MAX_SAFE_INTEGER);
+    }
+
+    const requiredTypeIds = new Set(input.workItem.inputRefs.filter((raw) =>
+      !raw.startsWith('artifact://') && parseOntologyFactRef(raw) === null));
+    if (requiredTypeIds.size === 0) {
+      return [...selected.values()].map(({ ref }) => ref);
+    }
+
+    const upstreamFactKeys = new Set<string>();
+    const upstreamFactTypeIds = new Set<string>();
+    for (const dependencyId of input.workItem.dependsOn) {
+      const dependency = input.run.workItems.find(({ id }) => id === dependencyId);
+      for (const artifactRef of dependency?.attempts.at(-1)?.workerReceipt?.outputRefs ?? []) {
+        if (!artifactRef.startsWith('artifact://')) continue;
+        const raw = await fs.readFile(parseArtifactRef(this.dataRoot, artifactRef), 'utf8');
+        const envelope = JSON.parse(raw) as ContractArtifactEnvelope;
+        const result = extractJsonObject(envelope.content);
+        const outcome = result['outcome'];
+        if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) continue;
+        const outputs = (outcome as Record<string, unknown>)['outputs'];
+        if (!Array.isArray(outputs)) continue;
+        for (const output of outputs) {
+          if (!output || typeof output !== 'object' || Array.isArray(output)) continue;
+          const record = output as Record<string, unknown>;
+          if (typeof record['factTypeId'] !== 'string' || typeof record['factId'] !== 'string') {
+            continue;
+          }
+          upstreamFactTypeIds.add(record['factTypeId']);
+          upstreamFactKeys.add(`${record['factTypeId']}\u0000${record['factId']}`);
+        }
+      }
+    }
+
+    const incomingBindings = input.run.contract.topology.edges
+      .filter(({ toNodeId }) => toNodeId === input.workItem.designNodeId)
+      .map(({ factType }) => factType);
+    const externalBindings = input.run.contract.topology.externalInputs;
+    for (const fact of await this.store.readFacts(input.run.projectId)) {
+      if (!requiredTypeIds.has(fact.ref.factTypeId)) continue;
+      const binding = [...incomingBindings, ...externalBindings].find(({ factTypeId }) =>
+        factTypeId === fact.ref.factTypeId);
+      if (!binding
+        || binding.ontologyId !== fact.ref.ontologyId
+        || binding.ontologyVersion !== fact.ref.ontologyVersion
+        || binding.conceptId !== fact.ref.conceptId) continue;
+      if (upstreamFactTypeIds.has(fact.ref.factTypeId)
+        && !upstreamFactKeys.has(`${fact.ref.factTypeId}\u0000${fact.ref.factId}`)) continue;
+      remember(fact.ref, fact.revision);
+    }
+    return [...selected.values()]
+      .map(({ ref }) => ref)
+      .sort((left, right) => left.factTypeId.localeCompare(right.factTypeId)
+        || left.factId.localeCompare(right.factId));
+  }
+
   async resolve(input: Parameters<FrozenOutcomeDraftPort['resolve']>[0]): Promise<FrozenOutcomeDraft> {
     const ref = input.workerReceipt.outputRefs.find((candidate) => candidate.startsWith('artifact://'));
     if (!ref) {throw new Error('OUTCOME_ARTIFACT_MISSING');}
@@ -327,12 +400,16 @@ export class ArtifactOutcomeDrafts implements FrozenOutcomeDraftPort {
       }
       expectedRevision = revisions.values().next().value ?? 0;
     }
+    const declaredInputFactRefs = draft['inputFactRefs'].map(factReference);
+    const ledgerInputFactRefs = await this.resolvedInputFactRefs(input);
     return {
       actionId: draft['actionId'],
       ...(typeof draft['currentStateId'] === 'string'
         ? { currentStateId: draft['currentStateId'] }
         : {}),
-      inputFactRefs: draft['inputFactRefs'].map(factReference),
+      inputFactRefs: ledgerInputFactRefs.length > 0
+        ? ledgerInputFactRefs
+        : declaredInputFactRefs,
       outputs,
       expectedRevision,
     };

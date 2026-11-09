@@ -27,11 +27,11 @@ export async function POST(
     const message = typeof body.message === "string" ? body.message.trim() : "";
     const to = body.to;
     const workerId = typeof body.workerId === "string" ? body.workerId : undefined;
-    const intent = body.intent === "continue_previous" || body.intent === "hitl_response"
+    const intent = body.intent === "auto" || body.intent === "continue_previous" || body.intent === "status_query" || body.intent === "hitl_response"
       ? body.intent
       : workerId
         ? "hitl_response"
-        : "new_objective";
+        : "auto";
     const llmConfig = (body.llmConfig && typeof body.llmConfig === "object") ? body.llmConfig : undefined;
     persistRuntimeLLMConfig(llmConfig);
 

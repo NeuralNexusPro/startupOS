@@ -16,6 +16,7 @@ import { FsEventStore } from "../../../modules/collaboration-runtime/session/fs-
 import type { RuntimeEvent } from "../../../modules/collaboration-runtime/session/types";
 import type { RuntimeLLMConfig } from "../../../lib/integrations/pi-agent/llm-config";
 import type { CollaborationMessageIntent } from "../../../types/collaboration-message";
+import { decideCollaborationMessageIngress } from './message-ingress';
 
 import {
   sessions,
@@ -87,7 +88,7 @@ export async function sendMessageToSupervisor(
   message: string,
   workerId?: string,
   llmConfig?: RuntimeLLMConfig | null,
-  intent: CollaborationMessageIntent = workerId ? "hitl_response" : "new_objective",
+  intent: CollaborationMessageIntent = workerId ? "hitl_response" : "auto",
 ): Promise<{ success: boolean; error?: string }> {
   await loadPersistedSessions();
 
@@ -137,8 +138,16 @@ export async function sendMessageToSupervisor(
   );
   const expandedMessage = expandAttachmentPaths(message, attachmentsAbsDir);
 
+  const ingress = decideCollaborationMessageIngress({
+    status: session.status,
+    hasFormalExecution: Boolean(session.formalExecution || session.executionRequestId),
+    workerId,
+    intent,
+    message: expandedMessage,
+  });
+
   // 欢迎模式：第一条消息成为全局目标，触发 DAG 启动（greeting 阶段不含附件，使用原始消息）
-  if (session.status === "greeting") {
+  if (ingress.decision === 'accept_initial_goal') {
     updateFormalObjective(session, expandedMessage);
     session.updatedAt = new Date().toISOString();
 
@@ -165,6 +174,22 @@ export async function sendMessageToSupervisor(
     };
     void store.append(userEvent);
     eventEmitter.emit(userEvent);
+    const decisionEvent: RuntimeEvent = {
+      id: `evt-supervisor-decision-${Date.now()}`,
+      sessionId: id,
+      seq: 0,
+      type: 'SUPERVISOR_DECIDE',
+      payload: {
+        authority: 'collaboration-message-ingress',
+        decision: ingress.decision,
+        reason: ingress.reason,
+        inputEventId: userEvent.id,
+      },
+      source: 'supervisor',
+      timestamp: new Date().toISOString(),
+    };
+    void store.append(decisionEvent);
+    eventEmitter.emit(decisionEvent);
 
     if (_startDag) {
       await _startDag(session, store, id);
@@ -177,6 +202,17 @@ export async function sendMessageToSupervisor(
     || session.status === "terminated";
   if (session.status !== "running" && !canStartNextRun) {
     return { success: false, error: `Session ${id} is not running (status: ${session.status})` };
+  }
+
+  // Persisted terminal sessions are commonly restored without their in-memory
+  // EventStore (for example after desktop restart).  A Trigger and its Decision
+  // must still be durable before we inspect or route it.
+  let store = eventStores.get(id);
+  if (!store) {
+    store = new FsEventStore(path.join(
+      getDataRoot(), 'projects', session.projectId, 'collaboration-sessions',
+    ));
+    eventStores.set(id, store);
   }
 
   // Record the user reply event (使用展开后的消息，含附件绝对路径)
@@ -192,9 +228,46 @@ export async function sendMessageToSupervisor(
   };
   const typedEvent = inputEvent as RuntimeEvent;
   eventEmitter.emit(typedEvent);
-  const store = eventStores.get(id);
-  if (store) {
-    await store.append(typedEvent);
+  await store.append(typedEvent);
+
+  const decisionEvent: RuntimeEvent = {
+    id: `evt-supervisor-decision-${Date.now()}`,
+    sessionId: id,
+    seq: 0,
+    type: 'SUPERVISOR_DECIDE',
+    payload: {
+      authority: 'collaboration-message-ingress',
+      decision: ingress.decision,
+      reason: ingress.reason,
+      inputEventId: inputEvent.id,
+    },
+    source: 'supervisor',
+    timestamp: new Date().toISOString(),
+  };
+  await store.append(decisionEvent);
+  eventEmitter.emit(decisionEvent);
+
+  if (ingress.decision === 'inspect_terminal_run') {
+    const events = await store.read(id);
+    const delivery = [...events].reverse().find((event) =>
+      event.type === 'ASSISTANT_MESSAGE'
+      && event.source === 'supervisor'
+      && (event.payload['kind'] === 'formal-run-result' || event.payload['kind'] === 'formal-run-status'));
+    const content = typeof delivery?.payload['content'] === 'string'
+      ? `最近一次任务的正式交付如下：\n\n${delivery.payload['content']}`
+      : '当前会话最近一次任务已结束；未找到可重放的正式交付内容。请打开任务看板查看运行记录。';
+    const response: RuntimeEvent = {
+      id: `terminal-run-inspection-${Date.now()}`,
+      sessionId: id,
+      seq: 0,
+      type: 'ASSISTANT_MESSAGE',
+      payload: { content, kind: 'terminal-run-inspection' },
+      source: 'supervisor',
+      timestamp: new Date().toISOString(),
+    };
+    await store.append(response);
+    eventEmitter.emit(response);
+    return { success: true };
   }
 
   // A terminal run has no live supervisor. Treat the next user message as a
@@ -205,7 +278,7 @@ export async function sendMessageToSupervisor(
       buildContinuationGoal(
         session.globalGoal,
         [expandedMessage],
-        intent === "continue_previous" ? "continue_previous" : "new_objective",
+        ingress.decision === "continue_previous" ? "continue_previous" : "new_objective",
       ),
     );
     if (!_startDag) {
@@ -221,7 +294,7 @@ export async function sendMessageToSupervisor(
 
   // 正式 WorkItem 运行没有常驻 Supervisor 进程。运行中的追加消息先进入
   // 会话队列，待当前父任务进入终态后再创建新的幂等父任务。
-  if (session.formalExecution || session.executionRequestId) {
+  if (ingress.decision === 'attach_to_active_run') {
     queueSessionMessage(id, expandedMessage);
     logRuntime("facade.message.queued_for_formal_run", {
       sessionId: id,

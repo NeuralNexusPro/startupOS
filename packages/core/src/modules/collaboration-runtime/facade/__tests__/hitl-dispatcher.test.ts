@@ -52,7 +52,7 @@ describe("sendMessageToSupervisor", () => {
     expect(result.error).toMatch(/not running/);
   });
 
-  it.each(["completed", "aborted", "terminated"] as const)("starts a fresh run after a %s run", async (status) => {
+  it.each(["completed", "aborted", "terminated"] as const)("starts a fresh run for an explicit new objective after a %s run", async (status) => {
     const startDag = vi.fn().mockResolvedValue({ status: "running", result: null });
     setStartDag(startDag);
     const session = makeSession({
@@ -69,7 +69,7 @@ describe("sendMessageToSupervisor", () => {
     sessions.set("sess-1", session);
     eventStores.set("sess-1", stubStore as never);
 
-    const result = await sendMessageToSupervisor("sess-1", "continue with a new goal");
+    const result = await sendMessageToSupervisor("sess-1", "continue with a new goal", undefined, undefined, "new_objective");
 
     expect(result.success).toBe(true);
     expect(session.globalGoal).toBe("continue with a new goal");
@@ -77,6 +77,27 @@ describe("sendMessageToSupervisor", () => {
     expect(session.executionRequestId).not.toBe("request:old");
     expect(session.formalExecution).toBeUndefined();
     expect(startDag).toHaveBeenCalledOnce();
+  });
+
+  it('replays the terminal delivery for an automatic status question without starting another run', async () => {
+    const startDag = vi.fn().mockResolvedValue({ status: "running", result: null });
+    setStartDag(startDag);
+    const append = vi.fn().mockResolvedValue(undefined);
+    const read = vi.fn().mockResolvedValue([{
+      id: 'final', sessionId: 'sess-1', seq: 3, type: 'ASSISTANT_MESSAGE', source: 'supervisor',
+      payload: { kind: 'formal-run-result', content: '最终交付内容' }, timestamp: new Date().toISOString(),
+    }]);
+    sessions.set('sess-1', makeSession({ status: 'completed' }));
+    eventStores.set('sess-1', { append, read } as never);
+
+    const result = await sendMessageToSupervisor('sess-1', '完成了吗？');
+
+    expect(result.success).toBe(true);
+    expect(startDag).not.toHaveBeenCalled();
+    expect(append).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'ASSISTANT_MESSAGE',
+      payload: expect.objectContaining({ kind: 'terminal-run-inspection', content: expect.stringContaining('最终交付内容') }),
+    }));
   });
 
   it("triggers startDag on greeting status", async () => {

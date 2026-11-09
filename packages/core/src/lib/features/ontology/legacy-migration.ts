@@ -16,7 +16,7 @@ import {
   type CanonicalValueType,
 } from './types';
 
-export type LegacyOntologySourceKind = 'ontology' | 'ontology-model' | 'business-model';
+export type LegacyOntologySourceKind = 'ontology' | 'ontology-model' | 'business-model' | 'knowledge-ontology';
 
 export interface LegacyMigrationDiagnostic {
   severity: 'error' | 'warning';
@@ -150,6 +150,37 @@ const businessModelSchema = z.object({
     name: z.string().min(1), description: z.string(), condition: z.string().optional(),
     action: z.string().optional(), exception: z.string().optional(),
   })).default([]),
+}).passthrough();
+
+/**
+ * The pre-canonical cognitive store used a different shape for project
+ * knowledge. It is deliberately handled as a separate source kind instead of
+ * being treated as the canonical ontology: its entity attributes are an array
+ * of `{ key, value, type }` records and its relation endpoints use entity ids.
+ */
+const knowledgeOntologySchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1).optional(),
+  name: z.string().min(1).default('Knowledge Ontology'),
+  version: z.string().min(1).default('1.0.0'),
+  createdAt: z.number().finite().optional(),
+  updatedAt: z.number().finite().optional(),
+  entities: z.array(z.object({
+    id: z.string().min(1), type: z.string().min(1), name: z.string().min(1),
+    attributes: z.array(z.object({
+      key: z.string().min(1), value: z.unknown(), type: z.string().optional(),
+      required: z.boolean().optional(), description: z.string().optional(),
+    }).passthrough()).default([]),
+    createdAt: z.number().finite().optional(), updatedAt: z.number().finite().optional(),
+  }).passthrough()).default([]),
+  relations: z.array(z.object({
+    id: z.string().min(1), sourceId: z.string().min(1), targetId: z.string().min(1), type: z.string().min(1),
+    attributes: z.record(z.unknown()).optional(),
+  }).passthrough()).default([]),
+  rules: z.array(z.object({
+    id: z.string().min(1), name: z.string().min(1), type: z.string().optional(), description: z.string().default(''),
+    expression: z.unknown().optional(), severity: z.string().optional(), enabled: z.boolean().optional(),
+  }).passthrough()).default([]),
 }).passthrough();
 
 function source(sourceId: string, kind: LegacyOntologySourceKind, locator?: string): CanonicalSourceReference {
@@ -470,6 +501,59 @@ function convertBusinessModel(input: unknown, projectId: string, sourceId: strin
   return diagnostics.length ? { ontology: null, diagnostics } : { ontology, diagnostics };
 }
 
+function convertKnowledgeOntology(input: unknown, projectId: string, sourceId: string): LegacyMigrationPreview {
+  const parsed = knowledgeOntologySchema.safeParse(input);
+  if (!parsed.success) return { ontology: null, diagnostics: diagnostic(parsed.error) };
+  const value = parsed.data;
+  const createdAt = new Date(value.createdAt ?? 0);
+  const updatedAt = new Date(value.updatedAt ?? value.createdAt ?? 0);
+  const at = Number.isNaN(createdAt.getTime()) ? new Date(0) : createdAt;
+  const updated = Number.isNaN(updatedAt.getTime()) ? at : updatedAt;
+  const diagnostics: LegacyMigrationDiagnostic[] = [
+    ...duplicateIds(value.entities, 'entities'),
+    ...duplicateIds(value.relations, 'relations'),
+  ];
+  if (value.projectId && value.projectId !== projectId) diagnostics.push(issue('projectId', `Expected ${projectId}`));
+  const domainId = `${value.id}-domain`;
+  const conceptIds = new Set(value.entities.map((entity) => entity.id));
+  value.relations.forEach((relation, index) => {
+    if (!conceptIds.has(relation.sourceId)) diagnostics.push(issue(`relations.${index}.sourceId`, `Unknown entity ${relation.sourceId}`));
+    if (!conceptIds.has(relation.targetId)) diagnostics.push(issue(`relations.${index}.targetId`, `Unknown entity ${relation.targetId}`));
+  });
+  if (diagnostics.some((item) => item.severity === 'error')) return { ontology: null, diagnostics };
+
+  const ontology = baseOntology(projectId, `ontology-${projectId}`, value.name, value.version, at, source(sourceId, 'knowledge-ontology'));
+  ontology.updatedAt = updated;
+  ontology.domains = [{ id: domainId, name: value.name, description: '由历史 knowledge/ontology.json 迁移', createdAt: at, updatedAt: updated }];
+  ontology.concepts = value.entities.map((entity, index) => {
+    const propertyIds = entity.attributes.map((attribute, propertyIndex) => {
+      const id = `${entity.id}-property-${propertyIndex}`;
+      ontology.properties.push({
+        id, conceptId: entity.id, name: attribute.key, valueType: legacyValueType(attribute.type ?? attribute.value),
+        required: attribute.required === true, description: attribute.description,
+        metadata: { source: source(sourceId, 'knowledge-ontology', `entities.${index}.attributes.${propertyIndex}`) },
+      });
+      return id;
+    });
+    return {
+      id: entity.id, domainId, name: entity.name, type: entity.type,
+      attributes: Object.fromEntries(entity.attributes.map((attribute) => [attribute.key, attribute.value])),
+      propertyIds, sourceRefs: [source(sourceId, 'knowledge-ontology', `entities.${index}`)],
+      createdAt: entity.createdAt ? new Date(entity.createdAt) : at,
+      updatedAt: entity.updatedAt ? new Date(entity.updatedAt) : updated,
+    };
+  });
+  ontology.relations = value.relations.map((relation) => ({
+    id: relation.id, name: relation.type, sourceConceptId: relation.sourceId, targetConceptId: relation.targetId,
+    cardinality: 'many-to-many', metadata: { ...(relation.attributes ?? {}), source: source(sourceId, 'knowledge-ontology', `relations.${relation.id}`) },
+  }));
+  ontology.rules = value.rules.map((rule) => ({
+    id: rule.id, name: rule.name, kind: rule.type === 'precondition' || rule.type === 'postcondition' ? rule.type : 'invariant',
+    expression: rule.expression, severity: rule.severity === 'warning' || rule.severity === 'info' ? rule.severity : 'error', description: rule.description,
+  }));
+  return { ontology, diagnostics };
+}
+
 export function previewLegacyOntologyMigration(
   input: unknown,
   options: { projectId: string; sourceKind: LegacyOntologySourceKind; sourceId?: string; now?: Date },
@@ -477,6 +561,7 @@ export function previewLegacyOntologyMigration(
   const sourceId = options.sourceId ?? options.sourceKind;
   if (options.sourceKind === 'ontology') return convertOntology(input, options.projectId, sourceId);
   if (options.sourceKind === 'ontology-model') return convertOntologyModel(input, options.projectId, sourceId);
+  if (options.sourceKind === 'knowledge-ontology') return convertKnowledgeOntology(input, options.projectId, sourceId);
   return convertBusinessModel(input, options.projectId, sourceId, options.now ?? new Date());
 }
 
