@@ -189,15 +189,16 @@ export function useHomeHandlers(input: {
         const entryId = detail.entryId as string | undefined;
         if (entryType && entryId) {
           const windowManager = AppWindowManager.getInstance();
+          const workspaceProjectId = entryType === 'project' ? entryId : `${entryType}-${entryId}`;
           windowManager.openComponentWindow(
-            `workspace-${entryType}-${entryId}`,
+            entryType === 'project' ? `workspace-${entryId}` : `workspace-${entryType}-${entryId}`,
             (detail.title as string) || entryId,
             WorkspaceWindow,
-            { projectId: `${entryType}-${entryId}`, projectName: (detail.title as string) || entryId, entryType, entryId },
+            { projectId: workspaceProjectId, projectName: (detail.title as string) || entryId, entryType, entryId },
             {
               position: { width: 1200, height: 800 },
               constraints: { minWidth: 800, minHeight: 600 },
-              metadata: { entryType: entryType, entryId, sessionId: `${entryType}-${entryId}`, projectId: `${entryType}-${entryId}` },
+              metadata: { entryType, entryId, sessionId: `workspace-${workspaceProjectId}`, projectId: workspaceProjectId },
             }
           );
           return;
@@ -219,7 +220,7 @@ export function useHomeHandlers(input: {
       if (detail.action === 'launch-skill' && detail.skillId) {
         const skillName = detail.skillId;
         windowManager.openComponentWindow(
-          `skill-window-${skillName}`,
+          `skill-${skillName}`,
           `技能: ${skillName}`,
           SkillDialog,
           {
@@ -285,7 +286,7 @@ export function useHomeHandlers(input: {
   React.useEffect(() => {
     if (!isElectron()) return;
     return subscribeToNativeWindowClosed((windowId) => {
-      AppWindowManager.getInstance().closeWindow(windowId);
+      AppWindowManager.getInstance().handleNativeWindowClosed(windowId);
       // 窗口关闭后刷新首页项目/Agent/技能列表
       loadUserAgents();
       loadUserSkills();

@@ -30,6 +30,8 @@ export interface DesktopIconProps {
 
 export interface DockApp {
   id: string;
+  /** Runtime window associated with this shortcut. Never persisted. */
+  windowId?: string;
   name: string;
   icon: string;
   iconType?: 'emoji' | 'image' | 'component';

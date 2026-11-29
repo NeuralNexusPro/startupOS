@@ -117,6 +117,27 @@ export function dedupeDockApps(apps: DockApp[]): DockApp[] {
   return deduped;
 }
 
+export function selectPersistedDockState(state: DockState): Pick<DockState, 'dockSide' | 'apps'> {
+  return {
+    dockSide: state.dockSide,
+    apps: state.apps
+      .filter((app) => app.isPinned)
+      .map(({ id, name, icon, iconType, iconUrl, iconComponent, isPinned, appType, skillName }) => ({
+        id,
+        name,
+        icon,
+        iconType,
+        iconUrl,
+        iconComponent,
+        isPinned,
+        isRunning: false,
+        isMinimized: false,
+        appType,
+        skillName,
+      })),
+  };
+}
+
 // Dock Store
 const useDockStore = create<DockState>()(
   persist(
@@ -154,7 +175,13 @@ const useDockStore = create<DockState>()(
       removeApp: (appId) =>
         set((state) => ({
           apps: state.apps.filter((a) => a.id !== appId),
+          selectedAppId: state.selectedAppId === appId ? null : state.selectedAppId,
           draggedAppId: state.draggedAppId === appId ? null : state.draggedAppId,
+          draggedAppIndex: state.draggedAppId === appId ? null : state.draggedAppIndex,
+          hoveringAppId: state.hoveringAppId === appId ? null : state.hoveringAppId,
+          dockContextMenu: state.dockContextMenu.appId === appId
+            ? { isOpen: false, appId: null, position: null }
+            : state.dockContextMenu,
         })),
 
       updateApp: (appId, updates) =>
@@ -225,12 +252,7 @@ const useDockStore = create<DockState>()(
     {
       name: 'originos-dock-store',
       // Only persist pinned apps and their order — runtime state is volatile
-      partialize: (state) => ({
-        dockSide: state.dockSide,
-        apps: state.apps.map(({ id, name, icon, iconType, iconUrl, iconComponent, isPinned, appType, skillName }) => ({
-          id, name, icon, iconType, iconUrl, iconComponent, isPinned, appType, skillName,
-        })),
-      }),
+      partialize: selectPersistedDockState,
       // Merge persisted apps with any new default pinned apps
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<DockState>;

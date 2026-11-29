@@ -4,7 +4,7 @@
 
 import { AppWindowConfig, AppWindowData, ComponentContent, IframeContent } from '@originos/core/types';
 import { useAppWindowStore } from '@/store/appWindowStore';
-import { createNativeWindow, focusNativeWindow } from '@originos/core/lib/integrations/electron/window';
+import { closeNativeWindow, createNativeWindow, focusNativeWindow } from '@originos/core/lib/integrations/electron/window';
 import { isElectron, getIpcRenderer } from '@originos/core/lib/integrations/electron';
 import { destroyAgentSession, consolidateMemory } from '@originos/core/lib/integrations/electron/services/agent-session';
 import useDockStore from '@/store/dockStore';
@@ -12,6 +12,7 @@ import { IPC_CHANNELS } from '@originos/core/lib/integrations/electron';
 import type { DockApp } from '@originos/core/types';
 
 const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'project', 'solution', 'skill']);
+const DOCK_AGENT_ENTRY_TYPES = new Set(['role-agent', 'agent', 'assistant', 'unknown']);
 
 export class AppWindowManager {
   private static instance: AppWindowManager | null = null;
@@ -32,6 +33,13 @@ export class AppWindowManager {
     const store = useAppWindowStore.getState();
     const metadata = config.metadata;
     console.log('[AppWindowManager] openWindow:', { id: config.id, metadata, hasOnClose: !!config.onClose });
+
+    if (config.id && store.isWindowOpen(config.id)) {
+      this.syncWindowToDock(config.id, config.title, config);
+      this.focusWindow(config.id);
+      return config.id;
+    }
+
     if (metadata) {
       const entryType = metadata['entryType'] as string | undefined;
       const entryId = metadata['entryId'] as string | undefined;
@@ -129,32 +137,53 @@ export class AppWindowManager {
    * 关闭窗口
    */
   closeWindow(windowId: string): void {
-    useAppWindowStore.getState().closeWindow(windowId);
-    if (isElectron()) {
-      const dock = useDockStore.getState();
-      const app = dock.apps.find(a => a.id === windowId);
-      if (app && !app.isPinned) {
-        dock.removeApp(windowId);
-      } else if (app) {
-        dock.updateApp(windowId, { isRunning: false });
-      }
-      this.broadcastDockApps();
+    const windowData = useAppWindowStore.getState().getWindow(windowId);
+    if (windowData?.metadata?.['renderMode'] === 'native' && typeof window !== 'undefined' && isElectron()) {
+      void closeNativeWindow(windowId).catch((error: unknown) => {
+        console.error('[AppWindowManager] native window close failed:', error);
+      });
     }
+    this.handleNativeWindowClosed(windowId);
+  }
+
+  /** Reconcile renderer and Dock state after Electron reports a native close. */
+  handleNativeWindowClosed(windowId: string): void {
+    useAppWindowStore.getState().closeWindow(windowId);
+    const dock = useDockStore.getState();
+    const app = dock.apps.find((candidate) =>
+      candidate.id === windowId || candidate.windowId === windowId
+    );
+    if (app && !app.isPinned) {
+      dock.removeApp(app.id);
+    } else if (app) {
+      dock.updateApp(app.id, { isRunning: false, isMinimized: false, windowId: undefined });
+      if (dock.selectedAppId === app.id) {
+        dock.selectApp(null);
+      }
+    }
+    this.broadcastDockApps();
   }
 
   /**
    * 把窗体图标同步到 dockStore 并广播给 dock 窗口
    */
   private syncWindowToDock(windowId: string, title: string, config: AppWindowConfig): void {
-    if (!isElectron()) return;
     const dock = useDockStore.getState();
-    const existing = dock.apps.find(a => a.id === windowId);
+    const entryType = config.metadata?.['entryType'];
+    const entryId = config.metadata?.['entryId'];
+    const existing = dock.apps.find((app) =>
+      app.id === windowId ||
+      app.windowId === windowId ||
+      (entryType === 'skill' && typeof entryId === 'string' && app.skillName === entryId) ||
+      (typeof entryType === 'string' && DOCK_AGENT_ENTRY_TYPES.has(entryType) && app.id === entryId)
+    );
     const icon = (config.content as ComponentContent).props?.['icon'] as string | undefined;
     if (existing) {
-      dock.updateApp(windowId, { isRunning: true });
+      dock.updateApp(existing.id, { isRunning: true, isMinimized: false, windowId });
     } else {
       const newApp: DockApp = {
         id: windowId,
+        windowId,
         name: title,
         icon: icon || '📄',
         iconType: 'emoji',
@@ -213,8 +242,7 @@ export class AppWindowManager {
    * 聚焦窗口
    */
   focusWindow(windowId: string): void {
-    const windowData = useAppWindowStore.getState().getWindow(windowId);
-    if (windowData?.metadata?.['renderMode'] === 'native' && typeof window !== 'undefined' && isElectron()) {
+    if (typeof window !== 'undefined' && isElectron()) {
       void focusNativeWindow(windowId).catch((error: unknown) => {
         console.error('[AppWindowManager] native window focus failed:', error);
       });
