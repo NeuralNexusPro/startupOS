@@ -169,7 +169,7 @@ export function AppCard({
 
     <Card
       className={cn(
-        'group h-full cursor-pointer overflow-hidden border-white/10 bg-white/5 text-card-foreground shadow-[0_20px_60px_rgba(0,0,0,0.28)] backdrop-blur-xl transition-all duration-300 hover:-translate-y-1 hover:border-primary/40 hover:bg-white/[0.07] hover:shadow-[0_28px_80px_rgba(0,0,0,0.34)]',
+        'group h-full cursor-pointer overflow-hidden border-slate-200 bg-white text-slate-900 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md',
         className
       )}
       onClick={handleClick}
@@ -188,7 +188,7 @@ export function AppCard({
               '--tw-gradient-to': `${color}5`,
             } as React.CSSProperties}
           >
-            <div className="pointer-events-none absolute inset-[1px] rounded-2xl border border-white/10" />
+            <div className="pointer-events-none absolute inset-[1px] rounded-2xl border border-white/30" />
             {icon.startsWith('data:') || icon.startsWith('http') ? (
               <img src={icon} alt={name} className="w-8 h-8" />
             ) : (
@@ -227,10 +227,10 @@ export function AppCard({
 
         {/* App Info */}
         <div>
-          <h3 className="font-medium text-text-primary mb-1 group-hover:text-primary transition-colors">
+          <h3 className="mb-1 font-medium text-slate-900 transition-colors group-hover:text-primary">
             {name}
           </h3>
-          <p className="text-sm text-muted-foreground leading-relaxed line-clamp-2 min-h-[2.5rem]" title={description}>
+          <p className="min-h-[2.5rem] line-clamp-2 text-sm leading-relaxed text-slate-500" title={description}>
             {description}
           </p>
         </div>
@@ -238,7 +238,7 @@ export function AppCard({
         {/* Action Button */}
         {getActionButton()}
       </div>
-      <div className="pointer-events-none absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-white/25 to-transparent" />
+      <div className="pointer-events-none absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-slate-200 to-transparent" />
     </Card>
     </div>
   );

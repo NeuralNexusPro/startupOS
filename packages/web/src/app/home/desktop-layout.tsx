@@ -10,7 +10,20 @@
 'use client';
 
 import * as React from 'react';
-import { Settings, HelpCircle, Clock3, Layers, Workflow, Search, FolderOpen } from 'lucide-react';
+import {
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  CirclePlus,
+  FolderKanban,
+  HelpCircle,
+  Home,
+  Layers,
+  LibraryBig,
+  Search,
+  Settings,
+  WandSparkles,
+} from 'lucide-react';
 
 import { WelcomeSection } from './welcome-section';
 import type { ProjectCardProps } from './project-card';
@@ -37,7 +50,15 @@ import { usePerceptionStore } from '@/store/perceptionStore';
 // Component: Top Menu Bar
 // ============================================================================
 
-function TopMenuBar({ onOpenGuide, onOpenSettings }: { onOpenGuide: () => void; onOpenSettings: () => void }) {
+function TopMenuBar({
+  onOpenGuide,
+  onOpenSettings,
+  isSidebarCollapsed,
+}: {
+  onOpenGuide: () => void;
+  onOpenSettings: () => void;
+  isSidebarCollapsed: boolean;
+}) {
   // Keep the server render and the first client render identical. Reading the
   // wall clock in the state initializer can cross a minute boundary during
   // hydration and make React replace the whole desktop document.
@@ -59,24 +80,24 @@ function TopMenuBar({ onOpenGuide, onOpenSettings }: { onOpenGuide: () => void; 
 
   return (
     <>
-    <div className="fixed top-0 left-0 right-0 z-40 h-10 px-4 flex items-center justify-between border-b border-white/10 bg-black/30 backdrop-blur-2xl">
+    <div className={`fixed top-0 right-0 z-40 flex h-14 items-center justify-between border-b border-slate-200/80 bg-[#fbfaf7]/90 px-5 backdrop-blur-xl transition-[left] duration-200 ${isSidebarCollapsed ? 'left-0 lg:left-20' : 'left-0 lg:left-64'}`}>
       {/* Left side */}
       <div className="flex items-center gap-4">
-        <span className="rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.24em] text-white/80">OriginOS</span>
-        <div className="hidden items-center gap-2 text-xs text-white/50 md:flex">
+        <span className="rounded-full bg-slate-900 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-white">OriginOS</span>
+        <div className="hidden items-center gap-2 text-xs text-slate-500 md:flex">
           <Layers className="h-3.5 w-3.5" />
-          Desktop Session
+          工作台
         </div>
       </div>
 
       {/* Right side */}
       <div className="flex items-center gap-4">
-        <div className="hidden items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/65 md:flex">
+        <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs text-slate-500 shadow-sm md:flex">
           <Search className="h-3.5 w-3.5" />
           Spotlight
         </div>
         {/* Network status */}
-        <div className="flex items-center text-white/80" title="离线">
+        <div className="flex items-center text-slate-400" title="离线">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
             <path d="M1 1 L15 15" />
             <path d="M2 4 L6 8" />
@@ -86,7 +107,7 @@ function TopMenuBar({ onOpenGuide, onOpenSettings }: { onOpenGuide: () => void; 
         </div>
 
         {/* Time */}
-        <div className="flex items-center gap-2 text-xs text-white/80">
+        <div className="flex items-center gap-2 text-xs text-slate-600">
           <Clock3 className="h-3.5 w-3.5" />
           <span>{currentTime ? currentTime.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' }) : '--/--'}</span>
           <span>{currentTime ? currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '--:--'}</span>
@@ -99,16 +120,96 @@ function TopMenuBar({ onOpenGuide, onOpenSettings }: { onOpenGuide: () => void; 
         {/* System icons */}
         <div className="flex items-center gap-3">
           <ScheduleButton />
-          <button data-tour="settings-button" className="text-white/80 hover:text-white transition-colors" title="设置" onClick={onOpenSettings}>
+          <button data-tour="settings-button" className="text-slate-500 transition-colors hover:text-slate-950" title="设置" onClick={onOpenSettings}>
             <Settings className="w-3.5 h-3.5" />
           </button>
-          <button data-tour="help-guide" className="text-white/80 hover:text-white transition-colors" title="桌面引导" onClick={onOpenGuide}>
+          <button data-tour="help-guide" className="text-slate-500 transition-colors hover:text-slate-950" title="桌面引导" onClick={onOpenGuide}>
             <HelpCircle className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
     </div>
     </>
+  );
+}
+
+type HomeSection = 'overview' | 'projects' | 'apps' | 'agents' | 'skills';
+
+function HomeSidebar({
+  activeSection,
+  isCollapsed,
+  onCreateProject,
+  onNavigate,
+  onToggle,
+}: {
+  activeSection: HomeSection;
+  isCollapsed: boolean;
+  onCreateProject: () => void;
+  onNavigate: (section: HomeSection) => void;
+  onToggle: () => void;
+}) {
+  const items: Array<{ id: HomeSection; label: string; icon: typeof Home }> = [
+    { id: 'overview', label: '工作概览', icon: Home },
+    { id: 'projects', label: '项目', icon: FolderKanban },
+    { id: 'apps', label: '工具与能力', icon: LibraryBig },
+    { id: 'agents', label: '我的助手', icon: Bot },
+    { id: 'skills', label: '自定义技能', icon: WandSparkles },
+  ];
+
+  return (
+    <aside className={`fixed inset-y-0 left-0 z-50 hidden flex-col border-r border-slate-200/80 bg-[#f8f7f3] px-3 py-4 text-slate-700 transition-[width] duration-200 lg:flex ${isCollapsed ? 'w-20' : 'w-64'}`}>
+      <div className="mb-8 flex h-9 items-center gap-3 px-2">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-sm font-bold text-white shadow-sm">O</div>
+        {!isCollapsed && <span className="text-sm font-semibold tracking-tight text-slate-900">OriginOS</span>}
+      </div>
+
+      <button
+        type="button"
+        onClick={onCreateProject}
+        className={`mb-6 flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-slate-800 ${isCollapsed ? 'px-0' : ''}`}
+        title="创建项目"
+      >
+        <CirclePlus className="h-4 w-4 shrink-0" />
+        {!isCollapsed && <span>新建项目</span>}
+      </button>
+
+      <nav className="space-y-1" aria-label="首页导航">
+        {items.map((item) => {
+          const Icon = item.icon;
+          const active = item.id === activeSection;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onNavigate(item.id)}
+              aria-current={active ? 'page' : undefined}
+              title={isCollapsed ? item.label : undefined}
+              className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${active ? 'bg-white font-medium text-slate-950 shadow-sm ring-1 ring-slate-200/80' : 'text-slate-500 hover:bg-white/70 hover:text-slate-900'}`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              {!isCollapsed && <span>{item.label}</span>}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="mt-auto space-y-3">
+        {!isCollapsed && (
+          <div className="rounded-xl border border-slate-200 bg-white/80 p-3 text-xs leading-relaxed text-slate-500">
+            从项目到交付，把 AI 能力放进日常工作。
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={onToggle}
+          className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-slate-500 transition-colors hover:bg-white hover:text-slate-900 ${isCollapsed ? 'justify-center px-0' : ''}`}
+          title={isCollapsed ? '展开导航' : '收起导航'}
+        >
+          {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+          {!isCollapsed && <span>收起导航</span>}
+        </button>
+      </div>
+    </aside>
   );
 }
 
@@ -173,80 +274,52 @@ export function DesktopLayout(input: {
     handleDeleteProject,
   } = input;
 
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
+  const [activeSection, setActiveSection] = React.useState<HomeSection>('overview');
+
+  const navigateToSection = React.useCallback((section: HomeSection) => {
+    setActiveSection(section);
+    (document.getElementById(`home-${section}`) ?? document.getElementById('home-overview'))
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#050816]">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_20%_20%,rgba(37,99,235,0.18),transparent_28%),radial-gradient(circle_at_80%_18%,rgba(34,197,94,0.12),transparent_26%),radial-gradient(circle_at_50%_80%,rgba(56,189,248,0.12),transparent_30%)]" />
-      <div className="pointer-events-none absolute inset-0 opacity-20 [background-image:linear-gradient(rgba(255,255,255,0.06)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.06)_1px,transparent_1px)] [background-size:32px_32px]" />
+    <div className="relative h-screen w-screen overflow-hidden bg-[#f4f3ee] text-slate-900">
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_100%_0%,rgba(208,224,216,0.5),transparent_28%),radial-gradient(circle_at_0%_100%,rgba(231,222,204,0.55),transparent_32%)]" />
+      <div className="pointer-events-none absolute inset-0 opacity-45 [background-image:linear-gradient(rgba(100,116,139,0.06)_1px,transparent_1px),linear-gradient(90deg,rgba(100,116,139,0.06)_1px,transparent_1px)] [background-size:32px_32px]" />
+      <HomeSidebar
+        activeSection={activeSection}
+        isCollapsed={isSidebarCollapsed}
+        onCreateProject={() => void handleCreateProject()}
+        onNavigate={navigateToSection}
+        onToggle={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
+      />
       {/* Top Menu Bar */}
       <TopMenuBar
         onOpenGuide={() => setShowDesktopOnboarding(true)}
         onOpenSettings={() => setShowSettings(true)}
+        isSidebarCollapsed={isSidebarCollapsed}
       />
 
-      <div data-tour="desktop-overview" className={`group pointer-events-auto absolute left-4 z-30 hidden xl:block ${isElectronEnv ? 'top-16' : 'top-20'}`}>
-        <div className="relative">
-          <div className="flex h-28 w-12 flex-col items-center gap-2 rounded-3xl border border-white/10 bg-black/25 p-3 text-white/55 shadow-[0_20px_80px_rgba(0,0,0,0.32)] backdrop-blur-2xl transition-colors duration-200 group-hover:border-white/20 group-hover:bg-black/35">
-            <Layers className="h-4 w-4" />
-            <span className="mt-1 [writing-mode:vertical-rl] text-[10px] uppercase tracking-[0.22em]">系统概览</span>
-          </div>
-          <div className="pointer-events-none absolute left-14 top-0 w-52 translate-x-2 rounded-3xl border border-white/10 bg-black/35 p-4 opacity-0 shadow-[0_24px_90px_rgba(0,0,0,0.38)] backdrop-blur-2xl transition-all duration-200 group-hover:pointer-events-auto group-hover:translate-x-0 group-hover:opacity-100">
-            <div className="mb-3 text-[11px] uppercase tracking-[0.24em] text-white/45">系统概览</div>
-            <div className="space-y-3">
-              <div>
-                <div className="text-2xl font-bold text-white">{projectCount}</div>
-                <div className="text-xs text-white/55">项目总数</div>
-              </div>
-              <div>
-                <div className="text-2xl font-bold text-white">{userAgents.length}</div>
-                <div className="text-xs text-white/55">已安装 Agent</div>
-              </div>
-              <div>
-                <div className="text-2xl font-bold text-white">{userSkills.length + HOME_APPS.length}</div>
-                <div className="text-xs text-white/55">可启动应用</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className={`group pointer-events-auto absolute right-4 z-30 hidden xl:block ${isElectronEnv ? 'top-16' : 'top-24'}`}>
-        <div className="relative">
-          <div className="ml-auto flex h-28 w-12 flex-col items-center gap-2 rounded-3xl border border-white/10 bg-black/25 p-3 text-white/55 shadow-[0_20px_80px_rgba(0,0,0,0.32)] backdrop-blur-2xl transition-colors duration-200 group-hover:border-white/20 group-hover:bg-black/35">
-            <Workflow className="h-4 w-4" />
-            <span className="mt-1 [writing-mode:vertical-rl] text-[10px] uppercase tracking-[0.22em]">工作队列</span>
-          </div>
-          <div className="pointer-events-none absolute right-14 top-0 w-64 -translate-x-2 rounded-3xl border border-white/10 bg-black/35 p-4 opacity-0 shadow-[0_24px_90px_rgba(0,0,0,0.38)] backdrop-blur-2xl transition-all duration-200 group-hover:pointer-events-auto group-hover:translate-x-0 group-hover:opacity-100">
-            <div className="mb-3 flex items-center gap-2 text-[11px] uppercase tracking-[0.24em] text-white/45">
-              <Workflow className="h-3.5 w-3.5" />
-              工作队列
-            </div>
-            <div className="space-y-3 text-sm text-white/75">
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
-                <span>活跃项目</span>
-                <span className="shrink-0 font-semibold text-white">{activeProjectCount}</span>
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
-                <span>访谈草稿</span>
-                <span className="shrink-0 font-semibold text-white">{draftProjectCount}</span>
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
-                <span className="shrink-0">最近访问</span>
-                <span className="max-w-[8rem] truncate text-right font-semibold text-white">
-                  {recentProject?.name ?? '无'}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Content - Centered Desktop Layout */}
-      <div data-tour="main-content" className={`absolute inset-0 px-4 pb-24 md:px-8 xl:px-20 2xl:px-24 ${isElectronEnv ? 'pt-4' : 'pt-12'}`}>
+      {/* Main Content - a calm, navigable work surface */}
+      <div data-tour="main-content" className={`absolute inset-0 px-4 pb-24 pt-16 transition-[padding] duration-200 md:px-8 lg:pr-10 ${isSidebarCollapsed ? 'lg:pl-28' : 'lg:pl-72'} ${isElectronEnv ? 'pt-16' : 'pt-16'}`}>
         <div className="h-full overflow-y-auto">
-          <div className="mx-auto max-w-[1800px] py-8">
+          <div className="mx-auto max-w-[1600px] py-6">
+            <section id="home-overview" data-tour="desktop-overview" className="mb-6 grid gap-4 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+              <div>
+                <p className="mb-2 text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">你的工作台</p>
+                <h1 className="text-3xl font-semibold tracking-tight text-slate-950 md:text-4xl">今天从哪里开始？</h1>
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">项目、AI 助手和已沉淀的工作能力都在同一处，按需要进入，不打断正在进行的工作。</p>
+              </div>
+              <div className="grid grid-cols-3 divide-x divide-slate-200 rounded-2xl border border-slate-200/90 bg-white/80 px-4 py-3 shadow-sm backdrop-blur-sm">
+                <div className="px-3"><div className="text-xl font-semibold text-slate-900">{projectCount}</div><div className="text-xs text-slate-500">项目</div></div>
+                <div className="px-3"><div className="text-xl font-semibold text-slate-900">{userAgents.length}</div><div className="text-xs text-slate-500">助手</div></div>
+                <div className="px-3"><div className="text-xl font-semibold text-slate-900">{userSkills.length + HOME_APPS.length}</div><div className="text-xs text-slate-500">能力</div></div>
+              </div>
+            </section>
             {/* Welcome Section - Show when no projects */}
             {!isLoadingProjects && projects.length === 0 && (
-              <div data-tour="welcome-section">
+              <div id="home-projects" data-tour="welcome-section" className="scroll-mt-20">
                 <WelcomeSection onCreateProject={handleCreateProject} />
               </div>
             )}
@@ -254,18 +327,18 @@ export function DesktopLayout(input: {
             {/* Projects Section */}
             {!isLoadingProjects && projects.length > 0 && (
               <>
-                <section data-tour="projects-section" className="mb-8 overflow-hidden rounded-[2rem] border border-white/10 bg-black/20 p-6 shadow-[0_30px_120px_rgba(0,0,0,0.28)] backdrop-blur-2xl md:p-8">
+                <section id="home-projects" data-tour="projects-section" className="mb-6 scroll-mt-20 overflow-hidden rounded-2xl border border-slate-200/90 bg-white/85 p-6 shadow-sm backdrop-blur-xl md:p-8">
                   <div className="mb-8 flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
                     <div>
-                      <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs uppercase tracking-[0.22em] text-white/55">
+                      <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium uppercase tracking-[0.18em] text-slate-500">
                         <FolderOpen className="h-3.5 w-3.5" />
                         Workspace Hub
                       </div>
-                      <h2 className="text-3xl font-bold text-text-primary md:text-4xl">
+                      <h2 className="text-2xl font-semibold tracking-tight text-slate-950 md:text-3xl">
                         我的项目桌面
                       </h2>
-                      <p className="mt-2 text-white/65">
-                        {projects.length} 个项目已加载。双击卡片可继续访谈，或从 Dock 打开工作区。
+                      <p className="mt-2 text-slate-500">
+                        {projects.length} 个项目已加载。选择一个项目继续工作，或创建新的工作空间。
                       </p>
                     </div>
                     <Button onClick={handleCreateProject} variant="default" size="lg" className="rounded-2xl px-6">
@@ -274,20 +347,20 @@ export function DesktopLayout(input: {
                   </div>
 
                   <div className="mb-8 grid grid-cols-1 gap-4 md:grid-cols-3">
-                    <div className="rounded-[1.5rem] border border-white/10 bg-white/[0.05] p-5">
-                      <div className="text-xs uppercase tracking-[0.22em] text-white/45">活跃项目</div>
-                      <div className="mt-3 text-4xl font-bold text-white">{activeProjectCount}</div>
-                      <div className="mt-2 text-sm text-white/55">已完成访谈并可进入工作区</div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-5">
+                      <div className="text-xs font-medium uppercase tracking-[0.18em] text-slate-400">活跃项目</div>
+                      <div className="mt-3 text-3xl font-semibold text-slate-950">{activeProjectCount}</div>
+                      <div className="mt-2 text-sm text-slate-500">已完成访谈并可进入工作区</div>
                     </div>
-                    <div className="rounded-[1.5rem] border border-white/10 bg-white/[0.05] p-5">
-                      <div className="text-xs uppercase tracking-[0.22em] text-white/45">待继续访谈</div>
-                      <div className="mt-3 text-4xl font-bold text-white">{draftProjectCount}</div>
-                      <div className="mt-2 text-sm text-white/55">草稿项目仍会保留在桌面上</div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-5">
+                      <div className="text-xs font-medium uppercase tracking-[0.18em] text-slate-400">待继续访谈</div>
+                      <div className="mt-3 text-3xl font-semibold text-slate-950">{draftProjectCount}</div>
+                      <div className="mt-2 text-sm text-slate-500">草稿项目仍会保留在桌面上</div>
                     </div>
-                    <div className="rounded-[1.5rem] border border-white/10 bg-white/[0.05] p-5">
-                      <div className="text-xs uppercase tracking-[0.22em] text-white/45">最近更新</div>
-                      <div className="mt-3 text-xl font-semibold text-white">{recentProject?.name ?? '暂无项目'}</div>
-                      <div className="mt-2 text-sm text-white/55">{recentProject ? formatRelativeTime(recentProject.lastModified) : '创建后将显示在这里'}</div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-5">
+                      <div className="text-xs font-medium uppercase tracking-[0.18em] text-slate-400">最近更新</div>
+                      <div className="mt-3 text-xl font-semibold text-slate-950">{recentProject?.name ?? '暂无项目'}</div>
+                      <div className="mt-2 text-sm text-slate-500">{recentProject ? formatRelativeTime(recentProject.lastModified) : '创建后将显示在这里'}</div>
                     </div>
                   </div>
 
@@ -310,13 +383,13 @@ export function DesktopLayout(input: {
             {!isLoadingProjects && (
               <>
                 {/* Home Apps Section */}
-                <section data-tour="apps-section" className="mb-12 rounded-[2rem] border border-white/10 bg-black/20 p-6 backdrop-blur-2xl md:p-8">
+                <section id="home-apps" data-tour="apps-section" className="mb-6 scroll-mt-20 rounded-2xl border border-slate-200/90 bg-white/85 p-6 shadow-sm backdrop-blur-xl md:p-8">
                   <div className="mb-6 flex items-center justify-between">
                     <div>
-                      <h2 className="text-2xl font-semibold text-text-primary">
-                        应用启动器
+                      <h2 className="text-xl font-semibold text-slate-950">
+                        工具与能力
                       </h2>
-                      <p className="mt-1 text-sm text-white/55">像桌面应用抽屉一样管理你的内置工具与入口</p>
+                      <p className="mt-1 text-sm text-slate-500">选择需要的能力直接开始，不必记住入口位置。</p>
                     </div>
                     <span className="text-sm text-muted-foreground">
                       {HOME_APPS.length} 个应用
@@ -359,9 +432,9 @@ export function DesktopLayout(input: {
 
                 {/* User-created Agents Section */}
                 {userAgents.filter(a => a.agentType === 'assistant' || a.agentType === 'unknown').length > 0 && (
-                  <section data-tour="agents-section" className="mb-12 rounded-[2rem] border border-white/10 bg-black/20 p-6 backdrop-blur-2xl md:p-8">
+                  <section id="home-agents" data-tour="agents-section" className="mb-6 scroll-mt-20 rounded-2xl border border-slate-200/90 bg-white/85 p-6 shadow-sm backdrop-blur-xl md:p-8">
                     <div className="flex items-center justify-between mb-6">
-                      <h2 className="text-2xl font-semibold text-text-primary">
+                      <h2 className="text-xl font-semibold text-slate-950">
                         AI 助手
                       </h2>
                       <span className="text-sm text-muted-foreground">
@@ -397,9 +470,9 @@ export function DesktopLayout(input: {
 
                 {/* User-created Role Agents Section */}
                 {userAgents.filter(a => a.agentType === 'role-agent').length > 0 && (
-                  <section data-tour="agents-section" className="mb-12 rounded-[2rem] border border-white/10 bg-black/20 p-6 backdrop-blur-2xl md:p-8">
+                  <section data-tour="agents-section" className="mb-6 rounded-2xl border border-slate-200/90 bg-white/85 p-6 shadow-sm backdrop-blur-xl md:p-8">
                     <div className="flex items-center justify-between mb-6">
-                      <h2 className="text-2xl font-semibold text-text-primary">
+                      <h2 className="text-xl font-semibold text-slate-950">
                         角色助手
                       </h2>
                       <span className="text-sm text-muted-foreground">
@@ -435,9 +508,9 @@ export function DesktopLayout(input: {
 
                 {/* User-created Skills Section */}
                 {userSkills.length > 0 && (
-                  <section data-tour="skills-section" className="mb-12 rounded-[2rem] border border-white/10 bg-black/20 p-6 backdrop-blur-2xl md:p-8">
+                  <section id="home-skills" data-tour="skills-section" className="mb-6 scroll-mt-20 rounded-2xl border border-slate-200/90 bg-white/85 p-6 shadow-sm backdrop-blur-xl md:p-8">
                     <div className="flex items-center justify-between mb-6">
-                      <h2 className="text-2xl font-semibold text-text-primary">
+                      <h2 className="text-xl font-semibold text-slate-950">
                         自定义技能
                       </h2>
                       <span className="text-sm text-muted-foreground">
