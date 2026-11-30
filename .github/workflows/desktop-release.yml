@@ -104,9 +104,11 @@ jobs:
   macos-arm64:
     name: Build macOS arm64
     if: inputs.artifact_run_id == ''
-    # macos-14 arm64 is no longer available for this runner configuration.
-    # macos-15 remains the supported GitHub-hosted Apple Silicon image.
-    runs-on: macos-15
+    # GitHub-hosted Apple Silicon capacity is not guaranteed and can cancel a
+    # queued job before it ever acquires a runner. Electron Builder supports
+    # producing an arm64 macOS target from an Intel macOS host, so use the
+    # stable Intel pool while preserving a separately signed arm64 artifact.
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
