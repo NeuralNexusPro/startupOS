@@ -104,7 +104,9 @@ jobs:
   macos-arm64:
     name: Build macOS arm64
     if: inputs.artifact_run_id == ''
-    runs-on: macos-14
+    # macos-14 arm64 is no longer available for this runner configuration.
+    # macos-15 remains the supported GitHub-hosted Apple Silicon image.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
