@@ -1,16 +1,17 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
-import type { IpcResponse } from '../../../../core/src/lib/integrations/electron/ipc-protocol';
-import { addElectronForwarder } from '../../../../core/src/modules/collaboration-runtime/facade/event-bus';
-import { persistRuntimeLLMConfig } from '../../../../core/src/lib/features/user-config';
-import type { RuntimeLLMConfig } from '../../../../core/src/lib/integrations/pi-agent/llm-config';
+import type { IpcResponse } from '@originos/core/lib/integrations/electron';
+import { addElectronForwarder } from '@originos/core/modules/collaboration-runtime/facade/event-bus';
+import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
+import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
+import { loadProjectSolutionTopologyProjection } from '@originos/core/lib/features/solution';
 
 // Dynamic import wrapper — collaboration-runtime is a heavy module
-let facade: typeof import('../../../../core/src/modules/collaboration-runtime/facade') | null = null;
+let facade: typeof import('@originos/core/modules/collaboration-runtime/facade') | null = null;
 
 async function getFacade() {
   if (!facade) {
-    facade = await import('../../../../core/src/modules/collaboration-runtime/facade');
+    facade = await import('@originos/core/modules/collaboration-runtime/facade');
   }
   return facade;
 }
@@ -59,8 +60,7 @@ export class CollaborationService {
               timestamp: new Date().toISOString(),
             };
           }
-          const f = await getFacade();
-          const topology = await f.loadProjectTopology(request.projectId);
+          const topology = await loadProjectSolutionTopologyProjection({ projectId: request.projectId });
           if (!topology) {
             return {
               success: false,
@@ -295,6 +295,39 @@ export class CollaborationService {
           };
         } catch (error) {
           return this.toErrorResponse(error, '[CollaborationService] Get blackboard failed');
+        }
+      }
+    );
+
+    // ── Task Snapshot (Story 9.44) ────────────────────────────
+
+    ipcMain.handle(
+      IPC_CHANNELS.COLLAB_SNAPSHOT_GET,
+      async (_event, request: { sessionId: string }): Promise<IpcResponse<unknown>> => {
+        try {
+          if (!request.sessionId) {
+            return {
+              success: false,
+              error: { code: 'INVALID_REQUEST', message: 'sessionId is required' },
+              timestamp: new Date().toISOString(),
+            };
+          }
+          const f = await getFacade();
+          const snapshot = await f.getSessionTaskSnapshot(request.sessionId);
+          if (!snapshot) {
+            return {
+              success: false,
+              error: { code: 'NOT_FOUND', message: 'Session not found' },
+              timestamp: new Date().toISOString(),
+            };
+          }
+          return {
+            success: true,
+            data: snapshot,
+            timestamp: new Date().toISOString(),
+          };
+        } catch (error) {
+          return this.toErrorResponse(error, '[CollaborationService] Get task snapshot failed');
         }
       }
     );

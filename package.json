@@ -1,6 +1,6 @@
 {
   "name": "originos",
-  "version": "0.3.3",
+  "version": "0.4.9",
   "private": true,
   "description": "An AI-native desktop OS prototype with Next.js, Electron, and multi-agent collaboration",
   "author": "Archersado <archersado@hotmail.com>",
@@ -107,6 +107,7 @@
     "tailwind-merge": "^2.0.0",
     "undici": "^5.0.0",
     "uuid": "^14.0.0",
+    "yaml": "2.9.0",
     "zod": "^3.25.76",
     "zustand": "^4.0.0"
   },
@@ -128,6 +129,7 @@
     "eslint-config-next": "^14.0.0",
     "eslint-plugin-import": "^2.29.0",
     "jsdom": "^23.0.0",
+    "knip": "^6.38.0",
     "postcss": "^8.0.0",
     "prettier": "^3.0.0",
     "prettier-plugin-tailwindcss": "^0.5.0",

@@ -5,6 +5,7 @@ import { X, FolderOpen, LayoutDashboard } from 'lucide-react';
 import { ResizableLayout } from './ResizableLayout';
 import { CUIDialogPanel } from './CUIDialogPanel';
 import { ArtifactDisplayPanel } from './ArtifactDisplayPanel';
+import { getProject, updateProject } from '@originos/core/lib/integrations/electron/services/project';
 import {
   normalizeRuntimeLLMConfig,
   usePersistentAgent,
@@ -12,9 +13,20 @@ import {
 import { useSettingsStore } from '@/store/settingsStore';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { ProjectWorkspace, WorkspaceWindow } from '@/components/os/workspace';
+import { SolutionDesign } from '@/components/solution/SolutionDesign';
 import { normalizeOntologyId, normalizeProjectEntryId } from '@/components/os/workspace/project-identity';
+import { canonicalToOntologyModel, loadProjectCanonicalOntology } from '@/components/os/workspace/project-canonical-ontology';
+import {
+  confirmInterviewBehaviorDraft,
+  loadInterviewBehaviorDraft,
+  type BehaviorDraftReviewDto,
+} from '@/services/interview-behavior-drafts';
 import type { OntologyModel } from '@originos/core/types';
-import { getProjectArtifact, initializeProject, updateProject, syncProjectOntology } from '@originos/core/lib/integrations/electron/services/project';
+import type { CanonicalOntology } from '@originos/core/lib/features/ontology/types';
+import {
+  isCanonicalInterviewComplete,
+  isInterviewBehaviorModelingRequired,
+} from './interview-completion';
 
 interface InterviewWindowProps {
   projectId?: string;
@@ -85,14 +97,14 @@ function InterviewHeader({ mode, onClose, projectName, projectId, ontologyId }: 
   };
 
   return (
-    <div className="native-drag-region flex items-center justify-between px-5 py-3 border-b border-white/20 shrink-0">
+    <div className="native-drag-region flex items-center justify-between px-5 py-3 border-b border-border bg-muted/40 shrink-0">
       <div className="flex items-center gap-3">
         <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center">
           <span className="text-sm font-bold text-primary">O</span>
         </div>
         <div>
-          <h1 className="text-sm font-semibold text-gray-900">{projectName ? `${projectName} · 访谈` : '项目访谈'}</h1>
-          <p className="text-xs text-gray-500">Oracle · 业务建模助手</p>
+          <h1 className="text-sm font-semibold text-foreground">{projectName ? `${projectName} · 访谈` : '项目访谈'}</h1>
+          <p className="text-xs text-muted-foreground">Oracle · 业务建模助手</p>
         </div>
       </div>
       <div className="native-no-drag flex items-center gap-2">
@@ -103,7 +115,7 @@ function InterviewHeader({ mode, onClose, projectName, projectId, ontologyId }: 
           <>
             <button
               onClick={handleOpenProjectWorkspace}
-              className="p-1.5 rounded-lg hover:bg-white/20 transition-colors text-gray-500 hover:text-gray-900"
+              className="p-1.5 rounded-lg hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
               aria-label="打开项目管理"
               title="打开项目管理"
             >
@@ -111,7 +123,7 @@ function InterviewHeader({ mode, onClose, projectName, projectId, ontologyId }: 
             </button>
             <button
               onClick={handleOpenFileWorkspace}
-              className="p-1.5 rounded-lg hover:bg-white/20 transition-colors text-gray-500 hover:text-gray-900"
+              className="p-1.5 rounded-lg hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
               aria-label="打开文件工作区"
               title="打开文件工作区"
             >
@@ -122,7 +134,7 @@ function InterviewHeader({ mode, onClose, projectName, projectId, ontologyId }: 
         {onClose && (
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-white/20 transition-colors text-gray-500 hover:text-gray-900"
+            className="p-1.5 rounded-lg hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
             aria-label="关闭"
           >
             <X className="w-4 h-4" />
@@ -133,131 +145,55 @@ function InterviewHeader({ mode, onClose, projectName, projectId, ontologyId }: 
   );
 }
 
-/**
- * 从项目 output 目录读取 interview-progress.md
- * 用于过程解析——Agent 在访谈过程中持续更新该文件，包含增量实体/关系数据
- */
-async function loadInterviewProgressModel(projectId: string): Promise<any | null> {
-  try {
-    console.log('[InterviewWindow] loadInterviewProgressModel start', { projectId });
-    const result = await getProjectArtifact(projectId, 'interview-markdown');
-    console.log('[InterviewWindow] loadInterviewProgressModel artifact result', {
-      projectId,
-      success: result.success,
-      error: result.error,
-      hasData: Boolean(result.data),
-    });
-    if (!result.success) return null;
+interface InterviewCanonicalSnapshot {
+  ontology: CanonicalOntology;
+  model: OntologyModel;
+}
 
-    // 从 interview-progress.md 中提取 ```json 代码块
-    const content = (result.data as any)?.content;
-    const jsonMatch = content.match(/```json\s*([\s\S]*?)```/);
-    if (!jsonMatch || !jsonMatch[1]) {
-      console.log('[InterviewWindow] loadInterviewProgressModel no json block', { projectId, contentLength: content?.length ?? 0 });
-      return null;
-    }
-
-    const parsed = JSON.parse(jsonMatch[1]);
-    console.log('[InterviewWindow] loadInterviewProgressModel parsed', { projectId, keys: Object.keys(parsed ?? {}) });
-    return parsed;
-  } catch (error) {
-    console.error('[InterviewWindow] loadInterviewProgressModel failed', { projectId, error });
-    return null;
-  }
+/** 通过项目绑定的 canonical ontology 读取访谈结果与完成事实。 */
+async function loadLatestCanonicalSnapshot(
+  projectId: string
+): Promise<InterviewCanonicalSnapshot | null> {
+  const result = await loadProjectCanonicalOntology(projectId);
+  return result.entry.kind === 'canonical' && result.ontology
+    ? {
+        ontology: result.ontology,
+        model: canonicalToOntologyModel(result.ontology),
+      }
+    : null;
 }
 
 /**
- * 从项目 output 目录读取 business-model.json
- * 用于结果展示——Agent 完成访谈后写入的最终业务模型
+ * 首页创建访谈项目时使用「新项目 」前缀的临时名；canonical ontology 建立后，
+ * 把访谈派生的业务名称同步回 project.json，首页卡片与窗口标题随之更新。
+ * 名称候选：本体名称（agent 可能传 projectName）→ 首个业务领域名。
+ * 用户已手动命名的项目（非临时名）不覆盖。
  */
-async function loadBusinessModelFromOutput(projectId: string): Promise<any | null> {
-  try {
-    console.log('[InterviewWindow] loadBusinessModelFromOutput start', { projectId });
-    const result = await getProjectArtifact(projectId, 'business-model');
-    console.log('[InterviewWindow] loadBusinessModelFromOutput artifact result', {
-      projectId,
-      success: result.success,
-      error: result.error,
-      hasData: Boolean(result.data),
-      keys: result.data && typeof result.data === 'object' ? Object.keys(result.data as Record<string, unknown>) : [],
-    });
-    return (result.success && result.data) ? result.data : null;
-  } catch (error) {
-    console.error('[InterviewWindow] loadBusinessModelFromOutput failed', { projectId, error });
-    return null;
-  }
-}
-
-/**
- * 统一加载模型——优先读取 business-model.json（完整数据），
- * 降级使用 interview-progress.md（渐进式/简化数据，仅在完整数据不存在时）
- */
-async function loadLatestModel(projectId: string): Promise<any | null> {
-  console.log('[InterviewWindow] loadLatestModel start', { projectId });
-  // 1. 优先从 business-model.json 读取（结果驱动，包含完整的 properties/relationships/rules）
-  const businessModel = await loadBusinessModelFromOutput(projectId);
-  if (businessModel) {
-    console.log('[InterviewWindow] loadLatestModel using business-model', { projectId });
-    return businessModel;
-  }
-  // 2. 降级从 interview-progress.md 解析（过程驱动，可能只有简化格式）
-  const progressModel = await loadInterviewProgressModel(projectId);
-  console.log('[InterviewWindow] loadLatestModel progress fallback result', { projectId, hasModel: Boolean(progressModel) });
-  return progressModel;
-}
-
-/**
- * 从项目 output 目录读取产出物，理解访谈阶段
- */
-async function loadProjectArtifacts(projectId: string): Promise<{
-  hasBusinessModel: boolean;
-  businessModel?: any;
-  phase: 'empty' | 'collecting' | 'generating' | 'preview';
-}> {
-  try {
-    console.log('[InterviewWindow] loadProjectArtifacts start', { projectId });
-    // 尝试读取项目的业务模型文件
-    const result = await getProjectArtifact(projectId, 'business-model');
-    console.log('[InterviewWindow] loadProjectArtifacts business-model result', {
-      projectId,
-      success: result.success,
-      error: result.error,
-      hasData: Boolean(result.data),
-      keys: result.data && typeof result.data === 'object' ? Object.keys(result.data as Record<string, unknown>) : [],
-    });
-    if (result.success && result.data) {
-      return {
-        hasBusinessModel: true,
-        businessModel: result.data,
-        phase: 'preview',
-      };
-    }
-  } catch (e) {
-    console.error('[InterviewWindow] Failed to load artifacts:', e);
-  }
-
-  return {
-    hasBusinessModel: false,
-    phase: 'empty',
-  };
-}
-
-/**
- * 从 Agent 消息历史中检查是否已有会话记录
- * 持久化 Agent 架构下，历史由 usePersistentAgent 管理，无需调用旧的 session API
- */
-function hasSessionHistory(messages: any[]): boolean {
-  return messages.length > 0;
+async function syncProjectNameFromOntology(projectId: string): Promise<string | null> {
+  const canonical = await loadProjectCanonicalOntology(projectId);
+  if (canonical.entry.kind !== 'canonical' || !canonical.ontology) return null;
+  const ontologyName = canonical.ontology.name?.trim() ?? '';
+  const candidate = ontologyName && ontologyName !== '项目业务模型' && ontologyName !== '业务模型'
+    ? ontologyName
+    : canonical.ontology.domains[0]?.name?.trim() ?? '';
+  if (!candidate) return null;
+  const response = await getProject(projectId);
+  if (!response.success || !response.data) return null;
+  const currentName = response.data.name?.trim() ?? '';
+  if (!currentName.startsWith('新项目')) return null;
+  const updated = await updateProject(projectId, { name: candidate });
+  return updated.success && updated.data ? updated.data.name : null;
 }
 
 /**
  * 将业务模型 JSON 转换为 OntologyModel 用于右侧预览
  */
 
-function businessModelToOntology(model: any): OntologyModel {
+/** Legacy display-only projection; it is never used as a project data source. */
+export function legacyModelToPreview(model: any): OntologyModel {
   const now = Date.now();
   const nodes = [];
-  console.log('[businessModelToOntology] start', {
+  console.log('[legacyModelToPreview] start', {
     hasModel: Boolean(model),
     keys: model && typeof model === 'object' ? Object.keys(model) : [],
     entitiesCount: Array.isArray(model?.entities) ? model.entities.length : 0,
@@ -294,7 +230,7 @@ function businessModelToOntology(model: any): OntologyModel {
         description: String(value),
       }));
 
-      console.log(`[businessModelToOntology] Entity "${entityName}" has ${children.length} properties:`, children.map(c => c.name));
+      console.log(`[legacyModelToPreview] Entity "${entityName}" has ${children.length} properties:`, children.map(c => c.name));
 
       nodes.push({
         id: nodeId,
@@ -328,7 +264,7 @@ function businessModelToOntology(model: any): OntologyModel {
 
         // 跳过无效关系（from 或 to 为空）
         if (!fromName || !toName) {
-          console.warn('[businessModelToOntology] Skipping invalid relationship:', rel);
+          console.warn('[legacyModelToPreview] Skipping invalid relationship:', rel);
           continue;
         }
 
@@ -403,25 +339,34 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
-  const resolvedProjectName = useMemo(
-    () => projectName ?? '项目访谈',
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
-  );
+  // 展示名是可变的：访谈产出业务模型后会把派生名称同步回 project.json。
+  // 初始值取挂载时传入的 projectName，之后随 getProject / updateProject 刷新。
+  const [resolvedProjectName, setResolvedProjectName] = useState(projectName ?? '项目访谈');
   // Upload path for project files
   const projectUploadBase = `data/projects/${resolvedProjectId}`;
   const [displayMode, setDisplayMode] = useState<'empty' | 'collecting' | 'generating' | 'preview'>('empty');
   const [ontology, setOntology] = useState<OntologyModel | null>(null);
   const [selectedEntity, setSelectedEntity] = useState<string | undefined>();
-  const [activeTab, setActiveTab] = useState<'图谱' | '实体' | '关系' | '规则'>('图谱');
-  const [projectUpdated, setProjectUpdated] = useState(false);
-  const hasCheckedHistory = useRef(false); // 防止重复触发
+  const [activeTab, setActiveTab] = useState<'图谱' | '实体' | '关系' | '行动' | '规则'>('图谱');
+  const [legacyMigrationRequired, setLegacyMigrationRequired] = useState(false);
+  const [behaviorDraftReview, setBehaviorDraftReview] = useState<BehaviorDraftReviewDto | null>(null);
+  const [behaviorModelingRequired, setBehaviorModelingRequired] = useState(false);
+  const [isConfirmingBehaviorDraft, setIsConfirmingBehaviorDraft] = useState(false);
+  const [behaviorDraftError, setBehaviorDraftError] = useState<string | undefined>();
+  const [interviewComplete, setInterviewComplete] = useState(false);
+  const hasStartedGreeting = useRef(false); // 防止重复触发
   const displayModeRef = useRef<'empty' | 'collecting' | 'generating' | 'preview'>('empty');
 
   const setDisplayModeSync = useCallback((mode: 'empty' | 'collecting' | 'generating' | 'preview') => {
     displayModeRef.current = mode;
     setDisplayMode(mode);
   }, []);
+
+  const refreshBehaviorDraft = useCallback(async () => {
+    if (!projectId) return;
+    const draft = await loadInterviewBehaviorDraft(resolvedProjectId, resolvedSessionId);
+    setBehaviorDraftReview(draft);
+  }, [projectId, resolvedProjectId, resolvedSessionId]);
 
   const getEffectiveConfig = useSettingsStore((s) => s.getEffectiveConfig);
   const llmConfig = useMemo(() => {
@@ -454,23 +399,24 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
         resolvedProjectId,
         resolvedOntologyId,
       });
-      // 确保项目输出目录结构已创建
-      try {
-        await initializeProject(resolvedProjectId);
-        console.log('[InterviewWindow] Project output directories initialized', { resolvedProjectId });
-      } catch (e) {
-        console.warn('[InterviewWindow] Failed to initialize output directories:', { resolvedProjectId, error: e });
-      }
-
-      // 加载产出物
-      const artifacts = await loadProjectArtifacts(resolvedProjectId);
-      console.log('[InterviewWindow] loadArtifacts result', {
-        resolvedProjectId,
-        hasBusinessModel: artifacts.hasBusinessModel,
-        phase: artifacts.phase,
-      });
-      if (artifacts.hasBusinessModel && artifacts.businessModel) {
-        const converted = businessModelToOntology(artifacts.businessModel);
+      // 恢复历史会话时以 project.json 中的最新名称为准（可能已在别处重命名）。
+      getProject(resolvedProjectId)
+        .then((response) => {
+          if (response.success && response.data?.name) {
+            setResolvedProjectName(response.data.name);
+          }
+        })
+        .catch(() => undefined);
+      const canonical = await loadProjectCanonicalOntology(resolvedProjectId);
+      setLegacyMigrationRequired(canonical.entry.kind === 'legacy_migration_required');
+      const canonicalOntology = canonical.entry.kind === 'canonical' ? canonical.ontology : undefined;
+      setInterviewComplete(isCanonicalInterviewComplete(canonicalOntology));
+      setBehaviorModelingRequired(isInterviewBehaviorModelingRequired(canonicalOntology));
+      const model = canonicalOntology
+        ? canonicalToOntologyModel(canonicalOntology)
+        : null;
+      if (model && canonicalOntology) {
+        const converted = model;
         console.log('[InterviewWindow] Converted ontology:', {
           totalNodes: converted.nodes.length,
           entities: converted.nodes.filter(n => n.type === 'entity').map(n => ({
@@ -480,94 +426,42 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
           }))
         });
         setOntology(converted);
-        setDisplayMode(artifacts.phase);
-        console.log('[InterviewWindow] Loaded artifacts, phase:', artifacts.phase);
+        setDisplayMode('preview');
+        console.log('[InterviewWindow] Loaded canonical ontology');
       }
+      await refreshBehaviorDraft();
     };
 
     loadArtifacts().catch(console.error);
-  }, [projectId, resolvedProjectId, resolvedOntologyId, sessionId]);
+  }, [projectId, resolvedProjectId, resolvedOntologyId, sessionId, refreshBehaviorDraft]);
 
-  // 发送初始触发消息，启动访谈流程
-  // 注意：只在无历史消息时才发送触发消息
+  // 每次进入访谈窗口都由 Agent 根据已恢复的历史与项目上下文开启或接续流程。
+  // 产物加载由上面的 effect 独立处理，不能让本体读取失败阻断开场。
   useEffect(() => {
-    if (!isInitialized || hasCheckedHistory.current || piMessages.length > 0 || isThinking) {
+    if (!isInitialized || hasStartedGreeting.current || isThinking) {
       return;
     }
+    hasStartedGreeting.current = true;
+    triggerGreeting().catch((error) => console.error('[InterviewWindow] Failed to start interview greeting', error));
+  }, [isInitialized, isThinking, triggerGreeting]);
 
-    const shouldAutoStart = async () => {
-      hasCheckedHistory.current = true;
+  const handleProjectComplete = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('project:updated', {
+      detail: { projectId: resolvedProjectId },
+    }));
+    onComplete?.({ projectId: resolvedProjectId, canonicalOntology: true });
+  }, [resolvedProjectId, onComplete]);
 
-      // 持久化 Agent 架构下，历史由 piMessages 管理，直接检查即可
-      if (hasSessionHistory(piMessages)) {
-        console.log('[InterviewWindow] Found existing session history, skipping auto-start');
-        return;
-      }
-
-      // 检查是否已有业务模型，决定初始行为
-      const existingModel = await loadBusinessModelFromOutput(resolvedProjectId);
-      if (existingModel) {
-        console.log('[InterviewWindow] Existing business model found, triggering review mode', { resolvedProjectId });
-        // 已有模型：显示已有数据，触发 Agent 生成审阅问候语
-        const converted = businessModelToOntology(existingModel);
-        if (converted.nodes.length > 0) {
-          setOntology(converted);
-          setDisplayModeSync('preview');
-        }
-        // 触发 Agent 自动生成问候语（不显示用户消息）
-        triggerGreeting().catch(console.error);
-      } else {
-      console.log('[InterviewWindow] No history found, starting interview', { resolvedProjectId });
-      sendMessageStream('开始项目访谈').catch(console.error);
-      }
-    };
-
-    shouldAutoStart().catch(console.error);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isInitialized]);
-
-  const handleProjectComplete = useCallback((model: any) => {
-    if (!projectUpdated && model.projectName && projectId) {
-      setProjectUpdated(true);
-      console.log('[InterviewWindow] handleProjectComplete start', {
-        rawProjectId: projectId,
-        resolvedProjectId,
-      });
-      updateProject(resolvedProjectId, {
-        name: model.projectName,
-        description: model.background || '',
-        domain: model.industry || '未知',
-        status: 'active',
-        metadata: {
-          interviewStatus: 'completed',
-          completedAt: Date.now(),
-        },
+  // 访谈首次产出本体时，把派生出的业务名称同步回 project.json 并刷新标题。
+  // project:updated 已让首页重新拉取列表；这里只负责本地标题状态。
+  const syncProjectName = useCallback(() => {
+    if (!projectId) return;
+    syncProjectNameFromOntology(resolvedProjectId)
+      .then((nextName) => {
+        if (nextName) setResolvedProjectName(nextName);
       })
-      .then((updatedProject) => {
-        console.log('[InterviewWindow] Project updated to active status', { resolvedProjectId });
-        window.dispatchEvent(new CustomEvent('project:updated', {
-          detail: {
-            projectId: resolvedProjectId,
-            project: updatedProject,
-          },
-        }));
-        onComplete?.({ projectId: resolvedProjectId, businessModel: model });
-        // Sync business-model.json to ontology-data-store
-        return syncProjectOntology(resolvedProjectId);
-      })
-      .then((syncResult) => {
-        if (syncResult?.success) {
-          console.log('[InterviewWindow] Ontology synced:', syncResult.data);
-        }
-      })
-      .catch((error) => {
-        console.error('[InterviewWindow] handleProjectComplete failed', {
-          resolvedProjectId,
-          error,
-        });
-      });
-    }
-  }, [projectId, resolvedProjectId, onComplete, projectUpdated]);
+      .catch((error) => console.warn('[InterviewWindow] project name sync failed', error));
+  }, [projectId, resolvedProjectId]);
 
   // 监听工具执行完成后，主动刷新右侧面板模型数据
   // 只在工具执行完成时加载一次，避免轮询
@@ -577,29 +471,22 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
     const lastTool = toolExecutions[toolExecutions.length - 1];
     if (!lastTool || lastTool.status !== 'completed') return;
 
-    // 检测是否编辑了 business-model.json 或 interview-progress.md
-    // tool_end 的 result 结构为 AgentToolResult: { content: [...], details: { filePath, ... } }
-    const result = (lastTool as any).result as Record<string, unknown> | undefined;
-    const details = result?.['details'] as Record<string, unknown> | undefined;
-    const filePath = ((details?.['filePath'] as string) ?? (result?.['filePath'] as string) ?? '');
-    const isModelFile = filePath.includes('business-model.json') || filePath.includes('interview-progress.md');
+    refreshBehaviorDraft().catch((error) => console.warn('[InterviewWindow] behavior draft refresh failed', error));
 
-    // 不在预览模式时跳过，除非是模型文件本身被编辑
-    if (displayModeRef.current === 'preview' && !isModelFile) return;
+    loadLatestCanonicalSnapshot(resolvedProjectId).then(snapshot => {
+      if (!snapshot) {
+        setInterviewComplete(false);
+        return;
+      }
+      const { model } = snapshot;
+      setInterviewComplete(isCanonicalInterviewComplete(snapshot.ontology));
+      setBehaviorModelingRequired(isInterviewBehaviorModelingRequired(snapshot.ontology));
+      if (model.nodes.length === 0) return;
+      setOntology(model);
 
-    console.log('[InterviewWindow] tool completed, refreshing model', {
-      rawProjectId: projectId,
-      resolvedProjectId,
-      filePath,
-      isModelFile,
-      displayMode: displayModeRef.current,
-    });
-
-    loadLatestModel(resolvedProjectId).then(model => {
-      if (!model) return;
-      const converted = businessModelToOntology(model);
-      if (converted.nodes.length === 0) return;
-      setOntology(converted);
+      if (model.nodes.length >= 1) {
+        syncProjectName();
+      }
 
       // 首次识别到业务概念时切换到 collecting
       if (displayModeRef.current === 'empty') {
@@ -607,12 +494,12 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
       }
 
       // 业务概念足够时切换到 preview
-      if (converted.nodes.length >= 2) {
+      if (model.nodes.length >= 2) {
         setDisplayModeSync('preview');
-        handleProjectComplete(model);
+        handleProjectComplete();
       }
     }).catch(console.error);
-  }, [toolExecutions, projectId, resolvedProjectId, handleProjectComplete]);
+  }, [toolExecutions, projectId, resolvedProjectId, handleProjectComplete, refreshBehaviorDraft, syncProjectName]);
 
   // 监听主进程 artifact_changed 事件，刷新右侧图谱
   // 解决 toolExecutions useEffect 只检查最后一个工具的缺陷
@@ -620,21 +507,57 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
     if (!projectId || artifactVersion === 0) return;
 
     console.log('[InterviewWindow] artifact_changed detected, refreshing model', { artifactVersion, resolvedProjectId });
-    loadLatestModel(resolvedProjectId).then(model => {
-      if (!model) return;
-      const converted = businessModelToOntology(model);
-      if (converted.nodes.length === 0) return;
-      setOntology(converted);
+    loadLatestCanonicalSnapshot(resolvedProjectId).then(snapshot => {
+      if (!snapshot) {
+        setInterviewComplete(false);
+        return;
+      }
+      const { model } = snapshot;
+      setInterviewComplete(isCanonicalInterviewComplete(snapshot.ontology));
+      setBehaviorModelingRequired(isInterviewBehaviorModelingRequired(snapshot.ontology));
+      if (model.nodes.length === 0) return;
+      setOntology(model);
+
+      if (model.nodes.length >= 1) {
+        syncProjectName();
+      }
 
       if (displayModeRef.current === 'empty') {
         setDisplayModeSync('collecting');
       }
-      if (converted.nodes.length >= 2) {
+      if (model.nodes.length >= 2) {
         setDisplayModeSync('preview');
-        handleProjectComplete(model);
+        handleProjectComplete();
       }
     }).catch(console.error);
-  }, [artifactVersion, projectId, resolvedProjectId, handleProjectComplete]);
+    refreshBehaviorDraft().catch((error) => console.warn('[InterviewWindow] behavior draft refresh failed', error));
+  }, [artifactVersion, projectId, resolvedProjectId, handleProjectComplete, refreshBehaviorDraft, syncProjectName]);
+
+  const handleConfirmBehaviorDraft = useCallback(async () => {
+    if (!behaviorDraftReview || isConfirmingBehaviorDraft) return;
+    setIsConfirmingBehaviorDraft(true);
+    setBehaviorDraftError(undefined);
+    try {
+      const published = await confirmInterviewBehaviorDraft(resolvedProjectId, behaviorDraftReview);
+      setBehaviorDraftReview(published);
+      const snapshot = await loadLatestCanonicalSnapshot(resolvedProjectId);
+      if (snapshot) {
+        const { model } = snapshot;
+        setInterviewComplete(isCanonicalInterviewComplete(snapshot.ontology));
+        setBehaviorModelingRequired(isInterviewBehaviorModelingRequired(snapshot.ontology));
+        setOntology(model);
+        if (model.nodes.length >= 1) {
+          syncProjectName();
+        }
+        setDisplayModeSync('preview');
+      }
+    } catch (error) {
+      setBehaviorDraftError(error instanceof Error ? error.message : '草稿未能发布，请刷新后重试。');
+      await refreshBehaviorDraft().catch(() => undefined);
+    } finally {
+      setIsConfirmingBehaviorDraft(false);
+    }
+  }, [behaviorDraftReview, isConfirmingBehaviorDraft, refreshBehaviorDraft, resolvedProjectId, setDisplayModeSync, syncProjectName]);
 
   // 转换消息格式给 CUIDialogPanel
   const messages = useMemo(() => {
@@ -644,6 +567,7 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
         role: m.role as 'user' | 'assistant',
         content: m.content,
         timestamp: m.timestamp || Date.now(),
+        isStreaming: m.isStreaming,
         usage: m.usage,
         contextTokenEstimate: m.contextTokenEstimate,
       }));
@@ -662,8 +586,43 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
     console.log('[InterviewWindow] Entity clicked:', entityName);
   };
 
+  const handleLegacyMigrationCompleted = useCallback(async () => {
+    const canonical = await loadProjectCanonicalOntology(resolvedProjectId);
+    if (canonical.entry.kind !== 'canonical' || !canonical.ontology) return;
+    setInterviewComplete(isCanonicalInterviewComplete(canonical.ontology));
+    setBehaviorModelingRequired(isInterviewBehaviorModelingRequired(canonical.ontology));
+    setOntology(canonicalToOntologyModel(canonical.ontology));
+    setLegacyMigrationRequired(false);
+    setDisplayModeSync('preview');
+    await refreshBehaviorDraft();
+  }, [refreshBehaviorDraft, resolvedProjectId, setDisplayModeSync]);
+
+  const handleOpenSolutionDesign = useCallback(() => {
+    const windowManager = AppWindowManager.getInstance();
+    windowManager.openComponentWindow(
+      `solution-design-${resolvedProjectId}`,
+      `${resolvedProjectName} · AI 解决方案`,
+      SolutionDesign,
+      {
+        projectId: resolvedProjectId,
+        projectName: resolvedProjectName,
+        ontologyId: resolvedOntologyId ?? undefined,
+      },
+      {
+        position: { width: 900, height: 700 },
+        constraints: { minWidth: 700, minHeight: 500 },
+        metadata: {
+          entryType: 'solution',
+          entryId: resolvedProjectId,
+          sessionId: `solution-${resolvedProjectId}`,
+          projectId: resolvedProjectId,
+        },
+      }
+    );
+  }, [resolvedOntologyId, resolvedProjectId, resolvedProjectName]);
+
   return (
-    <div className="h-full flex flex-col">
+    <div className="light h-full flex flex-col bg-background text-foreground">
       <InterviewHeader
         mode={displayMode}
         onClose={onClose}
@@ -683,6 +642,8 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
               uploadBasePath={projectUploadBase}
               onStop={abort}
               isGenerating={isThinking}
+              interviewComplete={interviewComplete}
+              onOpenSolutionDesign={handleOpenSolutionDesign}
             />
           }
           rightPanel={
@@ -693,6 +654,14 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
               selectedEntity={selectedEntity}
               activeTab={activeTab}
               onTabChange={setActiveTab}
+              legacyMigrationRequired={legacyMigrationRequired}
+              projectId={resolvedProjectId}
+              onLegacyMigrationCompleted={() => void handleLegacyMigrationCompleted()}
+              behaviorDraftReview={behaviorDraftReview ?? undefined}
+              onConfirmBehaviorDraft={handleConfirmBehaviorDraft}
+              isConfirmingBehaviorDraft={isConfirmingBehaviorDraft}
+              behaviorDraftError={behaviorDraftError}
+              behaviorModelingRequired={behaviorModelingRequired}
             />
           }
           defaultLeftWidth={400}

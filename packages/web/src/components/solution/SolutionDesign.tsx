@@ -5,12 +5,17 @@ import { Loader2, Sparkles, Network, MessageSquare, FolderOpen } from 'lucide-re
 import { initializeSolution, listSolutions, getSolution } from '@originos/core/lib/integrations/electron/services/project';
 import { CUIDialogPanel } from '@/components/interview/CUIDialogPanel';
 import { SolutionGraphView } from './TopologyGraph';
+import type { TopologyAgent, TopologySkill } from './solution-topology';
 import { SolutionList } from './SolutionList';
 import { WorkspaceWindow } from '@/components/os/workspace';
 import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/client-hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { useSettingsStore } from '@/store/settingsStore';
 import { AppWindowManager } from '@/services/AppWindowManager';
+import { SolutionContractPublishingContainer } from './SolutionContractPublishingContainer';
+import { SolutionOutputAcceptancePanel } from './SolutionOutputAcceptancePanel';
+
+import type { SolutionDesignStatus } from '@originos/core/lib/features/solution';
 
 interface Message {
   role: 'user' | 'assistant';
@@ -22,38 +27,12 @@ interface Message {
 interface SolutionManifest {
   solutionId: string;
   solutionVersion: string;
+  status: SolutionDesignStatus;
   modelingDimension: 'task' | 'role';
   businessGoal: string;
-  agents: Array<{
-    id: string;
-    name: string;
-    type: 'agent' | 'role-agent';
-    responsibility: string;
-    domain: string;
-    derivedFrom?: string[];
-    ontologyOperations?: Array<{
-      objectType: string;
-      operations: string[];
-    }>;
-    skills?: Array<string | { name?: string; id?: string; capability?: string; code?: string; description?: string; inputContract?: unknown; outputContract?: unknown }>;
-    collaborations: Array<{
-      targetAgentId: string;
-      targetAgentName: string;
-      type: 'trigger' | 'notify' | 'depend';
-      description: string;
-    }>;
-  }>;
-  skills?: Array<{
-    id: string;
-    name: string;
-    code: string;
-    description: string;
-    capability: string;
-    inputContract?: unknown;
-    outputContract?: unknown;
-    derivedFrom?: string[];
-    dependsOn?: string[];
-  }>;
+  agents: TopologyAgent[];
+  skills?: TopologySkill[];
+  topologyViews?: unknown;
 }
 
 interface SolutionDesignProps {
@@ -239,8 +218,14 @@ export function SolutionDesign({
 
       const { manifest: m, agents, skills, solutionVersion } = result.data as { manifest: Record<string, unknown>; agents: unknown[]; skills: unknown[]; solutionVersion: string };
       const normalized: SolutionManifest = {
-        solutionId: projectId,
+        solutionId:
+          typeof m['solutionId'] === 'string' ? m['solutionId'] : projectId,
         solutionVersion: solutionVersion,
+        topologyViews: m['topologyViews'],
+        status:
+          m['status'] === 'reviewing' || m['status'] === 'confirmed'
+            ? m['status']
+            : 'draft',
         modelingDimension: (m as any).modeling?.dimension === 'role' ? 'role' : 'task',
         businessGoal: (m as any).businessModelSummary?.goal || '',
         agents: agents as SolutionManifest['agents'],
@@ -258,8 +243,8 @@ export function SolutionDesign({
       agents: manifest.agents.map(agent => ({
         ...agent,
         collaborations: (agent.collaborations || []).map(c => ({
-          targetAgentId: (c as any).targetAgentId || (c as any).target,
-          targetAgentName: (c as any).targetAgentName || (c as any).target || '',
+          targetAgentId: c.targetAgentId || c.target,
+          targetAgentName: c.targetAgentName || c.target || '',
           type: c.type,
           description: c.description,
         })),
@@ -352,21 +337,21 @@ export function SolutionDesign({
 
   if (isInitializing) {
     return (
-      <div className="flex items-center justify-center h-full min-h-[400px]">
+      <div className="light solution-light-surface flex h-full min-h-[400px] items-center justify-center bg-background text-foreground">
         <div className="text-center space-y-4">
           <Loader2 className="w-8 h-8 animate-spin mx-auto text-primary" />
-          <p className="text-sm text-text-secondary">正在读取业务模型，分析中...</p>
+          <p className="text-sm text-muted-foreground">正在读取业务模型，分析中...</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex min-h-0 flex-col h-full min-h-[500px]">
+    <div className="light solution-light-surface flex h-full min-h-[500px] min-h-0 flex-col overflow-hidden bg-background text-foreground">
       {/* Header */}
-      <div className="native-drag-region flex items-center gap-2 px-4 py-3 border-b border-white/20">
+      <div className="native-drag-region flex items-center gap-2 border-b border-border bg-card px-4 py-3">
         <Sparkles className="w-4 h-4 text-primary" />
-        <span className="text-sm font-medium text-gray-900">AI 解决方案设计</span>
+        <span className="text-sm font-medium text-foreground">AI 解决方案设计</span>
 
         <div className="native-no-drag flex items-center gap-1 ml-4">
           <button
@@ -374,7 +359,7 @@ export function SolutionDesign({
             className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs transition-colors ${
               activeTab === 'chat'
                 ? 'bg-primary/20 text-primary font-medium'
-                : 'text-gray-500 hover:text-gray-900'
+                : 'text-muted-foreground hover:text-foreground hover:bg-muted'
             }`}
           >
             <MessageSquare className="w-3 h-3" />
@@ -386,7 +371,7 @@ export function SolutionDesign({
               className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs transition-colors ${
                 activeTab === 'topology'
                   ? 'bg-primary/20 text-primary font-medium'
-                  : 'text-gray-500 hover:text-gray-900'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted'
               }`}
             >
               <Network className="w-3 h-3" />
@@ -395,7 +380,7 @@ export function SolutionDesign({
           )}
         </div>
 
-        <span className="text-xs font-medium text-gray-900 ml-auto">{projectName}</span>
+        <span className="ml-auto text-xs font-medium text-foreground">{projectName}</span>
 
         <button
           onClick={() => {
@@ -423,7 +408,7 @@ export function SolutionDesign({
               }
             );
           }}
-          className="native-no-drag p-1.5 rounded-lg hover:bg-white/20 transition-colors text-gray-600 hover:text-gray-900"
+          className="native-no-drag rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           aria-label="打开工作区"
           title="打开工作区"
         >
@@ -440,7 +425,7 @@ export function SolutionDesign({
         />
 
         {/* Main content */}
-        <div className="min-w-0 flex-1 overflow-hidden">
+        <div className="relative min-w-0 flex-1 overflow-hidden">
           {/* Chat Tab */}
           {activeTab === 'chat' && (
             <div className="flex min-h-0 flex-col h-full">
@@ -461,7 +446,7 @@ export function SolutionDesign({
                 <div className="px-4 pb-3">
                   <button
                     onClick={onCancel}
-                    className="text-sm text-gray-600 hover:text-gray-900 transition-colors"
+                    className="text-sm text-muted-foreground transition-colors hover:text-foreground"
                   >
                     取消设计
                   </button>
@@ -472,12 +457,15 @@ export function SolutionDesign({
 
           {/* Topology Tab */}
           {activeTab === 'topology' && manifest && (
-            <div className="flex-1 overflow-y-auto p-6">
+            <div
+              aria-label="解决方案拓扑内容"
+              className="solution-scrollbar absolute inset-0 overflow-y-scroll bg-slate-50 p-6 pb-10"
+            >
               <div className="mb-4">
-                <h3 className="text-sm font-semibold text-gray-900 mb-1">
+                <h3 className="mb-1 text-sm font-semibold text-foreground">
                   {manifest.businessGoal || 'Agent 协作拓扑'}
                 </h3>
-                <div className="flex items-center gap-3 text-xs text-gray-500">
+                <div className="flex items-center gap-3 text-xs text-muted-foreground">
                   <span>版本 {manifest.solutionVersion}</span>
                   <span>·</span>
                   <span>{manifest.modelingDimension === 'task' ? '事的维度' : '人的维度'}</span>
@@ -486,27 +474,46 @@ export function SolutionDesign({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
-                <SolutionGraphView agents={manifest.agents as any} skillDefs={manifest.skills} />
+              <div className="rounded-xl border border-border bg-card p-4 shadow-sm">
+                <SolutionGraphView
+                  agents={manifest.agents}
+                  skillDefs={manifest.skills}
+                  topologyViews={manifest.topologyViews}
+                  solutionVersion={manifest.solutionVersion}
+                />
               </div>
 
-              <div className="mt-4 flex flex-wrap gap-4 text-xs text-gray-600">
-                <div className="flex items-center gap-1.5">
-                  <div className="w-3 h-3 rounded-full border border-blue-500 bg-blue-500/20" />
-                  Agent
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <div className="w-3 h-3 rounded-full border border-violet-500 bg-violet-500/20" />
-                  RoleAgent
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <div className="w-8 h-0.5 bg-orange-500" />
-                  触发
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <div className="w-8 h-0.5 bg-green-500" />
-                  通知
-                </div>
+              <div className="mt-4">
+                <SolutionOutputAcceptancePanel
+                  key={`acceptance:${manifest.solutionId}:${manifest.solutionVersion}`}
+                  projectId={projectId}
+                  solutionId={manifest.solutionId}
+                  solutionVersion={manifest.solutionVersion}
+                  agents={manifest.agents}
+                  skills={manifest.skills ?? []}
+                  onCreateVersion={() => {
+                    setActiveTab('chat');
+                    void handleSendMessage(
+                      `请基于方案 ${manifest.solutionVersion} 创建一个新版本。`
+                    );
+                  }}
+                />
+              </div>
+
+              <div className="mt-4">
+                <SolutionContractPublishingContainer
+                  key={`${manifest.solutionId}:${manifest.solutionVersion}`}
+                  projectId={projectId}
+                  solutionId={manifest.solutionId}
+                  solutionVersion={manifest.solutionVersion}
+                  designStatus={manifest.status}
+                  onCreateVersion={() => {
+                    setActiveTab('chat');
+                    void handleSendMessage(
+                      `请基于方案 ${manifest.solutionVersion} 创建一个新版本。`
+                    );
+                  }}
+                />
               </div>
             </div>
           )}
@@ -529,8 +536,14 @@ export const ExtendedSolutionDesign = ({ projectId, projectName }: SolutionDesig
         if (bundleResult?.success && bundleResult.data) {
           const { manifest: m, agents, skills, solutionVersion } = bundleResult.data as { manifest: Record<string, unknown>; agents: unknown[]; skills: unknown[]; solutionVersion: string };
           setManifest({
-            solutionId: projectId,
+            solutionId:
+              typeof m['solutionId'] === 'string' ? m['solutionId'] : projectId,
             solutionVersion: solutionVersion,
+            topologyViews: m['topologyViews'],
+            status:
+              m['status'] === 'reviewing' || m['status'] === 'confirmed'
+                ? m['status']
+                : 'draft',
             modelingDimension: (m as any).modeling?.dimension === 'role' ? 'role' : 'task',
             businessGoal: (m as any).businessModelSummary?.goal || '',
             agents: agents as SolutionManifest['agents'],
@@ -543,16 +556,21 @@ export const ExtendedSolutionDesign = ({ projectId, projectName }: SolutionDesig
 
   if (!manifest) {
     return (
-      <div className="flex items-center justify-center py-10 text-gray-600">
+      <div className="light flex items-center justify-center bg-background py-10 text-muted-foreground">
         <Loader2 className="animate-spin mr-2" /> 加载解决方案数据中...
       </div>
     );
   }
 
   return (
-    <div className="space-y-4">
+    <div className="light space-y-4 bg-background text-foreground">
       <h2 className="text-lg font-semibold">AI 解决方案协作图谱 — {projectName}</h2>
-      <SolutionGraphView agents={manifest.agents as any} skillDefs={manifest.skills} />
+      <SolutionGraphView
+        agents={manifest.agents}
+        skillDefs={manifest.skills}
+        topologyViews={manifest.topologyViews}
+        solutionVersion={manifest.solutionVersion}
+      />
     </div>
   );
 };

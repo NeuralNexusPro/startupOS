@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PerceptionConnectorConfigStore } from '../../../../../../core/src/modules/perception-runtime';
-import type { ChannelMessageIngress } from '../../../../../../core/src/modules/channel-runtime';
+import { PerceptionConnectorConfigStore } from '@originos/core/modules/perception-runtime';
+import type { ChannelMessageIngress } from '@originos/core/modules/channel-runtime';
 import { IPC_CHANNELS } from '../../../ipc-protocol';
 import { PerceptionPluginHostService } from '../perception-plugin-host-service';
 
@@ -14,6 +14,7 @@ vi.mock('electron', () => ({
 }));
 vi.mock('imapflow', () => ({ ImapFlow: class {
   usable = true;
+  on = vi.fn();
   connect = mocks.connect;
   mailboxOpen = mocks.mailboxOpen;
   logout = vi.fn();
@@ -26,7 +27,13 @@ vi.mock('@originos/perception-plugin-dingtalk', async () => vi.importActual('../
 
 const settings = { host: 'imap.example.test', port: 993, secure: true, username: 'test@example.test', authMode: 'password', mailbox: 'INBOX', pollIntervalSeconds: 60 };
 const request = { pluginId: 'originos.email', connectorId: 'email-test', settings, secrets: { secret: 'test-only-secret' } };
-type Provision = (event: unknown, input: typeof request) => Promise<{ success: boolean }>;
+type ProvisionInput = {
+  pluginId: string;
+  connectorId: string;
+  settings: Record<string, unknown>;
+  secrets: Record<string, unknown>;
+};
+type Provision = (event: unknown, input: ProvisionInput) => Promise<{ success: boolean }>;
 let directory: string;
 let store: PerceptionConnectorConfigStore;
 let provision: Provision;
@@ -75,7 +82,16 @@ describe('Email plugin activation', () => {
     expect(store.get(request.connectorId)).toEqual(saved);
   });
   it('does not add email verification records to other plugins', async () => {
-    expect(await provision(undefined, { ...request, pluginId: 'originos.dingtalk', connectorId: 'dingtalk-test' })).toMatchObject({ success: true });
+    // DingTalk has had a real provision step since ae509e7, so supply its own
+    // settings/secrets; the assertion is that the email testReceipt is absent.
+    const dingtalkRequest = {
+      ...request,
+      pluginId: 'originos.dingtalk',
+      connectorId: 'dingtalk-test',
+      settings: { appId: 'ding-app', robotCode: 'ding-robot' },
+      secrets: { appSecret: 'ding-secret' },
+    };
+    expect(await provision(undefined, dingtalkRequest)).toMatchObject({ success: true });
     expect(store.get('dingtalk-test')?.settings).not.toHaveProperty('testReceipt');
     expect(mocks.connect).not.toHaveBeenCalled();
   });

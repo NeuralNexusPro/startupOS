@@ -30,6 +30,72 @@ import fs from 'fs/promises';
 import path from 'path';
 import { getDataRoot } from '../../paths';
 import type { RuntimeLLMConfig } from '../../integrations/pi-agent/llm-config';
+import { ProjectOntologyEntryService } from '../project';
+import { extractDisplayContent } from '../../integrations/pi-agent/display-content';
+import type { AgentMessage } from '../../../types/agent';
+
+function persistInterviewHistory(memoryCore: MemoryCore, messages: AgentMessage[]): void {
+	const block = memoryCore.memory.getBlock('访谈笔记');
+	const limit = block?.limit ?? 2_000;
+	const transcript = messages
+		.filter((message) => message.role === 'user' || message.role === 'assistant')
+		.slice(-16)
+		.map((message) => `**${message.role === 'user' ? '用户' : 'Oracle'}：** ${extractDisplayContent(message.content)}`)
+		.join('\n\n');
+	const value = `访谈历史（最近 ${Math.min(messages.length, 16)} 条；完整逐条记录保存在本会话历史中）\n\n${transcript}`.slice(0, limit);
+	if (block) {
+		memoryCore.memory.setBlock('访谈笔记', value);
+	} else {
+		memoryCore.memory.createBlock({ label: '访谈笔记', description: '最近访谈上下文和确认信息', limit, namespace: 'interview' }, value);
+	}
+}
+
+const LEGACY_INTERVIEW_ONTOLOGY_TOOLS = new Set([
+	'query_ontology',
+	'create_domain',
+	'create_concept',
+	'search_ontology',
+]);
+
+const INTERVIEW_DEFAULT_ALLOWED_TOOLS = [
+	'write_file',
+	'read_file',
+	'edit_file',
+	'list_files',
+	'delete_file',
+	'read_document',
+	'read_spreadsheet',
+	'list_document_structure',
+	'extract_document_tables',
+	'execute_command',
+	'record_project_interview_observation',
+	'save_project_interview_behavior_draft',
+	'review_project_interview_behavior_draft',
+	'get_current_time',
+];
+
+/**
+ * Project interviews have one authoritative ontology write path. Older project
+ * Tool.md files exposed generic ontology-data-store tools, which could create
+ * objects that the canonical graph deliberately does not project.
+ */
+function normalizeInterviewToolAccess(agentDefinition: AgentDefinition, toolDefinition: ToolDefinition): void {
+	if (agentDefinition.agentType !== 'interview') return;
+
+	if (toolDefinition.allowedTools.length === 0) {
+		toolDefinition.allowedTools = [...INTERVIEW_DEFAULT_ALLOWED_TOOLS];
+		return;
+	}
+
+	toolDefinition.allowedTools = toolDefinition.allowedTools.filter(
+		(toolName) => !LEGACY_INTERVIEW_ONTOLOGY_TOOLS.has(toolName),
+	);
+	for (const toolName of INTERVIEW_DEFAULT_ALLOWED_TOOLS.slice(-4)) {
+		if (!toolDefinition.allowedTools.includes(toolName)) {
+			toolDefinition.allowedTools.push(toolName);
+		}
+	}
+}
 
 // ============================================================================
 // Persistent Agent Manager
@@ -97,6 +163,7 @@ export class PersistentAgentManager {
 		const agentDef = await this.loadAgentDefinition(projectDir);
 		console.log(`[Manager]   Agent: ${agentDef.name} (type=${agentDef.agentType}, version=${agentDef.version})`);
 		const toolDef = await this.loadToolDefinition(projectDir);
+		normalizeInterviewToolAccess(agentDef, toolDef);
 		console.log(`[Manager]   Tools: ${toolDef.allowedTools.length > 0 ? toolDef.allowedTools.join(', ') : 'ALL'}`);
 		const skillDef = await parseSkillDefinition(projectDir);
 		console.log(`[Manager]   Skills: ${skillDef.content ? 'Skill.md' : skillDef.skills.length + ' skill(s)'}`);
@@ -108,7 +175,8 @@ export class PersistentAgentManager {
 		logStep('Step 4b workspace files loaded');
 
 		// 4c. 加载 7 层项目上下文并构建 prompt
-		const projectCtx = await loadProjectContext(projectDir, projectId, agentDef.agentId);
+		const ontologyContext = await new ProjectOntologyEntryService(getDataRoot()).resolveProject(projectId);
+		const projectCtx = await loadProjectContext(projectDir, projectId, agentDef.agentId, ontologyContext);
 		let systemPrompt: string | undefined;
 		let sessionContext: string | undefined;
 		if (projectCtx) {
@@ -149,17 +217,19 @@ export class PersistentAgentManager {
 		console.log(`[Manager] Step 4d: Created CognitiveManager with 4 providers (practice, knowledge, memory, pattern)`);
 		logStep('Step 4d cognitive providers created');
 
-		// 4e. 初始化 KnowledgeIngest（解析 business-model.json）
+		// 4e. 初始化 KnowledgeIngest。项目本体通过 canonical entry 提供，
+		// 不再从 business-model.json 自动摄取。
 		const knowledgeIngest = new KnowledgeIngest(path.join(projectDir, 'knowledge'), projectDir);
-		knowledgeIngest.ingestBusinessModel().catch(err => {
-			console.warn('[Manager] Failed to ingest business model:', err);
-		});
+		void knowledgeIngest;
 
 		// 5. 创建 Agent 实例
 		console.log(`[Manager] Step 5: Creating agent instance...`);
 		const agent = new PersistentAgent({
             initializeTools: initializeBuiltInTools,
             sessionPersistence: agentSessionService,
+			onPersistedMessages: agentDef.agentType === 'interview'
+				? (messages) => persistInterviewHistory(memoryCore, messages)
+				: undefined,
 			projectId,
 			workingDirectory: projectDir,
 			agentDefinition: agentDef,
@@ -244,12 +314,14 @@ export class PersistentAgentManager {
 		const projectDir = path.join(this.baseDir, projectId);
 		const agentDef = await this.loadAgentDefinition(projectDir);
 		const toolDef = await this.loadToolDefinition(projectDir);
+		normalizeInterviewToolAccess(agentDef, toolDef);
 		const skillDef = await parseSkillDefinition(projectDir);
 		const workspaceFiles = await loadWorkspaceFiles(projectDir);
 		console.log(`[PersistentAgentManager] Reloaded ${workspaceFiles.length} workspace files`);
 
 		// 重新加载项目上下文并构建 7 层 prompt
-		const projectCtx = await loadProjectContext(projectDir, projectId, agentDef.agentId);
+		const ontologyContext = await new ProjectOntologyEntryService(getDataRoot()).resolveProject(projectId);
+		const projectCtx = await loadProjectContext(projectDir, projectId, agentDef.agentId, ontologyContext);
 		if (projectCtx) {
 			const promptBoundary = buildProjectPromptBoundary(projectCtx);
 			await agent.reload(agentDef, toolDef, skillDef, workspaceFiles, promptBoundary.systemPrompt, promptBoundary.sessionContext);

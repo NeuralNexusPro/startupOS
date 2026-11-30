@@ -1,285 +1,148 @@
-import { randomUUID } from 'node:crypto';
+/**
+ * contract-execution — CollaborationExecutionStore 主类——公共执行 API、observers 桥接与模块组装（ctx 工厂）。
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
 
+import { RunObserver } from "./run-observation";
 import { getDataRoot } from '../../../lib/paths';
+import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
-  ContractIntegrityResult,
-  SolutionExecutionContract,
-  SolutionExecutionContractPort,
-  SolutionVersionRef,
-} from '../../../lib/features/solution';
-
-const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._@:-]*$/;
-
-type WorkItemStatus =
-  | 'pending'
-  | 'assigned'
-  | 'running'
-  | 'verifying'
-  | 'revision'
-  | 'completed'
-  | 'failed'
-  | 'blocked'
-  | 'reported'
-  | 'needs_review';
-type AttemptStatus =
-  | 'intent'
-  | 'worker_received'
-  | 'verifying'
-  | 'evidence_pending'
-  | 'completed'
-  | 'revision'
-  | 'blocked'
-  | 'needs_review';
-
-export interface SolutionTaskBinding {
-  readonly parentTaskId: string;
-  readonly parentStepId: string;
-  readonly runId: string;
-  readonly solutionId: string;
-  readonly solutionVersion: string;
-  readonly executionContractId: string;
-  readonly contractHash: string;
-  readonly taskRevision: number;
-}
-
-export interface WorkerReceipt {
-  readonly receiptId: string;
-  readonly outputRefs: readonly string[];
-  readonly outputHash: string;
-}
-
-export interface VerifierResult {
-  readonly status: 'passed' | 'failed' | 'placeholder';
-  readonly verificationMethod?: string;
-  readonly artifactRefs?: readonly string[];
-  readonly resultRef?: string;
-  readonly contentHash?: string;
-  readonly contractHash?: string;
-  readonly reason?: string;
-}
-
-export interface EvidenceReceipt {
-  readonly receiptId: string;
-  readonly status: 'accepted' | 'unknown';
-  readonly evidenceRef?: string;
-}
-
-export interface WorkItemAttempt {
-  readonly attemptId: string;
-  readonly leaseEpoch: number;
-  readonly requestId: string;
-  readonly payloadHash: string;
-  status: AttemptStatus;
-  readonly createdAt: string;
-  updatedAt: string;
-  workerReceipt?: WorkerReceipt;
-  verifierResult?: VerifierResult;
-  evidenceReceipt?: EvidenceReceipt;
-  reason?: string;
-}
-
-export interface CollaborationWorkItem {
-  readonly id: string;
-  readonly binding: SolutionTaskBinding;
-  readonly designNodeId: string;
-  readonly assignedAgentId: string;
-  readonly skillRefs: readonly string[];
-  readonly dependsOn: readonly string[];
-  readonly inputRefs: readonly string[];
-  readonly outputRefs: readonly string[];
-  status: WorkItemStatus;
-  revision: number;
-  /** The monotonically increasing fence; never derived from wall clock time. */
-  leaseEpoch: number;
-  readonly attempts: readonly WorkItemAttempt[];
-}
-
-export interface CollaborationRunSnapshot {
-  readonly runId: string;
-  readonly projectId: string;
-  readonly binding: SolutionTaskBinding;
-  readonly contract: SolutionExecutionContract;
-  readonly workItems: readonly CollaborationWorkItem[];
-  status: 'running' | 'paused' | 'canceled';
-  revision: number;
-  readonly createdAt: string;
-  updatedAt: string;
-}
-
-export interface StartCollaborationRunInput extends SolutionVersionRef {
-  readonly parentTaskId: string;
-  readonly parentStepId: string;
-  readonly taskRevision: number;
-  readonly executionContractId: string;
-  readonly contractHash: string;
-  readonly inputRefs: readonly string[];
-}
-
-export interface WorkItemExecutionRequest {
-  readonly runId: string;
-  readonly workItemId: string;
-  readonly requestId: string;
-  readonly payloadHash: string;
-}
-
-export interface WorkerExecutionInput {
-  readonly run: CollaborationRunSnapshot;
-  readonly workItem: CollaborationWorkItem;
-  readonly attempt: WorkItemAttempt;
-}
-
-export interface VerifierExecutionInput extends WorkerExecutionInput {
-  readonly workerReceipt: WorkerReceipt;
-}
-
-export interface EvidenceSubmissionInput extends VerifierExecutionInput {
-  readonly verifierResult: VerifierResult;
-  readonly idempotencyKey: string;
-}
-
-/** Host-owned port. A missing port is a fail-closed execution condition. */
-export interface WorkItemWorkerPort {
-  execute(input: WorkerExecutionInput): Promise<WorkerReceipt>;
-}
-export interface WorkItemVerifierPort {
-  verify(input: VerifierExecutionInput): Promise<VerifierResult>;
-}
-export interface WorkItemEvidenceSink {
-  record(input: EvidenceSubmissionInput): Promise<EvidenceReceipt>;
-}
-export interface CollaborationExecutionDependencies {
-  readonly worker?: WorkItemWorkerPort;
-  readonly verifier?: WorkItemVerifierPort;
-  readonly evidenceSink?: WorkItemEvidenceSink;
-}
-
-export interface CollaborationExecutionPort {
-  start(input: StartCollaborationRunInput): Promise<CollaborationRunSnapshot>;
-  inspect(runId: string): Promise<CollaborationRunSnapshot>;
-  findByTask(
-    projectId: string,
-    parentTaskId: string,
-  ): Promise<CollaborationRunSnapshot | null>;
-  pause(runId: string): Promise<CollaborationRunSnapshot>;
-  resume(runId: string): Promise<CollaborationRunSnapshot>;
-  cancel(runId: string): Promise<CollaborationRunSnapshot>;
-  executeWorkItem(
-    input: WorkItemExecutionRequest
-  ): Promise<CollaborationRunSnapshot>;
-  recover(runId: string): Promise<CollaborationRunSnapshot>;
-}
-
-function identifier(value: string, field: string): void {
-  if (!IDENTIFIER.test(value) || value.includes('..'))
-    throw new TypeError(`Invalid ${field}: ${value}`);
-}
-function nonEmpty(value: string, field: string): void {
-  if (!value.trim()) throw new TypeError(`${field} must not be empty`);
-}
-function assertIntegrity(result: ContractIntegrityResult): void {
-  if (result.valid !== true) throw new Error(result.message);
-}
-function workItemId(runId: string, designNodeId: string): string {
-  return `${runId}:${designNodeId}`;
-}
-function now(): string {
-  return new Date().toISOString();
-}
-
-function createWorkItems(
-  contract: SolutionExecutionContract,
-  binding: SolutionTaskBinding,
-  inputRefs: readonly string[]
-): CollaborationWorkItem[] {
-  const agentById = new Map(
-    contract.agents.map((agent) => [agent.agentId, agent])
-  );
-  const skillById = new Map(
-    contract.skills.map((skill) => [skill.skillId, skill])
-  );
-  return contract.topology.nodes.map((node) => {
-    const incoming = contract.topology.edges
-      .filter((edge) => edge.toNodeId === node.id)
-      .map((edge) => edge.factType.factTypeId);
-    const contractOutputs =
-      node.kind === 'agent'
-        ? agentById.get(node.contractRef)?.outputs
-        : skillById.get(node.contractRef)?.outputs;
-    return {
-      id: workItemId(binding.runId, node.id),
-      binding,
-      designNodeId: node.id,
-      assignedAgentId: node.kind === 'agent' ? node.contractRef : '',
-      skillRefs: node.kind === 'skill' ? [node.contractRef] : [],
-      dependsOn: contract.topology.edges
-        .filter((edge) => edge.toNodeId === node.id)
-        .map((edge) => workItemId(binding.runId, edge.fromNodeId)),
-      inputRefs: incoming.length ? incoming : inputRefs,
-      outputRefs: (contractOutputs ?? []).map(
-        ({ factType }) => factType.factTypeId
-      ),
-      status: 'pending' as const,
-      revision: 0,
-      leaseEpoch: 0,
-      attempts: [],
-    };
-  });
-}
-
-function updateItem(
-  snapshot: CollaborationRunSnapshot,
-  item: CollaborationWorkItem
-): CollaborationRunSnapshot {
-  return {
-    ...snapshot,
-    workItems: snapshot.workItems.map((candidate) =>
-      candidate.id === item.id ? item : candidate
-    ),
-    revision: snapshot.revision + 1,
-    updatedAt: now(),
-  };
-}
+  AcceptedExternalOutputInput,
+  AcceptedExternalOutputResult,
+  AttemptStatus,
+  CollaborationExecutionDependencies,
+  CollaborationExecutionPort,
+  CollaborationMutationLockPort,
+  CollaborationRunSnapshot,
+  CollaborationRunStatus,
+  CollaborationWorkItem,
+  EvidenceReceipt,
+  ListWorkItemHandoffCandidatesInput,
+  ResolveWorkItemHitlInput,
+  SolutionTaskBinding,
+  StartCollaborationRunInput,
+  WorkItemAttempt,
+  WorkItemExecutionRequest,
+  WorkItemHandoffInput,
+  WorkItemHandoffReceipt,
+  WorkItemHandoffResult,
+  WorkItemHitlRequest,
+  WorkItemStatus,
+  WorkerReceipt,
+  WorkItemHandoffCandidate,
+} from './contract-execution-types';
+import {
+  DEFAULT_CLAIM_TTL_MS,
+  aggregateRun,
+  assertIntegrity,
+  clone,
+  createWorkItems,
+  identifier,
+  nonEmpty,
+  TERMINAL_ATTEMPT_STATUSES,
+  updateItem,
+  CollaborationMutationConflictError,
+  CollaborationReconciliationError,
+  CollaborationWorkItemHandoffError,
+} from './contract-execution-shared';
+import { FileCollaborationMutationLock } from './contract-execution-lock';
+import * as ops from './contract-execution-ops';
+import {
+  runClaimAttempt,
+  runMutate,
+  runPath,
+  runReadRun,
+  runTransition,
+  type ContractExecutionCtx,
+} from './contract-execution-ledger';
+import { runAdvanceLedger } from './contract-execution-advance';
+import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
 
 export class CollaborationExecutionStore implements CollaborationExecutionPort {
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly mutationLock: CollaborationMutationLockPort;
+  private readonly hostId: string;
+  private readonly claimTtlMs: number;
+  private readonly clock: () => Date;
 
   constructor(
     private readonly contractPort: SolutionExecutionContractPort,
     private readonly dataRoot = getDataRoot(),
-    private readonly dependencies: CollaborationExecutionDependencies = {}
-  ) {}
+    private readonly dependencies: CollaborationExecutionDependencies = {},
+  ) {
+    this.mutationLock =
+      dependencies.mutationLock ?? new FileCollaborationMutationLock(dataRoot);
+    this.hostId = dependencies.hostId ?? `host-${randomUUID()}`;
+    this.claimTtlMs = dependencies.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS;
+    this.clock = dependencies.clock ?? (() => new Date());
+  }
 
-  async start(
-    input: StartCollaborationRunInput
+  private readonly observers = new Map<string, { observer: RunObserver; users: number }>();
+
+  private createCtx(): ContractExecutionCtx {
+    const ctx: ContractExecutionCtx = {
+      contractPort: this.contractPort,
+      dataRoot: this.dataRoot,
+      dependencies: this.dependencies,
+      mutationLock: this.mutationLock,
+      hostId: this.hostId,
+      claimTtlMs: this.claimTtlMs,
+      clock: this.clock,
+      now: () => this.now(),
+      readRun: (runId) => runReadRun(ctx, runId),
+      observers: this.observers,
+    };
+    return ctx;
+  }
+
+  private mutate(
+    runId: string,
+    operation: (
+      snapshot: CollaborationRunSnapshot,
+    ) => CollaborationRunSnapshot | Promise<CollaborationRunSnapshot>,
   ): Promise<CollaborationRunSnapshot> {
-    for (const [field, value] of Object.entries(input))
+    return runMutate(this.createCtx(), runId, operation);
+  }
+
+  private readRun(runId: string): Promise<CollaborationRunSnapshot> {
+    return runReadRun(this.createCtx(), runId);
+  }
+
+  private runPath(projectId: string, runId: string): string {
+    return runPath(this.createCtx(), projectId, runId);
+  }
+
+  async start(input: StartCollaborationRunInput): Promise<CollaborationRunSnapshot> {
+    for (const [field, value] of Object.entries(input)) {
       if (typeof value === 'string') identifier(value, field);
-    if (!Number.isInteger(input.taskRevision) || input.taskRevision < 0)
+    }
+    if (!Number.isInteger(input.taskRevision) || input.taskRevision < 0) {
       throw new TypeError('taskRevision must be a non-negative integer');
+    }
     const published = await this.contractPort.load(input);
     if (!published) throw new Error('Execution contract not found');
     if (published.revocation) throw new Error('Execution contract is revoked');
     const { contract } = published;
     if (
-      contract.projectId !== input.projectId ||
-      contract.solutionId !== input.solutionId ||
-      contract.solutionVersion !== input.solutionVersion
-    )
-      throw new Error(
-        'Execution contract reference does not match the request'
-      );
-    if (contract.status !== 'approved')
+      contract.projectId !== input.projectId
+      || contract.solutionId !== input.solutionId
+      || contract.solutionVersion !== input.solutionVersion
+    ) {
+      throw new Error('Execution contract reference does not match the request');
+    }
+    if (contract.status !== 'approved') {
       throw new Error('Execution contract is not approved');
-    if (contract.contractId !== input.executionContractId)
+    }
+    if (contract.contractId !== input.executionContractId) {
       throw new Error('Execution contract ID does not match the task binding');
-    if (contract.contractHash !== input.contractHash)
-      throw new Error(
-        'Execution contract hash does not match the task binding'
-      );
+    }
+    if (contract.contractHash !== input.contractHash) {
+      throw new Error('Execution contract hash does not match the task binding');
+    }
     assertIntegrity(await this.contractPort.verifyIntegrity(contract));
-    const createdAt = now();
+    const timestamp = this.now();
     const runId = `run-${randomUUID()}`;
     const binding: SolutionTaskBinding = {
       parentTaskId: input.parentTaskId,
@@ -290,17 +153,30 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       executionContractId: contract.contractId,
       contractHash: contract.contractHash,
       taskRevision: input.taskRevision,
+      parentSessionId: input.parentSessionId,
     };
+    const entryDesignNodeId = input.entryDesignNodeId
+      ?? contract.topology.nodes.find((node) =>
+        !contract.topology.edges.some((edge) => edge.toNodeId === node.id)
+      )?.id;
     const snapshot: CollaborationRunSnapshot = {
       runId,
       projectId: input.projectId,
       binding,
       contract,
-      workItems: createWorkItems(contract, binding, input.inputRefs),
+      workItems: createWorkItems(
+        contract,
+        binding,
+        input.inputRefs,
+        [entryDesignNodeId].filter(
+          (nodeId): nodeId is string => Boolean(nodeId),
+        ),
+        true,
+      ),
       status: 'running',
       revision: 1,
-      createdAt,
-      updatedAt: createdAt,
+      createdAt: timestamp,
+      updatedAt: timestamp,
     };
     const filePath = this.runPath(input.projectId, runId);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -320,12 +196,15 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     identifier(runId, 'runId');
     return this.readRun(runId);
   }
+
   async findByTask(
     projectId: string,
     parentTaskId: string,
+    parentSessionId?: string,
   ): Promise<CollaborationRunSnapshot | null> {
     identifier(projectId, 'projectId');
     identifier(parentTaskId, 'parentTaskId');
+    if (parentSessionId) identifier(parentSessionId, 'parentSessionId');
     let files: Dirent[];
     try {
       files = await fs.readdir(
@@ -339,568 +218,668 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const matches = await Promise.all(files
       .filter((file) => file.isFile() && file.name.endsWith('.json'))
       .map(async (file) => {
-        const snapshot = this.normalizeSnapshot(JSON.parse(
-          await fs.readFile(
-            path.join(this.dataRoot, 'projects', projectId, 'collaboration-runs', file.name),
-            'utf8',
-          ),
+        const snapshot = ops.normalizeSnapshot(JSON.parse(
+          await fs.readFile(path.join(
+            this.dataRoot,
+            'projects',
+            projectId,
+            'collaboration-runs',
+            file.name,
+          ), 'utf8'),
         ) as CollaborationRunSnapshot);
         if (snapshot.projectId !== projectId) {
           throw new Error('Collaboration run crossed project scope');
         }
         assertIntegrity(await this.contractPort.verifyIntegrity(snapshot.contract));
         return snapshot.binding.parentTaskId === parentTaskId
+          && (!parentSessionId || snapshot.binding.parentSessionId === parentSessionId)
           ? snapshot
           : null;
       }));
-    const runs = matches.filter((snapshot): snapshot is CollaborationRunSnapshot => Boolean(snapshot));
+    const runs = matches.filter(
+      (snapshot): snapshot is CollaborationRunSnapshot => Boolean(snapshot),
+    );
     if (runs.length > 1) {
       throw new Error('Multiple collaboration runs match one project task');
     }
     return runs[0] ?? null;
   }
-  async pause(runId: string): Promise<CollaborationRunSnapshot> {
-    return this.transition(runId, 'paused', ['running']);
+
+  async listWorkItemHandoffCandidates(
+    input: ListWorkItemHandoffCandidatesInput,
+  ): Promise<readonly WorkItemHandoffCandidate[]> {
+    identifier(input.projectId, 'projectId');
+    identifier(input.runId, 'runId');
+    identifier(input.workItemId, 'workItemId');
+    const snapshot = await this.readRun(input.runId);
+    if (snapshot.projectId !== input.projectId) {
+      throw new CollaborationWorkItemHandoffError(
+        'HANDOFF_SCOPE_MISMATCH',
+        'The run does not belong to the requested project',
+      );
+    }
+    const item = ops.item(snapshot, input.workItemId);
+    return ops.handoffCandidates(snapshot, item);
   }
+
+  async handoffWorkItem(input: WorkItemHandoffInput): Promise<WorkItemHandoffResult> {
+    identifier(input.projectId, 'projectId');
+    identifier(input.runId, 'runId');
+    identifier(input.workItemId, 'workItemId');
+    identifier(input.targetAgentId, 'targetAgentId');
+    identifier(input.requestId, 'requestId');
+    for (const [field, value] of Object.entries({
+      expectedRunRevision: input.expectedRunRevision,
+      expectedWorkItemRevision: input.expectedWorkItemRevision,
+      expectedLeaseEpoch: input.expectedLeaseEpoch,
+    })) {
+      if (!Number.isInteger(value) || value < 0) {
+        throw new TypeError(`${field} must be a non-negative integer`);
+      }
+    }
+    const snapshot = await this.mutate(input.runId, (current) => {
+      if (current.projectId !== input.projectId) {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_SCOPE_MISMATCH',
+          'The run does not belong to the requested project',
+        );
+      }
+      const recorded = current.workItems.flatMap(
+        (candidate) => candidate.handoffReceipts ?? [],
+      ).find((receipt) => receipt.requestId === input.requestId);
+      if (recorded) {
+        if (recorded.projectId !== input.projectId || recorded.runId !== input.runId
+          || recorded.workItemId !== input.workItemId
+          || recorded.assignedAgentId !== input.targetAgentId
+          || recorded.runRevisionBefore !== input.expectedRunRevision
+          || recorded.workItemRevisionBefore !== input.expectedWorkItemRevision
+          || recorded.leaseEpochBefore !== input.expectedLeaseEpoch) {
+          throw new CollaborationWorkItemHandoffError(
+            'HANDOFF_REQUEST_ID_CONFLICT',
+            'The handoff requestId was already used with different input',
+          );
+        }
+        return current;
+      }
+      if (current.terminalStatus || current.status === 'canceled') {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_TERMINAL',
+          'A terminal collaboration run cannot be handed off',
+        );
+      }
+      const item = ops.item(current, input.workItemId);
+      if (current.revision !== input.expectedRunRevision
+        || item.revision !== input.expectedWorkItemRevision) {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_REVISION_CONFLICT',
+          'The Run or WorkItem revision changed before handoff',
+        );
+      }
+      if (item.leaseEpoch !== input.expectedLeaseEpoch) {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_LEASE_CONFLICT',
+          'The WorkItem lease epoch changed before handoff',
+        );
+      }
+      if (item.status === 'completed' || item.status === 'reported') {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_TERMINAL',
+          'A terminal WorkItem cannot be handed off',
+        );
+      }
+      if (item.assignedAgentId === input.targetAgentId) {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_TARGET_UNCHANGED',
+          'The target Agent already owns this WorkItem',
+        );
+      }
+      const authorized = ops.handoffCandidates(current, item)
+        .some(({ agentId }) => agentId === input.targetAgentId);
+      if (!authorized) {
+        throw new CollaborationWorkItemHandoffError(
+          'HANDOFF_TARGET_UNAUTHORIZED',
+          'The target Agent is not authorized by the frozen contract',
+        );
+      }
+      const timestamp = this.now();
+      const leaseEpochAfter = item.leaseEpoch + 1;
+      const workItemRevisionAfter = item.revision + 1;
+      const runRevisionAfter = current.revision + 1;
+      const receiptBase = {
+        version: 1 as const,
+        requestId: input.requestId,
+        projectId: input.projectId,
+        runId: input.runId,
+        workItemId: input.workItemId,
+        previousAgentId: item.assignedAgentId,
+        assignedAgentId: input.targetAgentId,
+        runRevisionBefore: current.revision,
+        runRevisionAfter,
+        workItemRevisionBefore: item.revision,
+        workItemRevisionAfter,
+        leaseEpochBefore: item.leaseEpoch,
+        leaseEpochAfter,
+        unknownExternalResults: 'manual_review' as const,
+        acceptedAt: timestamp,
+      };
+      const receipt: WorkItemHandoffReceipt = {
+        ...receiptBase,
+        receiptId: `handoff:${createHash('sha256')
+          .update(JSON.stringify(receiptBase))
+          .digest('hex')}`,
+      };
+      const active = item.attempts.at(-1);
+      const attempts = !active || TERMINAL_ATTEMPT_STATUSES.has(active.status)
+        ? item.attempts
+        : item.attempts.map((attempt) => attempt.attemptId === active.attemptId
+          ? {
+              ...attempt,
+              status: 'blocked' as const,
+              stageClaim: undefined,
+              reason: 'AGENT_HANDOFF',
+              updatedAt: timestamp,
+            }
+          : attempt);
+      const nextItem: CollaborationWorkItem = {
+        ...item,
+        assignedAgentId: input.targetAgentId,
+        status: 'assigned',
+        revision: workItemRevisionAfter,
+        leaseEpoch: leaseEpochAfter,
+        attempts,
+        handoffReceipts: [...(item.handoffReceipts ?? []), receipt],
+      };
+      return updateItem(current, nextItem, timestamp);
+    });
+    const receipt = snapshot.workItems.flatMap(
+      (item) => item.handoffReceipts ?? [],
+    ).find((candidate) => candidate.requestId === input.requestId);
+    if (!receipt) {
+      throw new CollaborationMutationConflictError(
+        'The accepted handoff receipt is missing from the Run ledger',
+      );
+    }
+    return { receipt: clone(receipt), snapshot };
+  }
+
+  async pause(runId: string): Promise<CollaborationRunSnapshot> {
+    const snapshot = await this.transition(runId, 'paused', ['running']);
+    await this.observers.get(runId)?.observer.stop();
+    this.observers.delete(runId);
+    return snapshot;
+  }
+
   async resume(runId: string): Promise<CollaborationRunSnapshot> {
     return this.transition(runId, 'running', ['paused']);
   }
+
   async cancel(runId: string): Promise<CollaborationRunSnapshot> {
-    return this.transition(runId, 'canceled', ['running', 'paused']);
+    const snapshot = await this.transition(runId, 'canceled', ['running', 'paused']);
+    await this.observers.get(runId)?.observer.stop();
+    this.observers.delete(runId);
+    return snapshot;
   }
 
   async executeWorkItem(
-    input: WorkItemExecutionRequest
+    input: WorkItemExecutionRequest,
   ): Promise<CollaborationRunSnapshot> {
     identifier(input.runId, 'runId');
     identifier(input.workItemId, 'workItemId');
     identifier(input.requestId, 'requestId');
     nonEmpty(input.payloadHash, 'payloadHash');
-    return this.enqueue(input.runId, async () => this.executeOrRecover(input));
+    const attemptId = await runClaimAttempt(this.createCtx(), input);
+    return this.advance(input.runId, input.workItemId, attemptId);
   }
 
-  /** Replays only ledger stages that are provably missing; it never creates a lease. */
   async recover(runId: string): Promise<CollaborationRunSnapshot> {
     identifier(runId, 'runId');
-    return this.enqueue(runId, async () => {
-      let snapshot = await this.readRun(runId);
-      if (snapshot.status !== 'running') return snapshot;
-      for (const item of snapshot.workItems) {
-        const attempt = item.attempts.at(-1);
-        if (
-          !attempt ||
-          ['completed', 'revision', 'blocked', 'needs_review'].includes(
-            attempt.status
-          )
-        )
-          continue;
-        snapshot = await this.advance(snapshot, item.id, attempt.attemptId);
+    let snapshot = await this.readRun(runId);
+    if (snapshot.status !== 'running') return snapshot;
+    for (const item of snapshot.workItems) {
+      const attempt = item.attempts.at(-1);
+      if (!attempt || TERMINAL_ATTEMPT_STATUSES.has(attempt.status)) continue;
+      snapshot = await this.advance(runId, item.id, attempt.attemptId);
+      if (snapshot.status !== 'running') break;
+    }
+    return snapshot;
+  }
+
+  /** Materialize only the next topology wave after every predecessor completes. */
+  async materializeReadyWorkItems(runId: string): Promise<CollaborationRunSnapshot> {
+    identifier(runId, 'runId');
+    return this.mutate(runId, (current) => {
+      if (current.status === 'canceled' || current.status === 'paused'
+        || current.terminalStatus === 'failed') return current;
+
+      const existingNodeIds = new Set(
+        current.workItems.map(({ designNodeId }) => designNodeId),
+      );
+      const completedNodeIds = new Set(current.workItems
+        .filter(({ status }) => status === 'completed')
+        .map(({ designNodeId }) => designNodeId));
+      const readyNodeIds = current.contract.topology.nodes
+        .filter(({ id }) => !existingNodeIds.has(id))
+        .filter(({ id }) => {
+          const incoming = current.contract.topology.edges.filter(
+            (edge) => edge.toNodeId === id,
+          );
+          return incoming.length > 0
+            && incoming.every((edge) => completedNodeIds.has(edge.fromNodeId));
+        })
+        .map(({ id }) => id);
+      // A previous host may have persisted the last WorkItem completion before
+      // the run-level terminal projection was written. Re-aggregate even when
+      // there is no next wave so recovery deterministically closes such runs.
+      if (readyNodeIds.length === 0) {
+        const aggregated = aggregateRun(current);
+        if (aggregated.terminalStatus === current.terminalStatus
+          && aggregated.status === current.status) return current;
+        return {
+          ...aggregated,
+          revision: current.revision + 1,
+          updatedAt: this.now(),
+        };
       }
-      return snapshot;
+
+      return aggregateRun({
+        ...current,
+        workItems: [
+          ...current.workItems,
+          ...createWorkItems(
+            current.contract,
+            current.binding,
+            [],
+            readyNodeIds,
+          ),
+        ],
+        status: 'running',
+        terminalStatus: undefined,
+        failureReason: undefined,
+        revision: current.revision + 1,
+        updatedAt: this.now(),
+      });
     });
   }
 
-  private async executeOrRecover(
-    input: WorkItemExecutionRequest
+  async resolveHitl(
+    input: ResolveWorkItemHitlInput,
   ): Promise<CollaborationRunSnapshot> {
-    let snapshot = await this.readRun(input.runId);
-    this.assertRunning(snapshot);
-    const item = this.item(snapshot, input.workItemId);
-    if (
-      !item.dependsOn.every(
-        (id) => this.item(snapshot, id).status === 'completed'
-      )
-    )
-      throw new Error('WorkItem dependencies are not satisfied');
-    const matching = item.attempts.find(
-      (attempt) => attempt.requestId === input.requestId
-    );
-    if (matching && matching.payloadHash !== input.payloadHash)
-      throw new Error(
-        'Execution request ID conflicts with an existing payload'
-      );
-    let attemptId: string;
-    if (matching) {
-      attemptId = matching.attemptId;
-    } else {
-      if (item.status === 'completed')
-        throw new Error('WorkItem is already completed');
-      const leaseEpoch = item.leaseEpoch + 1;
-      const createdAt = now();
-      const attempt: WorkItemAttempt = {
-        attemptId: `${item.id}:attempt-${leaseEpoch}`,
-        leaseEpoch,
-        requestId: input.requestId,
-        payloadHash: input.payloadHash,
-        status: 'intent',
-        createdAt,
-        updatedAt: createdAt,
-      };
-      const updatedItem: CollaborationWorkItem = {
-        ...item,
-        status: 'running',
-        revision: item.revision + 1,
-        leaseEpoch,
-        attempts: [...item.attempts, attempt],
-      };
-      snapshot = updateItem(snapshot, updatedItem);
-      await this.writeRun(snapshot);
-      attemptId = attempt.attemptId;
+    identifier(input.runId, 'runId');
+    identifier(input.requestId, 'requestId');
+    identifier(input.attemptId, 'attemptId');
+    identifier(input.decisionRef, 'decisionRef');
+    if (input.decision === 'edit') {
+      nonEmpty(input.editedPayloadHash ?? '', 'editedPayloadHash');
     }
-    return this.advance(snapshot, input.workItemId, attemptId);
-  }
-
-  private async advance(
-    snapshot: CollaborationRunSnapshot,
-    workItemId: string,
-    attemptId: string
-  ): Promise<CollaborationRunSnapshot> {
-    this.assertRunning(snapshot);
-    let item = this.item(snapshot, workItemId);
-    let attempt = this.attempt(item, attemptId);
-    if (
-      ['completed', 'revision', 'blocked', 'needs_review'].includes(
-        attempt.status
-      )
-    )
-      return snapshot;
-    if (!attempt.workerReceipt) {
-      if (!this.dependencies.worker)
-        return this.recordUnavailable(
-          snapshot,
-          item,
-          attempt,
-          'WORKER_UNAVAILABLE'
-        );
-      try {
-        const receipt = await this.dependencies.worker.execute({
-          run: snapshot,
-          workItem: item,
-          attempt,
-        });
-        this.assertWorkerReceipt(receipt);
-        snapshot = await this.persistWorkerReceipt(
-          snapshot,
-          item.id,
-          attempt.attemptId,
-          attempt.leaseEpoch,
-          receipt
-        );
-      } catch (error) {
-        return this.recordFailure(
-          snapshot,
-          item,
-          attempt,
-          'needs_review',
-          `WORKER_RECEIPT_UNKNOWN:${this.errorCode(error)}`
-        );
+    const snapshot = await this.mutate(input.runId, (current) => {
+      const located = ops.findHitl(current, input.requestId);
+      const { item, attempt, request } = located;
+      if (
+        attempt.attemptId !== input.attemptId
+        || attempt.leaseEpoch !== input.leaseEpoch
+        || item.leaseEpoch !== input.leaseEpoch
+      ) {
+        throw new Error('Stale HITL lease epoch');
       }
-    }
-    item = this.item(snapshot, workItemId);
-    attempt = this.attempt(item, attemptId);
-    if (!attempt.verifierResult) {
-      if (!this.dependencies.verifier)
-        return this.recordUnavailable(
-          snapshot,
-          item,
-          attempt,
-          'VERIFIER_UNAVAILABLE'
-        );
-      snapshot = await this.verify(snapshot, item, attempt);
-    }
-    item = this.item(snapshot, workItemId);
-    attempt = this.attempt(item, attemptId);
-    if (!attempt.verifierResult || attempt.verifierResult.status !== 'passed')
-      return snapshot;
-    if (
-      !this.validPassedVerification(
-        attempt.verifierResult,
-        snapshot.contract.contractHash
-      )
-    )
-      return this.recordFailure(
-        snapshot,
-        item,
-        attempt,
-        'blocked',
-        'VERIFIER_RESULT_INCOMPLETE'
-      );
-    if (!attempt.evidenceReceipt) {
-      if (!this.dependencies.evidenceSink)
-        return this.recordUnavailable(
-          snapshot,
-          item,
-          attempt,
-          'EVIDENCE_SINK_UNAVAILABLE'
-        );
-      try {
-        const receipt = await this.dependencies.evidenceSink.record({
-          run: snapshot,
-          workItem: item,
-          attempt,
-          workerReceipt: attempt.workerReceipt!,
-          verifierResult: attempt.verifierResult,
-          idempotencyKey: `${snapshot.runId}:${item.id}:${attempt.attemptId}:evidence`,
-        });
-        if (!receipt || !receipt.receiptId || receipt.status === 'unknown')
-          return this.recordFailure(
-            snapshot,
-            item,
-            attempt,
-            'needs_review',
-            'EVIDENCE_RECEIPT_UNKNOWN'
-          );
-        snapshot = await this.recordEvidenceReceipt(
-          snapshot,
-          item.id,
-          attempt.attemptId,
-          attempt.leaseEpoch,
-          receipt
-        );
-      } catch (error) {
-        return this.recordFailure(
-          snapshot,
-          item,
-          attempt,
-          'needs_review',
-          `EVIDENCE_RECEIPT_UNKNOWN:${this.errorCode(error)}`
-        );
+      if (request.status === 'resolved') {
+        if (
+          request.decision !== input.decision
+          || request.decisionRef !== input.decisionRef
+          || request.editedPayloadHash !== input.editedPayloadHash
+        ) {
+          throw new Error('HITL decision conflicts with recorded decision');
+        }
+        return current;
+      }
+      ops.assertRunning(current);
+      const timestamp = this.now();
+      const resolved: WorkItemHitlRequest = {
+        ...request,
+        status: 'resolved',
+        decision: input.decision,
+        decisionRef: input.decisionRef,
+        editedPayloadHash: input.editedPayloadHash,
+        updatedAt: timestamp,
+      };
+      let attemptStatus: AttemptStatus;
+      let itemStatus: WorkItemStatus;
+      if (input.decision === 'approve') {
+        if (request.trigger === 'before_execution') {
+          attemptStatus = 'ready';
+          itemStatus = 'running';
+        } else if (request.trigger === 'after_verification') {
+          attemptStatus = 'outcome_pending';
+          itemStatus = 'verifying';
+        } else {
+          attemptStatus = 'revision';
+          itemStatus = 'revision';
+        }
+      } else if (
+        input.decision === 'edit'
+        || (
+          input.decision === 'reject'
+          && request.trigger === 'after_verification'
+        )
+      ) {
+        attemptStatus = 'revision';
+        itemStatus = 'revision';
+      } else {
+        attemptStatus = 'failed';
+        itemStatus = 'failed';
+      }
+      const nextAttempt: WorkItemAttempt = {
+        ...attempt,
+        status: attemptStatus,
+        payloadHash: input.editedPayloadHash ?? attempt.payloadHash,
+        hitlRequests: (attempt.hitlRequests ?? []).map((candidate) =>
+          candidate.requestId === resolved.requestId ? resolved : candidate
+        ),
+        updatedAt: timestamp,
+        reason: input.decision === 'reject'
+          ? request.trigger === 'after_verification'
+            ? 'OUTPUT_ACCEPTANCE_REJECTED'
+            : 'HITL_REJECTED'
+          : attempt.reason,
+      };
+      const nextItem: CollaborationWorkItem = {
+        ...item,
+        status: itemStatus,
+        revision: item.revision + 1,
+        attempts: item.attempts.map((candidate) =>
+          candidate.attemptId === attempt.attemptId ? nextAttempt : candidate
+        ),
+      };
+      return updateItem(current, nextItem, timestamp);
+    });
+    if (input.decision === 'approve') {
+      const located = ops.findHitl(snapshot, input.requestId);
+      if (located.request.trigger !== 'on_failure') {
+        return this.advance(input.runId, located.item.id, located.attempt.attemptId);
       }
     }
     return snapshot;
   }
 
-  private async verify(
-    snapshot: CollaborationRunSnapshot,
-    item: CollaborationWorkItem,
-    attempt: WorkItemAttempt
-  ): Promise<CollaborationRunSnapshot> {
-    try {
-      const result = await this.dependencies.verifier!.verify({
-        run: snapshot,
-        workItem: item,
-        attempt,
-        workerReceipt: attempt.workerReceipt!,
-      });
-      if (!result || result.status === 'placeholder')
-        return this.recordFailure(
-          snapshot,
-          item,
-          attempt,
-          'blocked',
-          'VERIFIER_PLACEHOLDER'
-        );
-      const status: AttemptStatus =
-        result.status === 'passed' ? 'evidence_pending' : 'revision';
-      return this.updateAttempt(
-        snapshot,
-        item.id,
-        attempt.attemptId,
-        attempt.leaseEpoch,
-        (current) => ({
-          ...current,
-          status,
-          verifierResult: result,
-          reason: result.reason,
-        }),
-        result.status === 'passed' ? 'verifying' : 'revision'
-      );
-    } catch (error) {
-      return this.recordFailure(
-        snapshot,
-        item,
-        attempt,
-        'blocked',
-        `VERIFIER_FAILED:${this.errorCode(error)}`
-      );
-    }
-  }
-
-  /** Accepts a late host receipt only when its current attempt and lease still match. */
   async recordWorkerReceipt(
     runId: string,
     workItemId: string,
     attemptId: string,
     leaseEpoch: number,
-    receipt: WorkerReceipt
+    receipt: WorkerReceipt,
   ): Promise<CollaborationRunSnapshot> {
-    return this.enqueue(runId, async () =>
-      this.persistWorkerReceipt(
-        await this.readRun(runId),
-        workItemId,
-        attemptId,
-        leaseEpoch,
-        receipt
-      )
-    );
-  }
-  private async persistWorkerReceipt(
-    snapshot: CollaborationRunSnapshot,
-    workItemId: string,
-    attemptId: string,
-    leaseEpoch: number,
-    receipt: WorkerReceipt
-  ): Promise<CollaborationRunSnapshot> {
-    this.assertRunning(snapshot);
-    this.assertWorkerReceipt(receipt);
-    const item = this.item(snapshot, workItemId);
-    const current = this.attempt(item, attemptId);
-    if (current.leaseEpoch !== leaseEpoch || item.leaseEpoch !== leaseEpoch)
-      throw new Error('Stale WorkItem lease epoch');
-    if (current.workerReceipt) {
-      if (current.workerReceipt.receiptId !== receipt.receiptId)
-        throw new Error('Worker receipt conflicts with recorded receipt');
-      return snapshot;
-    }
-    return this.updateAttempt(
-      snapshot,
+    return runCommitAttemptStage(
+      this.createCtx(),
+      runId,
       workItemId,
       attemptId,
       leaseEpoch,
-      (attempt) => ({
-        ...attempt,
-        status: 'worker_received',
-        workerReceipt: receipt,
-      }),
-      'running'
+      undefined,
+      (attempt) => {
+        ops.assertWorkerReceipt(receipt);
+        return {
+          ...attempt,
+          status: 'worker_received',
+          workerReceipt: receipt,
+          stageClaim: undefined,
+        };
+      },
+      'running',
     );
   }
 
-  private async recordEvidenceReceipt(
-    snapshot: CollaborationRunSnapshot,
-    workItemId: string,
-    attemptId: string,
-    leaseEpoch: number,
-    receipt: EvidenceReceipt
-  ): Promise<CollaborationRunSnapshot> {
-    return this.updateAttempt(
-      snapshot,
-      workItemId,
-      attemptId,
-      leaseEpoch,
-      (attempt) => ({
-        ...attempt,
-        status: 'completed',
-        evidenceReceipt: receipt,
-      }),
-      'completed'
-    );
-  }
-
-  /** A host capability can appear after restart; retain the last proven ledger stage. */
-  private async recordUnavailable(
-    snapshot: CollaborationRunSnapshot,
-    item: CollaborationWorkItem,
-    attempt: WorkItemAttempt,
-    reason: string
-  ): Promise<CollaborationRunSnapshot> {
-    return this.updateAttempt(
-      snapshot,
-      item.id,
-      attempt.attemptId,
-      attempt.leaseEpoch,
-      (current) => ({ ...current, reason }),
-      'blocked'
-    );
-  }
-
-  private async recordFailure(
-    snapshot: CollaborationRunSnapshot,
-    item: CollaborationWorkItem,
-    attempt: WorkItemAttempt,
-    status: Extract<AttemptStatus, 'blocked' | 'needs_review'>,
-    reason: string
-  ): Promise<CollaborationRunSnapshot> {
-    return this.updateAttempt(
-      snapshot,
-      item.id,
-      attempt.attemptId,
-      attempt.leaseEpoch,
-      (current) => ({ ...current, status, reason }),
-      status
-    );
-  }
-
-  private async updateAttempt(
-    snapshot: CollaborationRunSnapshot,
-    workItemId: string,
-    attemptId: string,
-    leaseEpoch: number,
-    change: (attempt: WorkItemAttempt) => WorkItemAttempt,
-    workStatus: WorkItemStatus
-  ): Promise<CollaborationRunSnapshot> {
-    this.assertRunning(snapshot);
-    const item = this.item(snapshot, workItemId);
-    const current = this.attempt(item, attemptId);
-    if (current.leaseEpoch !== leaseEpoch || item.leaseEpoch !== leaseEpoch)
-      throw new Error('Stale WorkItem lease epoch');
-    const nextAttempt = { ...change(current), updatedAt: now() };
-    const nextItem: CollaborationWorkItem = {
-      ...item,
-      status: workStatus,
-      revision: item.revision + 1,
-      attempts: item.attempts.map((attempt) =>
-        attempt.attemptId === attemptId ? nextAttempt : attempt
-      ),
-    };
-    const updated = updateItem(snapshot, nextItem);
-    await this.writeRun(updated);
-    return updated;
-  }
-
-  private assertRunning(snapshot: CollaborationRunSnapshot): void {
-    if (snapshot.status !== 'running')
-      throw new Error(`Cannot execute ${snapshot.status} run`);
-  }
-  private item(
-    snapshot: CollaborationRunSnapshot,
-    workItemId: string
-  ): CollaborationWorkItem {
-    const item = snapshot.workItems.find(
-      (candidate) => candidate.id === workItemId
-    );
-    if (!item) throw new Error(`WorkItem not found: ${workItemId}`);
-    return item;
-  }
-  private attempt(
-    item: CollaborationWorkItem,
-    attemptId: string
-  ): WorkItemAttempt {
-    const attempt = item.attempts.find(
-      (candidate) => candidate.attemptId === attemptId
-    );
-    if (!attempt) throw new Error(`WorkItem attempt not found: ${attemptId}`);
-    return attempt;
-  }
-  private assertWorkerReceipt(receipt: WorkerReceipt): void {
-    if (
-      !receipt ||
-      !receipt.receiptId ||
-      !receipt.outputHash ||
-      !receipt.outputRefs?.length
-    )
-      throw new Error('Worker receipt is incomplete');
-  }
-  private validPassedVerification(
-    result: VerifierResult,
-    contractHash: string
-  ): boolean {
-    return (
-      result.status === 'passed' &&
-      Boolean(
-        result.verificationMethod &&
-        result.artifactRefs?.length &&
-        result.resultRef &&
-        result.contentHash &&
-        result.contractHash === contractHash
-      )
-    );
-  }
-  private errorCode(error: unknown): string {
-    return error instanceof Error
-      ? error.message.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120)
-      : 'UNKNOWN';
-  }
-
-  private async transition(
-    runId: string,
-    status: CollaborationRunSnapshot['status'],
-    allowed: readonly CollaborationRunSnapshot['status'][]
-  ): Promise<CollaborationRunSnapshot> {
-    identifier(runId, 'runId');
-    return this.enqueue(runId, async () => {
-      const snapshot = await this.readRun(runId);
-      if (!allowed.includes(snapshot.status))
-        throw new Error(
-          `Cannot transition ${snapshot.status} run to ${status}`
+  async reconcileAcceptedOutput(
+    input: AcceptedExternalOutputInput,
+  ): Promise<AcceptedExternalOutputResult> {
+    let recovered = false;
+    let snapshot = await this.mutate(input.runId, (current) => {
+      if (current.projectId !== input.projectId) {
+        throw new CollaborationReconciliationError(
+          'WORK_ITEM_SCOPE_MISMATCH',
+          'The run does not belong to the requested project',
         );
-      const updated = {
-        ...snapshot,
-        status,
-        revision: snapshot.revision + 1,
-        updatedAt: now(),
+      }
+      const item = ops.item(current, input.workItemId);
+      let attempt = item.attempts.find(
+        (candidate) => candidate.attemptId === input.attemptId,
+      );
+      if (attempt) {
+        recovered = true;
+        if (
+          attempt.leaseEpoch !== input.leaseEpoch
+          || item.leaseEpoch !== input.leaseEpoch
+        ) {
+          throw new CollaborationReconciliationError(
+            'OLD_LEASE_EPOCH',
+            'The WorkItem lease epoch is no longer current',
+          );
+        }
+        if (
+          attempt.requestId !== input.requestId
+          || attempt.payloadHash !== input.payloadHash
+          || (
+            attempt.workerReceipt
+            && attempt.workerReceipt.receiptId !== input.workerReceipt.receiptId
+          )
+        ) {
+          throw new CollaborationReconciliationError(
+            'WORK_ITEM_SCOPE_MISMATCH',
+            'The existing attempt does not match the accepted output',
+          );
+        }
+        if (attempt.evidenceReceipt) return current;
+      } else {
+        if (item.revision !== input.expectedWorkItemRevision) {
+          throw new CollaborationReconciliationError(
+            'WORK_ITEM_REVISION_CONFLICT',
+            'The WorkItem revision changed before reconciliation',
+          );
+        }
+        ops.assertRunning(current);
+        if (input.leaseEpoch !== item.leaseEpoch + 1) {
+          throw new CollaborationReconciliationError(
+            'OLD_LEASE_EPOCH',
+            'The WorkItem lease epoch is stale or skips the current fence',
+          );
+        }
+        const timestamp = this.now();
+        attempt = {
+          attemptId: input.attemptId,
+          leaseEpoch: input.leaseEpoch,
+          requestId: input.requestId,
+          payloadHash: input.payloadHash,
+          status: 'evidence_pending',
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          readinessReceipt: {
+            receiptId: `${input.requestId}:external-readiness`,
+            status: 'ready',
+            checkedAt: timestamp,
+            inputRefs: item.inputRefs,
+            grantedPermissions: current.contract.permissions.allowed,
+            targetAvailable: true,
+          },
+          workerReceipt: input.workerReceipt,
+          verifierResult: input.verifierResult,
+          outcomeReceipt: input.outcomeReceipt ?? {
+            receiptId: `${input.requestId}:external-outcome`,
+            status: 'accepted',
+            operationRef: input.workerReceipt.receiptId,
+            contentHash: input.workerReceipt.outputHash,
+          },
+        };
+        const nextItem: CollaborationWorkItem = {
+          ...item,
+          status: 'verifying',
+          revision: item.revision + 1,
+          leaseEpoch: input.leaseEpoch,
+          attempts: [...item.attempts, attempt],
+        };
+        return updateItem(current, nextItem, timestamp);
+      }
+      const timestamp = this.now();
+      const mergedAttempt: WorkItemAttempt = {
+        ...attempt,
+        status: 'evidence_pending',
+        workerReceipt: attempt.workerReceipt ?? input.workerReceipt,
+        verifierResult: attempt.verifierResult ?? input.verifierResult,
+        outcomeReceipt: attempt.outcomeReceipt ?? input.outcomeReceipt ?? {
+          receiptId: `${input.requestId}:external-outcome`,
+          status: 'accepted',
+          operationRef: input.workerReceipt.receiptId,
+          contentHash: input.workerReceipt.outputHash,
+        },
+        updatedAt: timestamp,
       };
-      await this.writeRun(updated);
-      return updated;
+      const nextItem: CollaborationWorkItem = {
+        ...item,
+        status: 'verifying',
+        revision: item.revision + 1,
+        attempts: item.attempts.map((candidate) =>
+          candidate.attemptId === mergedAttempt.attemptId
+            ? mergedAttempt
+            : candidate
+        ),
+      };
+      return updateItem(current, nextItem, timestamp);
     });
-  }
-  private async readRun(runId: string): Promise<CollaborationRunSnapshot> {
-    let directories: Dirent[];
-    try {
-      directories = await fs.readdir(path.join(this.dataRoot, 'projects'), {
-        withFileTypes: true,
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-        throw new Error(`Collaboration run not found: ${runId}`);
-      throw error;
-    }
-    for (const directory of directories) {
-      if (!directory.isDirectory()) continue;
-      const filePath = this.runPath(directory.name, runId);
-      try {
-        const snapshot = JSON.parse(
-          await fs.readFile(filePath, 'utf8')
-        ) as CollaborationRunSnapshot;
-        if (snapshot.runId !== runId)
-          throw new Error('Run ID does not match its ledger');
-        assertIntegrity(
-          await this.contractPort.verifyIntegrity(snapshot.contract)
+
+    const item = ops.item(snapshot, input.workItemId);
+    const attempt = ops.attempt(item, input.attemptId);
+    if (!attempt.evidenceReceipt) {
+      if (!this.dependencies.evidenceSink) {
+        throw new CollaborationReconciliationError(
+          'UNKNOWN_EXTERNAL_RECEIPT',
+          'The Evidence sink is unavailable for accepted output reconciliation',
         );
-        return this.normalizeSnapshot(snapshot);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      const evidenceHash = ops.evidenceHash(snapshot, item, attempt);
+      let evidence: EvidenceReceipt;
+      try {
+        evidence = await this.dependencies.evidenceSink.record({
+          run: snapshot,
+          workItem: item,
+          attempt,
+          executionKey: ops.executionKey(snapshot, item, attempt),
+          idempotencyKey: `${input.requestId}:evidence`,
+          workerReceipt: input.workerReceipt,
+          verifierResult: input.verifierResult,
+          outcomeReceipt: attempt.outcomeReceipt!,
+          evidenceHash,
+        });
+      } catch {
+        throw new CollaborationReconciliationError(
+          'UNKNOWN_EXTERNAL_RECEIPT',
+          'The Evidence result could not be proven; manual reconciliation is required',
+        );
+      }
+      if (!evidence.receiptId || evidence.status !== 'accepted') {
+        throw new CollaborationReconciliationError(
+          'UNKNOWN_EXTERNAL_RECEIPT',
+          'The Evidence result is unknown; manual reconciliation is required',
+        );
+      }
+      snapshot = await runCommitEvidence(
+        this.createCtx(),
+        snapshot.runId,
+        item.id,
+        attempt.attemptId,
+        attempt.leaseEpoch,
+        evidence,
+      );
+    }
+    const completed = ops.item(snapshot, input.workItemId);
+    const completedAttempt = ops.attempt(completed, input.attemptId);
+    return {
+      status: recovered ? 'recovered' : 'accepted',
+      snapshot,
+      workItemRevision: completed.revision,
+      evidenceRevision:
+        completedAttempt.evidenceReceipt?.revision ?? completed.revision,
+    };
+  }
+
+  private transition(
+    runId: string,
+    status: CollaborationRunStatus,
+    allowed: readonly CollaborationRunStatus[],
+  ): Promise<CollaborationRunSnapshot> {
+    return runTransition(this.createCtx(), runId, status, allowed);
+  }
+
+  private async advance(runId: string, workItemId: string, attemptId: string): Promise<CollaborationRunSnapshot> {
+    let active = this.observers.get(runId);
+    if (!active) {
+      active = { observer: new RunObserver(this.dataRoot, this.hostId, () => this.readRun(runId)), users: 0 };
+      this.observers.set(runId, active);
+      active.observer.start();
+    }
+    active.users += 1;
+    try {
+      return await runAdvanceLedger(this.createCtx(), runId, workItemId, attemptId);
+    } finally {
+      active.users -= 1;
+      if (active.users === 0) {
+        await active.observer.stop();
+        if (this.observers.get(runId) === active) this.observers.delete(runId);
       }
     }
-    throw new Error(`Collaboration run not found: ${runId}`);
   }
-  private normalizeSnapshot(
-    snapshot: CollaborationRunSnapshot
-  ): CollaborationRunSnapshot {
-    return {
-      ...snapshot,
-      workItems: snapshot.workItems.map((item) => ({
-        ...item,
-        leaseEpoch: item.leaseEpoch ?? 0,
-        attempts: item.attempts ?? [],
-      })),
-    };
-  }
-  private async writeRun(snapshot: CollaborationRunSnapshot): Promise<void> {
-    const filePath = this.runPath(snapshot.projectId, snapshot.runId);
-    const temporary = `${filePath}.${randomUUID()}.tmp`;
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), 'utf8');
-    try {
-      await fs.rename(temporary, filePath);
-    } finally {
-      await fs.unlink(temporary).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      });
-    }
-  }
-  private runPath(projectId: string, runId: string): string {
-    identifier(projectId, 'projectId');
-    identifier(runId, 'runId');
-    return path.join(
-      this.dataRoot,
-      'projects',
-      projectId,
-      'collaboration-runs',
-      `${runId}.json`
-    );
-  }
-  private async enqueue<T>(
-    key: string,
-    operation: () => Promise<T>
-  ): Promise<T> {
-    const queued =
-      this.queues.get(key)?.then(operation, operation) ?? operation();
-    this.queues.set(key, queued);
-    try {
-      return await queued;
-    } finally {
-      if (this.queues.get(key) === queued) this.queues.delete(key);
-    }
+
+  private now(): string {
+    return this.clock().toISOString();
   }
 }
+
+export { FileCollaborationMutationLock } from './contract-execution-lock';
+export {
+  CollaborationReconciliationError,
+  CollaborationMutationConflictError,
+  CollaborationWorkItemHandoffError,
+} from './contract-execution-shared';
+export type {
+  AcceptedExternalOutputInput,
+  AcceptedExternalOutputResult,
+  AttemptStatus,
+  CollaborationExecutionDependencies,
+  CollaborationExecutionPort,
+  CollaborationMutationLockPort,
+  CollaborationRunSnapshot,
+  CollaborationRunStatus,
+  CollaborationRunTerminalStatus,
+  CollaborationWorkItem,
+  EvidenceReceipt,
+  EvidenceSubmissionInput,
+  HitlDecision,
+  HitlOpenInput,
+  HitlTrigger,
+  ListWorkItemHandoffCandidatesInput,
+  OutcomeCommitInput,
+  OutcomeReceipt,
+  ResolveWorkItemHitlInput,
+  SolutionTaskBinding,
+  StartCollaborationRunInput,
+  VerifierExecutionInput,
+  VerifierResult,
+  WorkItemAttempt,
+  WorkItemExecutionRequest,
+  WorkItemExecutionStage,
+  WorkItemHandoffCandidate,
+  WorkItemHandoffInput,
+  WorkItemHandoffReceipt,
+  WorkItemHandoffResult,
+  WorkItemHitlPort,
+  WorkItemHitlRequest,
+  WorkItemOutcomePort,
+  WorkItemReadinessInput,
+  WorkItemReadinessPort,
+  WorkItemReadinessReceipt,
+  WorkItemReadinessResult,
+  WorkItemStageClaim,
+  WorkItemStatus,
+  WorkItemUsage,
+  WorkItemVerifierPort,
+  WorkItemWorkerPort,
+  WorkerExecutionInput,
+  WorkerReceipt,
+  WorkItemEvidenceSink,
+} from './contract-execution-types';

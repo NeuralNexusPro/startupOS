@@ -1,26 +1,26 @@
 import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
-import type { IpcResponse } from '../../../../core/src/lib/integrations/electron/ipc-protocol';
-import { agentSessionService } from '../../../../core/src/lib/features/agent';
-import { persistRuntimeLLMConfig } from '../../../../core/src/lib/features/user-config';
-import { agentManager } from '../../../../core/src/lib/features/agent/server/index';
-import { createAutoModel } from '../../../../core/src/lib/integrations/pi-agent/server-config';
-import { extractDisplayContent } from '../../../../core/src/lib/integrations/pi-agent/display-content';
-import { getVisibleStreamDelta, reconcileFinalStreamContent } from '../../../../core/src/lib/integrations/pi-agent/stream-dedupe';
-import { normalizeAgentTokenUsage, summarizeSessionTokenUsage } from '../../../../core/src/lib/integrations/pi-agent/token-usage';
-import type { AgentMessage } from '../../../../core/src/types/agent';
-import type { RuntimeLLMConfig } from '../../../../core/src/lib/integrations/pi-agent/llm-config';
+import type { IpcResponse } from '@originos/core/lib/integrations/electron';
+import { agentSessionService } from '@originos/core/lib/features/agent';
+import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
+import { agentManager } from '@originos/core/lib/features/agent/server';
+import { createAutoModel } from '@originos/core/lib/integrations/pi-agent/server-config';
+import { extractDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
+import { getVisibleStreamDelta, reconcileFinalStreamContent } from '@originos/core/lib/integrations/pi-agent/stream-dedupe';
+import { normalizeAgentTokenUsage, summarizeSessionTokenUsage } from '@originos/core/lib/integrations/pi-agent/token-usage';
+import type { AgentMessage } from '@originos/core/types';
+import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
 import {
   consolidateOwnedMemory,
   type MemoryConsolidationEntryType,
-} from '../../../../core/src/modules/memory-core';
-import { getDataRoot, getClaudeDir } from '../../../../core/src/lib/paths';
+} from '@originos/core/modules/memory-core';
+import { getDataRoot, getClaudeDir } from '@originos/core/lib/paths';
 import path from 'path';
 import { existsSync, readFileSync } from 'fs';
 import { StreamEventBatcher } from './stream-event-batcher';
 import { applyAssistantMessageEnd } from './assistant-stream-state';
 import { processHealthMonitor } from './process-health-monitor';
-import type { ChannelFlowMessageIngress } from '../../../../core/src/modules/channel-runtime';
+import type { ChannelFlowMessageIngress } from '@originos/core/modules/channel-runtime';
 import { runUiChannelStream } from './channel-ui-stream';
 import {
   AgentTaskRuntimeIpcController,
@@ -32,10 +32,11 @@ import {
   toRestoreAgentSessionError,
   type RestoreAgentEntryType,
   type RestoreAgentSessionRequest,
-} from '../../../../core/src/lib/integrations/pi-agent/session-restore';
+} from '@originos/core/lib/integrations/pi-agent/session-restore';
 
 function extractTextContent(content: unknown): string {
-  return extractDisplayContent(content, { allowThinkingFallback: true });
+  // Thinking blocks are internal reasoning. They must never become chat content.
+  return extractDisplayContent(content);
 }
 
 function formatVisibleAgentError(error: unknown): string {
@@ -85,15 +86,25 @@ export class AgentSessionService {
     ipcMain.handle(
       IPC_CHANNELS.AGENT_SESSION_LIST,
       async (_event, request?: { projectId?: string }): Promise<IpcResponse<unknown>> => {
+        const startedAt = Date.now();
         console.log('[IPC] AGENT_SESSION_LIST', request);
         try {
           const sessions = await agentSessionService.listSessions(request?.projectId);
+          console.log('[IPC] AGENT_SESSION_LIST completed', {
+            projectId: request?.projectId,
+            count: sessions.length,
+            elapsedMs: Date.now() - startedAt,
+          });
           return {
             success: true,
             data: { sessions, count: sessions.length },
             timestamp: new Date().toISOString(),
           };
         } catch (error) {
+          console.warn('[IPC] AGENT_SESSION_LIST failed', {
+            projectId: request?.projectId,
+            elapsedMs: Date.now() - startedAt,
+          });
           return this.toErrorResponse(error, '[AgentSessionService] List sessions failed');
         }
       }

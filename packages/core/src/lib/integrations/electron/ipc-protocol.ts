@@ -9,6 +9,7 @@ export const IPC_CHANNELS = {
   FS_WRITE: 'fs:write',
   FS_LIST: 'fs:list',
   FS_DELETE: 'fs:delete',
+  FS_OPEN: 'fs:open',
   FS_WATCH: 'fs:watch',
   FS_UNWATCH: 'fs:unwatch',
   FS_CHANGED: 'fs:changed',
@@ -70,6 +71,8 @@ export const IPC_CHANNELS = {
   PROJECT_SOLUTION_INITIALIZE: 'project:solution:initialize',
   PROJECT_SOLUTION_LIST: 'project:solution:list',
   PROJECT_SOLUTION_GET: 'project:solution:get',
+  PROJECT_SOLUTION_ACCEPTANCE_GET: 'project:solution:acceptance:get',
+  PROJECT_SOLUTION_ACCEPTANCE_SAVE: 'project:solution:acceptance:save',
   PROJECT_EXPORT: 'project:export',
   PROJECT_IMPORT: 'project:import',
   PROJECT_CREATION_START: 'project:creation:start',
@@ -132,6 +135,7 @@ export const IPC_CHANNELS = {
   ONTOLOGY_DATA_RELATION_CONCEPT_DELETE: 'ontology-data:relation:concept:delete',
   ONTOLOGY_DATA_RELATION_INSTANCE_CREATE: 'ontology-data:relation:instance:create',
   ONTOLOGY_DATA_RELATION_INSTANCE_DELETE: 'ontology-data:relation:instance:delete',
+  ONTOLOGY_CANONICAL_AUTHORING_EXECUTE: 'ontology:canonical-authoring:execute',
   COLLAB_TOPOLOGY_GET: 'collaboration:topology:get',
   COLLAB_SESSION_LIST: 'collaboration:session:list',
   COLLAB_SESSION_CREATE: 'collaboration:session:create',
@@ -140,6 +144,7 @@ export const IPC_CHANNELS = {
   COLLAB_SESSION_EXECUTE: 'collaboration:session:execute',
   COLLAB_SESSION_MESSAGE_POST: 'collaboration:session:message:post',
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
+  COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',
   TASTE_DETECTION_START: 'taste:detection:start',
@@ -257,6 +262,7 @@ export interface AgentProjectStartRequest {
 
 export interface AgentProjectStartResponse {
   status: unknown;
+  messages: import('../../../types/agent').AgentMessage[];
 }
 
 export interface AgentProjectMessageRequest {
@@ -268,6 +274,7 @@ export interface AgentProjectMessageRequest {
 
 export interface AgentProjectMessageResponse {
   started: boolean;
+  queued?: boolean;
 }
 
 export interface AgentProjectStopRequest {

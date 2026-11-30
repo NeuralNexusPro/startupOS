@@ -14,6 +14,11 @@ electronDownload:
 
 files:
   - dist-electron/**/*
+  - from: .packaging/core-runtime
+    to: node_modules/@originos/core
+    filter:
+      - "package.json"
+      - "dist/**/*"
   - from: dist-electron/core/src/lib
     to: dist-electron/core/src/lib
     filter:
@@ -152,12 +157,15 @@ win:
         - x64
 
 nsis:
+  include: scripts/windows-installer.nsh
   useZip: false
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   runAfterFinish: false
-  createDesktopShortcut: true
+  # Recreate the shortcut during upgrades as well. The Windows 0.4.5 recovery
+  # path may upgrade an installation whose previous shortcut was already lost.
+  createDesktopShortcut: always
   createStartMenuShortcut: true
 
 linux:
@@ -170,6 +178,6 @@ linux:
 
 publish:
   provider: generic
-  url: https://cdn.artseeu.cn/originos-ce/updates/stable/
+  url: https://cdn.wolfgaze.cn/originos-ce/updates/stable/
   channel: stable
   updaterCacheDirName: originos-ce-updater

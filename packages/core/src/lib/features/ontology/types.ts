@@ -1,3 +1,5 @@
+import type { CanonicalOntologyReference, CanonicalConceptReference, CanonicalAgentContract, CanonicalSkillContract } from "../../../types/ontology-contract";
+export type { CanonicalOntologyReference, CanonicalConceptReference, CanonicalInputFact, CanonicalOutputFact, CanonicalActionBinding, CanonicalAgentContract, CanonicalSkillContract, CanonicalContract } from "../../../types/ontology-contract";
 /**
  * Ontology feature public types
  * Includes the canonical ontology contract and interview session types.
@@ -26,15 +28,6 @@ export interface CanonicalSourceReference {
   sourceId: string;
   sourceVersion?: string;
   locator?: string;
-}
-
-export interface CanonicalOntologyReference {
-  ontologyId: string;
-  ontologyVersion: string;
-}
-
-export interface CanonicalConceptReference extends CanonicalOntologyReference {
-  conceptId: string;
 }
 
 export interface CanonicalFactReference extends CanonicalConceptReference {
@@ -144,11 +137,39 @@ export interface CanonicalDomain {
   updatedAt: Date;
 }
 
+export const CANONICAL_SEMANTIC_KINDS = [
+  'role',
+  'organization',
+  'object',
+  'activity',
+  'document',
+  'standard',
+  'unclassified',
+] as const;
+
+export type CanonicalSemanticKind =
+  (typeof CANONICAL_SEMANTIC_KINDS)[number];
+
+export interface CanonicalClassificationSource {
+  /** The interview, manual input, import, or runtime record supporting this classification. */
+  sourceRef?: CanonicalSourceReference;
+  /** Whether an agent proposed the classification or a user set it. */
+  classifiedBy: 'agent' | 'user';
+  /** Whether a user has explicitly confirmed the classification. */
+  userConfirmed: boolean;
+}
+
 export interface CanonicalConcept {
   id: string;
   domainId: string;
   name: string;
   type: string;
+  /**
+   * Business-facing classification, deliberately independent from the legacy
+   * structural `type`. Missing values are interpreted as `unclassified` when read.
+   */
+  semanticKind?: CanonicalSemanticKind;
+  classificationSource?: CanonicalClassificationSource;
   attributes: Record<string, unknown>;
   description?: string;
   propertyIds?: string[];
@@ -185,6 +206,8 @@ export interface CanonicalRelation {
   targetConceptId: string;
   cardinality: 'one-to-one' | 'one-to-many' | 'many-to-one' | 'many-to-many';
   description?: string;
+  /** Rules that constrain this business relationship. Rules remain first-class records. */
+  ruleIds?: string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -278,41 +301,6 @@ export interface CanonicalOntology {
   createdAt: Date;
   updatedAt: Date;
 }
-
-export interface CanonicalInputFact {
-  factType: CanonicalConceptReference & { factTypeId: string };
-  required: boolean;
-}
-
-export interface CanonicalOutputFact {
-  factType: CanonicalConceptReference & { factTypeId: string };
-  required: boolean;
-}
-
-export interface CanonicalActionBinding {
-  actionId: string;
-  concept: CanonicalConceptReference;
-}
-
-export interface CanonicalAgentContract {
-  agentId: string;
-  ontology: CanonicalOntologyReference;
-  inputs: CanonicalInputFact[];
-  outputs: CanonicalOutputFact[];
-  actions: CanonicalActionBinding[];
-  permissions: string[];
-}
-
-export interface CanonicalSkillContract {
-  skillId: string;
-  ontology: CanonicalOntologyReference;
-  inputs: CanonicalInputFact[];
-  outputs: CanonicalOutputFact[];
-  actions: CanonicalActionBinding[];
-  permissions: string[];
-}
-
-export type CanonicalContract = CanonicalAgentContract | CanonicalSkillContract;
 
 export type CanonicalContractNode =
   | { id: string; kind: 'agent'; contract: CanonicalAgentContract }

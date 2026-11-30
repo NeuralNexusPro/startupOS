@@ -1,5 +1,157 @@
 # Changelog
 
+## 2026-10-09 — release：准备 v0.4.5
+
+**类型**：release
+**影响模块**：聊天输入框、Windows 安装与自动更新
+**摘要**：修复 Agent/Skill 与项目访谈浅色窗体输入框的背景及文字对比度，并在 Windows 更新前等待应用后台服务退出；旧版卸载返回码 2 时安全重试普通卸载。Windows 原位升级仍需在发布产物上验证。版本说明见 [v0.4.5](releases/v0.4.5/changelog.md)。
+
+
+## 2026-10-08 — perf：会话列表索引 sidecar 消除打开窗口时的主进程同步阻塞
+
+**类型**：perf
+**影响模块**：`packages/core/src/lib/features/agent/session-service.ts`、`packages/core/src/lib/storage/json-store.ts`
+**摘要**：Windows 用户反馈角色窗口打开时「未响应」。根因链：listSessions 打开窗口时对每个会话文件全量读+JSON.parse（同步 CPU，总量=全部历史 MB 数），且缺 llmConfig 的会话逐个 `readUserConfigWithProductDefaults()` 同步读 user-config.json（Windows Defender 实时扫描下每文件 +10~50ms，N 个老会话即主进程秒级阻塞）；这些全部跑在 Electron 主进程（AGENT_SESSION_LIST 为 ipcMain.handle），同步阻塞直接停掉窗口消息泵。修复：①会话元数据索引 sidecar（`{sessionsDir}/.sessions-index.json`，saveSession 唯一写入口顺手维护），listSessions 优先读索引，mtime+size 校验失配/文件增删时回退全量扫描并重建，实测 57 会话 26ms→1.3ms 且不随历史增长；②fallback 扫描的 user-config 回填提出循环（N 次同步读→1 次）；③listTaskRuntimeSessions 关闭逐会话 llmConfig 兜底；④删除 getSession 2 条 [DEBUG] console.error（即此前日志污染主源之一，57 文件×2 条/次）。session 测试 25/25（含新增 session-index 5 例）、desktop 130/130、core/desktop tsc 0 新增、web tsc 与基线相同、lint:boundaries 0 诊断、exports verify 通过。
+
+---
+
+## 2026-10-08 — feat：原生通知点击支持打开 http/https 链接
+
+**类型**：feat
+**影响模块**：`packages/desktop/src/main/services/native-notification-service.ts`、`packages/desktop/src/main/services/misc-service.ts`、`packages/desktop/src/main/services/desktop-scheduler-service.ts`、`packages/core/src/lib/integrations/electron/services/misc.ts`
+**摘要**：Electron 原生通知点击此前只会聚焦窗口/广播激活目标，无法打开链接（整个 desktop 主进程未引用 shell.openExternal）。`NativeNotificationRequest` 新增 `url` 字段，click 处理经 `openNotificationUrl` 白名单校验（`new URL()` 解析后仅放行 http:/https:，拒绝 file:、javascript:、自定义 scheme，防 LLM/感知插件生成内容的命令注入）后 `shell.openExternal` 打开系统浏览器，否则回退既有激活目标广播。三个入口透传：NOTIFICATION_SHOW IPC（渲染端 showSystemNotification）、定时任务 notify 动作（`payload.url`）、core SystemNotificationRequest 类型（web 预览降级暂不支持 url）。desktop tsc 0 error、新增 openNotificationUrl 测试 2/2、scheduler 回归 4/4、core/web tsc 0 新增、lint:boundaries 0 诊断、exports verify 通过。
+
+---
+
+## 2026-10-08 — feat：大模型配置支持思考模式开关与思考强度配置
+
+**类型**：feat
+**影响模块**：`packages/core/src/lib/integrations/pi-agent/llm-config.ts`、`packages/core/src/lib/integrations/pi-agent/core/agent-factory.ts`、`packages/core/src/lib/integrations/pi-agent/persistent-agent.ts`、`packages/core/src/lib/storage/user-config.ts`、`packages/core/src/lib/features/user-config/index.ts`、`packages/core/src/lib/integrations/electron/services/misc.ts`、`packages/web/src/store/settingsStore.ts`、`packages/web/src/components/os/settings/SettingsDialog.tsx`
+**摘要**：大模型设置此前无法控制思考模式（agent 端 thinkingLevel 恒为默认 "low"，非推理模型外的强度不可调）。新增 `RuntimeLLMConfig.thinkingLevel`（off/minimal/low/medium/high，非法值在 normalize 阶段丢弃）并贯通全链路：UserLLMConfig 持久化、settingsStore ProviderConfig 往返、设置弹窗新增「思考模式」五档选择器、createOriginOSAgent 按「显式参数 > llmConfig > 默认 low」取值、PersistentAgent.applyLLMConfig 热更新时同步 setThinkingLevel；非推理模型仍由 model.reasoning === false 在 agent 初始化时强制降为 off。user-config 测试 12/12、回归 9/9、lint:boundaries 0 诊断、exports verify 通过。
+
+---
+
+## 2026-10-08 — fix：访谈行为草稿对可信 UI 不可见 + Working Summary 自我放大污染
+
+**类型**：fix
+**影响模块**：`packages/core/src/lib/features/agent/tools/interview-behavior-draft.ts`、`packages/core/src/lib/features/agent/tools/interview-ontology-sync.ts`、`packages/core/src/lib/features/project/interview-behavior-draft-service.ts`、`packages/core/src/lib/integrations/pi-agent/persistent-agent.ts`、`packages/core/src/lib/integrations/pi-agent/runtime-working-summary.ts`
+**摘要**：两个根因。其一，三个访谈工具的 sourceId 由模型传参决定，模型猜测 `persistent-proj-…` 而 UI 查询 `project-initialization-…`/`project-…`，reviewLatest 严格匹配永远 DRAFT_NOT_FOUND，「行动草稿审阅」卡片从未渲染（实测 SQE 项目已生成 5 Action/2 FactType/2 State/6 Transition/3 Rule 的草稿但用户不可见）；修复为工具上下文注入可信 sourceId + reviewLatest 回退项目最新非 discarded 草稿。其二，合成 [Working Summary] system 消息被 agent_end 全量持久化，下一轮 summary 倒序扫描先命中它再次包裹「禁止重复动作：」前缀逐轮累积（实测 ×7）；greeting 触发指令的「不要重复已确认的内容」也被误捕；修复为 summary 跳过 system 角色与「系统启动触发」前缀消息、持久化过滤 system 合成消息。core tsc 0 新增错误、受影响测试 17/17 通过、pi-agent 12 个失败与 solution-design-source 1 失败经 stash 对照确认为存量基线、lint:boundaries 0 诊断。
+
+---
+
+## 2026-10-08 — fix：访谈恢复时前端出现两个 loading 指示器
+
+**类型**：fix
+**影响模块**：`packages/web/src/components/interview/InterviewWindow.tsx`、`packages/web/src/components/ui/chat/ChatMessageList.tsx`
+**摘要**：访谈恢复（needsBehaviorModeling 路径触发 greeting）时同时渲染两个 loading：InterviewWindow 的 messages useMemo 未透传 isStreaming，triggerGreeting 占位消息丢失流式标记，ChatMessageList 的 hasStreamingMsg 判定失效，StreamingDots 与「正在处理...」占位气泡同时命中；且 ChatMessageList 内两个指示器条件本身不互斥（isThinking && !hasStreamingMsg 与 isThinking && 空 content 非流式 assistant 末尾消息可同时为真）。修复：透传 isStreaming（对齐 SkillDialog/AgentDialogContent），提取 showProcessingPlaceholder 使两个指示器互斥。web tsc 无新增错误、eslint 0 error。
+
+---
+
+## 2026-10-05 — fix：electron 门面剔除 workspace-paths，修复浏览器端 `require is not defined`
+
+**类型**：fix
+**影响模块**：`packages/core/src/lib/integrations/electron/index.ts`
+**摘要**：AG.9 引入的 electron 门面（barrel index.ts）re-export 了 workspace-paths 的 6 个运行时符号，而该文件顶层导入 `node:path`/`node:fs`；Web 客户端组件经门面引入 `isElectron` 等符号时，webpack 将 workspace-paths 一并打进浏览器 bundle，dev electron 混合渲染下以 `Uncaught ReferenceError: require is not defined (node:path)` 崩溃并触发 hydration 报错。修复：从门面移除 workspace-paths re-export（全仓 0 个消费方经门面使用这 6 个符号，web/desktop 均走深路径条目 `./lib/integrations/electron/workspace-paths`），门面头部注明原因。core/desktop/web tsc 0 error、exports verify、`lint:boundaries` 0 诊断通过。
+
+---
+
+## 2026-10-05 — refactor：AG.10-T7 collaboration-runtime supervisor-dag 巨型文件拆分（Story AG.10 完成）
+
+**类型**：refactor
+**影响模块**：`packages/core/src/modules/collaboration-runtime/engine/supervisor-dag.ts`（2166 → 522 行）、`engine/supervisor-dag-{types,manifest,verifier,hitl,workflow,dispatch,tools}.ts`（新建 7 文件共 1828 行）、`docs/specs/epic-AG/story-AG.10/`、`openspec/changes/refactor-supervisor-dag/`
+**摘要**：AG.10-T7 落地，Story AG.10（7/7 巨型文件）至此完成。engine/supervisor-dag.ts 按单一职责拆为共享类型/manifest 与拓扑构建/LLM 任务验收/HITL 路由/静态 DAG 路径/dispatch_worker 派发/协调工具分派 7 个模块文件，主文件保留 `executeSupervisorDag` 编排主体与 `executeCollaborationRuntime` 统一入口。全部 11 个公共导出符号经 re-export 原样保留、消费方 import 零改动、supervisor-dag-hitl 7 + supervisor-protocol.integration 4 全绿、collaboration-runtime 失败集与基线逐一相同（13 项既有债）、madge 12 环 = 基线且新文件零环、token 级对比 1708 条可执行行未解释 0 条（闭包状态经 SupervisorDagCtx 显式传递，纯机械变换）；主文件 522 行达标（偏差见 proposal design.md D6/D7）。
+
+---
+
+## 2026-10-04 — refactor：AG.10-T6 collaboration-runtime contract-execution 巨型文件拆分
+
+**类型**：refactor
+**影响模块**：`packages/core/src/modules/collaboration-runtime/facade/contract-execution.ts`（2611 → 800 行）、`facade/contract-execution-{types,shared,lock,ops,ledger,stages,advance}.ts`（新建 7 文件共 2196 行）、`docs/specs/epic-AG/story-AG.10/`、`openspec/changes/refactor-contract-execution/`
+**摘要**：AG.10-T6 落地。facade/contract-execution.ts 按单一职责拆为类型面/共享常量与错误/文件锁/无状态运算/账本持久化/阶段提交/五阶段推进 7 个模块文件，主文件保留 `CollaborationExecutionStore` 公共 API、observers 桥接与 ctx 组装。公共导出符号集合不变（50/50）、消费方 import 零改动、facade 测试 48/48 全绿、madge 12 环 = 基线、token 级对比 60/60 方法体一致（纯机械移动）；主文件 800 行为备用上限内（偏差见 proposal design.md D7）。
+
+---
+
+
+---
+
+## 2026-10-01 — refactor：AG.10-T5 pi-agent core agent 巨型文件拆分
+
+**类型**：refactor
+**影响模块**：`packages/core/src/lib/integrations/pi-agent/core/agent.ts`（1912 → 1348 行）、`core/agent-{internals,completion,factory}.ts`（新建 3 文件共 778 行）、`docs/specs/epic-AG/story-AG.10/`
+**摘要**：AG.10-T5 以 Proposal `refactor-agent-core` 实施 OriginOSAgent 主类拆分：EventEmitter 与 8 个文本/模型/日志纯函数 → agent-internals.ts（逐字）；judge/empty-stop 恢复/guard 循环/失败报告 4 个 completion 方法 → agent-completion.ts（D3 ctx 变换，唯一非逐字——4 个可变字段以 getter/setter 闭包绑定主类实例，保证模块函数赋值写回）；createOriginOSAgent 工厂 + SessionData → agent-factory.ts（D4 落地为构造器参数注入 `<T>(params, ctor)` + agent.ts 尾部同名薄包装，madge 8 将 type-only import 计边故弃 type-only 反向引用与 setter 注册两案）；主类保留 initialize、事件路由、执行编排与薄委托。公共符号与消费方导入零变化（5 生产 + 15 测试 + 1 desktop side-effect）。TC-1~TC-6 全过（core `__tests__` 失败集与基线逐一相同、store.test 20/20；双端 build 0 error；exports verify 通过；madge 12 环=基线且 core/ 新文件零环；边界扫描 0 诊断；agent.ts 1348 ≤ 1500，新文件最大 432 ≤ 600）。token 级复核：4 方法 `this.`→`ctx.` 规范化后逐字相同、8 helper 逐字、factory 仅 D4 尾部既定差异。subagent 停滞 4 次由主会话接管验证。Story AG.10 完成 5/7。
+
+---
+
+## 2026-09-30 — refactor：AG.10-T4 contract-bound runtime composition 巨型文件拆分
+
+**类型**：refactor
+**影响模块**：`packages/core/src/lib/features/project/contract-bound-runtime-composition.ts`（1102 → 141 行）、`features/project/composition/`（新建 4 文件共 1036 行）、`docs/specs/epic-AG/story-AG.10/`
+**摘要**：AG.10-T4 以 Proposal `refactor-contract-runtime-composition` 实施 contract-bound-runtime-composition.ts 纯机械拆分（无 ctx 变换）：协议常量与类型 → composition/contract-runtime-types.ts、纯 helper + AgentManagerContractRuntime → contract-artifact-runtime.ts、Readiness/Verifier/Outcome/HITL 适配器 → contract-execution-adapters.ts、Task 会话适配器 → contract-task-session-adapters.ts；主文件收敛为组合根并 re-export 全部 9 个公共符号，`features/project/index.ts` 门面与 web/desktop 消费方 import 零改动。TC-1~TC-6 全过（web 425/425；desktop 182/182；3 个 project 测试 15/15；wiring 2/2；双端 build 0 error；madge 12 环=基线且 0 路径经过 composition/；主文件 141 ≤ 250）。集成复核 token 级一致：组合根 + 8 类 + 19 函数 + 2 常量全等（唯一变换为 eslint curly 花括号包裹）。偏差 6 处留痕（artifact-runtime 对 agent/server 改深路径 type import 断 madge 回边等）。solution-design-source 1 例失败为拆分前存量（git stash 验证）。Story AG.10 完成 4/7。
+
+---
+
+## 2026-09-30 — refactor：AG.10-T3 task-runtime coordinator 巨型文件拆分
+
+**类型**：refactor
+**影响模块**：`packages/core/src/lib/integrations/pi-agent/task-runtime/coordinator.ts`（1142 → 689 行）、`task-runtime/coordinator-{types,shared,commands,controls}.ts`（新建 4 文件共 654 行）、`docs/specs/epic-AG/story-AG.10/`
+**摘要**：AG.10-T3 以 Proposal `refactor-task-coordinator` 实施 coordinator.ts 纯机械拆分：host/配置类型 → coordinator-types.ts（逐字）、错误类与模块级 helper → coordinator-shared.ts（逐字）、Project metadata/Evidence/Review 命令方法体 → coordinator-commands.ts、pause/cancel/resume/retry 控制动作 → coordinator-controls.ts（D3 ctx 变换：`this.*` → `ctx.*`，可变字段经 `bumpContinuationGeneration()`/`resetRunningPromise()` 访问器、`state` 经 getter/setter 保持引用语义），`AgentTaskRuntimeCoordinator` 主类保留 host 生命周期、任务生命周期、续跑循环编排与状态机/持久化，4 个公共符号 re-export 可导入，desktop 2 处深路径与包内导入零改动。TC-1~TC-6 全过（web 425/425；desktop 182/182；coordinator.test 21/21；双端 build 0 error；madge 12 环=基线；coordinator.ts 689 ≤ 700，新文件最大 328 ≤ 600）。集成复核 token 级逐字一致性：28 个保留方法与 10 个外移函数体全部一致（唯一变换为访问器调用与 `buildContinuationPrompt`→`buildContinuationPromptText` 重命名）。Story AG.10 完成 3/7。
+
+---
+
+## 2026-09-30 — refactor：AG.10-T2 Pi Agent 客户端 hooks 巨型文件拆分
+
+**类型**：refactor
+**影响模块**：`packages/core/src/lib/integrations/pi-agent/client-hooks.ts`（1317 行删除 → `client-hooks/` 7 文件 1491 行）、`packages/core/package.json`（1 条 exports target 改指 index.ts，specifier 不动）、`docs/specs/epic-AG/story-AG.10/`
+**摘要**：AG.10-T2 以 Proposal `refactor-client-hooks` 实施 client-hooks.ts 纯机械拆分：全局 store/types/API 客户端逐字移入独立文件，`sendMessage`/`sendMessageStream` 函数体按 D3 变换规则外移（hook 作用域引用 → deps 字段，函数体内部与双分支结构逐字），主 hook + 辅助 hooks 收敛于 use-pi-agent.ts，index.ts 承接全部公共导出。TC-1~TC-6 全过（web 425/425；desktop 182/182；双端 build 0 error；madge 12 环=基线；隔离端口冒烟 200/0 error；最大新文件 538 ≤ 600）。集成复核 token 级逐字一致性：纯移动段、两个外移函数体、副作用调用序列全部一致；session-isolation 2 个失败为拆分前存量（git stash 验证）。Story AG.10 完成 2/7。
+
+---
+
+## 2026-09-30 — refactor：AG.10-T1 首页 page.tsx 巨型文件拆分（首个 task 完成）
+
+**类型**：refactor
+**影响模块**：`packages/web/src/app/page.tsx`（1609 → 108 行）、`packages/web/src/app/home/`（新增 5 文件：desktop-layout 486 / use-home-handlers 779 / project-card 190 / use-home-state 178 / welcome-section 80）、`packages/desktop/src/main/services/perception-plugin-host/__tests__/email-provisioning.test.ts`（decaab3 遗留 tsc 类型收窄修复）、`docs/specs/epic-AG/story-AG.10/`、`docs/specs/epic-AG/README.md`
+**摘要**：AG.10-T1 以 Proposal `refactor-home-page-structure` 实施首页 page.tsx 纯机械拆分：page.tsx 收敛为布局门面（`useHomeState` → `useHomeHandlers` → `<DesktopLayout/>`），展示组件、状态集群、handler/effect 逐字移入就近目录 `app/home/`；导出符号（`OSHomePage`）与调用方 import 零改动。TC-1~TC-6 全过（web 425/425；desktop 182/182；双端 build 0 error；madge 12 环=基线；隔离端口首页冒烟 200/0 error；page.tsx 108 ≤ 300，use-home-handlers 779 为编排类 ≤ 800 已说明）。偏差 2 处已留痕：布局 JSX 超出单文件约束移入 desktop-layout.tsx；desktop 侧 tsc 错误系 decaab3 遗留（非拆分引入），顺带修复。Story AG.10 状态转 In Progress，T2–T7 待实施。
+
+---
+
+## 2026-09-30 — refactor：AG.11 重复与死代码治理（Story AG.11 完成）
+
+**类型**：refactor
+**影响模块**：`.teamai/docs`（868 文件移出 git）、`.gitignore`（+`.teamai/`）、`packages/service/`（删除）、`packages/web/data/`（61 文件出库）、`knip.json`（新增）、`package.json`（devDeps +knip）、`docs/specs/epic-AG/story-AG.11/knip-baseline.md`（新增基线报告）、`AGENTS.md`（v2.6.6 目录树/数据章节同步）、`docs/specs/epic-AG/`
+**摘要**：AG.11 以 Proposal `clean-redundant-docs-and-dead-code` 实施仓库卫生治理：双文档树快照移出 git（teamai 搜索索引实测指向自有克隆，工作区快照无消费方且已漂移）；`packages/service` 空壳删除（零源码零引用）；`packages/web/data` 运行数据副本出库（根 `data/` 有同名且更新的现行数据）；新增 knip dead-code 基线（files 121 / exports 80 / types 71 / deps 64 / devDeps 32，只记录不接 CI，AG.5 负责 CI 决策）。TC-1~TC-6 全过（web 425/425；desktop 失败=基线 6；双端构建 0 error；打包冒烟 0 MODULE_NOT_FOUND）。勘误：`release/` 已被 ignore、`packages/desktop/data` 不存在，均无需处置；`data/data` 误嵌套为未追踪产物，合并后于主工作区删除。AGENTS.md 升 v2.6.6。
+
+---
+
+## 2026-09-29 — feat：AG.9 core 公共 API 收缩与定位如实化（Story AG.9 完成）
+
+**类型**：feat
+**影响模块**：`packages/core/package.json`（exports 74 条/52 通配 → 132 条显式 / 0 通配）、`scripts/expand-core-exports.cjs`（新增）、`packages/core/src/lib/integrations/electron/index.ts`（新增门面）、`packages/core/src/`（门面补导出 + 'use client' + 删 11 jsx）、`packages/web/src/`（37+ 文件收口 + 删 4 壳）、`packages/desktop/src/`（导入收口 + /index 归一）、`packages/core/README.md`（新增）、`AGENTS.md`（core 树 2 处）、`docs/specs/epic-AG/story-AG.9/`、`openspec/changes/archive/2026-09-29-govern-core-public-api/`、`openspec/specs/core-exports-whitelist/`
+**摘要**：AG.9 以 Proposal `govern-core-public-api`（已归档）实施 core 公共 API 收缩：exports 全部通配符以消费闭集机械展开为显式条目（基线 23 条宽松解析存活说明符全部修复），新建 electron 门面并迁移 electron env/ipc-protocol 48 处、culture 10+、pi-agent/task-runtime 10 处热点导入；删除 11 个 .jsx 无类型副本与 web 壳 4 文件；新增 `expand-core-exports.cjs --verify` 门禁（零通配 + 闭集精确命中 + 门面下限 + 无悬空）。TC-1~TC-7 全过（web 425/425；desktop 失败=基线 6；madge 12 环=基线；打包 asar 内 core exports 132 显式 / 0 通配）。spec `core-exports-whitelist` 落为正式规格；深路径显式白名单为过渡态，AG.11 继续消化。合并哈希 36d55cc；AGENTS.md 升 v2.6.5（新增 core exports 白名单条款）。
+
+---
+
+## 2026-09-29 — feat：AG.8-T2 desktop 存量说明符迁移与 error 强制执行（Story AG.8 完成）
+
+**类型**：feat
+**影响模块**：`packages/desktop/src/`（27 服务文件 + 测试）、`packages/web/src/`（测试）、`packages/core/src/types/index.ts`、`packages/desktop/vitest.config.ts`、`.eslintrc.cjs`、`scripts/check-architecture-boundaries.cjs`、`AGENTS.md`（v2.6.4）、`docs/specs/epic-AG/story-AG.8/`
+**摘要**：AG.8-T2 迁移剩余 154 处跨包相对导入为 `@originos/core/...` 说明符（含 vi.mock 字面量），types 深路径收敛 `@originos/core/types`，拦截规则升 error（lint:boundaries 966 文件 0 诊断），AGENTS.md 升 v2.6.4 标记强制执行；F1 打包 staging 扩展至 70 消费说明符，打包冒烟通过，测试基线零 delta。Story AG.8 全部完成。
+
+---
+
+## 2026-09-29 — feat：AG.8-T1 跨包说明符边界（lint 拦截 + 启动文件 spike + F1 打包 staging）
+
+**类型**：feat
+**影响模块**：`.eslintrc.cjs`、`scripts/check-architecture-boundaries.cjs`、`packages/desktop/src/main/{setup-data-root,main,agent-worker-runtime-deps}.ts`、`packages/desktop/scripts/{prepare-core-runtime,prepare-web-standalone,verify-ontology-runtime}.js`、`packages/desktop/{package.json,electron-builder.yml}`、`docs/specs/epic-AG/story-AG.8/`、`openspec/changes/add-cross-package-specifier-imports/`
+**摘要**：AG.8-T1 落地跨包说明符边界（Proposal `add-cross-package-specifier-imports`，已合并 refactor/arch-governance）。拦截机制放弃 `import/no-restricted-paths` zones（pnpm 链接下物理路径判定误报 ~589），改用 `no-restricted-syntax` 5 selector 字面量匹配（warning，零误报），checker 以 error 级镜像，selfTest 43→50；迁移 3 个启动关键文件共 25 处导入为 `@originos/core/...`（tsc 保留说明符字面量，产物解析由新增 Fallback-F1 解决：`prepare-core-runtime.js` staging dist-electron/core 并按 24 个真实消费说明符闭集生成 exact exports，electron-builder 打包为 node_modules/@originos/core，打包产物启动冒烟 0 MODULE_NOT_FOUND）；附带修复 2 个前置既有打包脚本缺陷（prepare-web-standalone hoist 误拒、verify-ontology-runtime 挂起不退出）。存量违规 128 处留待 AG.8-T2 迁移后升 error。
+
+---
+
+## 2026-09-28 — docs：架构围栏治理与 Epic AG Story 追加（AG.8–AG.11）
+
+**类型**：docs
+**影响模块**：`AGENTS.md`（v2.5.8 → v2.6.3）、`CLAUDE.md`（改为指针文件）、`docs/specs/epic-AG/`
+**摘要**：架构审视后完成规约围栏治理：确立 AGENTS.md 为单一事实源，CLAUDE.md 变为工具兼容指针；AGENTS.md 补入多 Agent 协作运行时章节（facade/ui 组装豁免取代「不 import 外部模块」声明）、跨包导入必须使用包名说明符条款、协作运行时性能指标、数据根解析规则与实际 data 子目录；技术栈表补入 Monorepo/Electron。新增 4 个治理 Story：AG.8 包边界治理（125 处跨包相对路径 + lint zones）、AG.9 core 公共 API 收缩（exports 通配符 84→显式白名单 + jsx 副本清理）、AG.10 巨型文件拆分（7 文件）、AG.11 重复与死代码嗅探（knip 基线 + 双文档树处置）。
+
 ---
 
 ## 2026-09-22 — feat：完成 Context Projection 查询与 Resolver
@@ -2132,3 +2284,27 @@ SENSE12-T3：首次启用后台本可启动，但UI快照不自动刷新；增�
 **类型**：release
 **影响模块**：感知中心规则配置
 **摘要**：将 OriginOS CE 桌面端升级至 `0.3.1`，修复同渠道多连接下规则编辑覆盖错误，并改善感知中心编辑表单定位体验。
+
+## 2026-09-27 — feat：项目入口切换至 canonical ontology
+
+**类型**：feat
+**影响模块**：Core project、Project Agent、Web 项目本体界面、Desktop 项目/本体 IPC
+**摘要**：新项目访谈与初始化直接创建并绑定 canonical ontology 的精确 ID/version；项目 Agent、方案和 Web 项目本体入口不再自动读取或同步 `business-model.json`。未迁移旧项目只显示显式迁移状态；旧 ontology-data 写入入口明确拒绝，防止产生第二事实源。canonical 编辑 Action adapter 仍待后续实现。
+
+## 2026-10-12 — fix：协作 Agent 子进程命令超时可经环境变量配置（紧急修复）
+
+**类型**：fix
+**影响模块**：`packages/core/src/modules/collaboration-runtime/sandbox/agent-spawner.ts`
+**摘要**：Supervisor/Worker 子进程命令与就绪等待超时原为硬编码 300s；glm 等慢 LLM 端点的 Supervisor 单轮实测可达 895s，超时导致 DAG 在子进程仍在推进时被判定失败。新增 `COLLAB_COMMAND_TIMEOUT_MS` 环境变量覆盖四处等待，默认 300s 不变。经用户批准作为 Story 9.44 E2E 期间紧急修复（AGENTS.md 紧急变更），随 `proposal/add-collaboration-task-board` 落地（commit 3bbb2c1）。详见 [v0.4.7](releases/v0.4.7/changelog.md)。
+
+## 2026-10-12 — fix：协作会话 DAG 结束后销毁 supervisor 子进程（紧急修复）
+
+**类型**：fix
+**影响模块**：`packages/core/src/modules/collaboration-runtime/engine/supervisor-dag.ts`
+**摘要**：DAG 结束后协议观察器关闭但 supervisor 进程存活，用户续发消息被存活进程吞掉（回复不落库、UI 冻结）。修复为 dag.done 后销毁 supervisor，让后续消息按设计触发新 DAG。经用户批准作为紧急修复，commit 06648f6。详见 [v0.4.7](releases/v0.4.7/changelog.md)。
+
+## 2026-10-12 — feat：Story 9.44 多Agent协作统一任务看板合并（Proposal add-collaboration-task-board）
+
+**类型**：feat
+**影响模块**：`packages/core/src/modules/collaboration-runtime/ui/`、`packages/core/src/modules/collaboration-runtime/facade/`、`packages/core/src/lib/integrations/electron/`、`packages/desktop/src/main/services/`
+**摘要**：Story 9.44 收尾合并（merge `d83d66b`）：协作窗口新增统一任务看板（`TaskBoard`，六类 `TASK_*` 事件实时派生 + 折叠汇总条），新增 `COLLAB_SNAPSHOT_GET` IPC 双通道快照恢复（活跃任务 + 各 Agent 最近终端任务），HITL 请求转发系统通知（幂等、失败不冒泡）。随 Proposal 落地两项紧急修复：`COLLAB_COMMAND_TIMEOUT_MS` 超时可配置、DAG 结束后销毁 supervisor 子进程。手动 E2E 场景 1 已验证，Multica 卡片式视觉重构另立 Story。

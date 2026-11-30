@@ -24,7 +24,7 @@ export { subscribeToEvents, subscribeToRuntimeEvents, unsubscribeFromEvents, cli
 // ============================================================================
 // Re-export — dag-runner 公共 API
 // ============================================================================
-export { executeSession, abortSession } from "./dag-runner";
+export { executeSession, abortSession, synchronizeFormalRunSnapshot } from "./dag-runner";
 export {
   CollaborationExecutionStore,
   type CollaborationExecutionPort,
@@ -41,18 +41,64 @@ export {
   type WorkItemVerifierPort,
   type WorkItemEvidenceSink,
   type CollaborationExecutionDependencies,
+  type AcceptedExternalOutputInput,
+  type AcceptedExternalOutputResult,
+  type CollaborationRunStatus,
+  type CollaborationRunTerminalStatus,
+  type WorkItemStatus,
+  type AttemptStatus,
+  type WorkItemUsage,
+  type WorkItemExecutionStage,
+  type WorkItemReadinessInput,
+  type WorkItemReadinessResult,
+  type WorkItemReadinessReceipt,
+  type WorkItemReadinessPort,
+  type WorkerExecutionInput,
+  type VerifierExecutionInput,
+  type OutcomeCommitInput,
+  type OutcomeReceipt,
+  type WorkItemOutcomePort,
+  type EvidenceSubmissionInput,
+  type WorkItemHitlRequest,
+  type WorkItemHitlPort,
+  type HitlOpenInput,
+  type HitlDecision,
+  type HitlTrigger,
+  type ResolveWorkItemHitlInput,
+  type CollaborationMutationLockPort,
+  type WorkItemStageClaim,
+  type WorkItemHandoffCandidate,
+  type ListWorkItemHandoffCandidatesInput,
+  type WorkItemHandoffInput,
+  type WorkItemHandoffReceipt,
+  type WorkItemHandoffResult,
+  FileCollaborationMutationLock,
+  CollaborationMutationConflictError,
+  CollaborationReconciliationError,
+  CollaborationWorkItemHandoffError,
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
+export {
+  assertCollaborationArtifactIdentifier,
+  collaborationArtifactPath,
+  createCollaborationArtifactRef,
+  parseCollaborationArtifactRef,
+} from './artifact-reference';
+export {
+  getSupervisorWorkItemRuntimePort,
+  registerSupervisorWorkItemRuntimePort,
+  type AdvanceSupervisorWorkItemsInput,
+  type BindSupervisorWorkItemInput,
+  type BindSupervisorWorkItemResult,
+  type SupervisorWorkItemBindingReceipt,
+  type SupervisorWorkItemDesignGap,
+  type SupervisorWorkItemRuntimePort,
+} from './supervisor-workitem-runtime';
 
 // ============================================================================
 // Re-export — hitl-dispatcher 公共 API
 // ============================================================================
 export { sendMessageToSupervisor, respondToHumanReview } from "./hitl-dispatcher";
-
-// ============================================================================
-// Re-export — topology 工具（从 engine 层 re-export）
-// ============================================================================
-export { loadProjectTopology } from "../../../modules/collaboration-runtime/engine/supervisor-dag";
 
 // ============================================================================
 // createSession — 组装层：注入 eventEmitter
@@ -66,3 +112,18 @@ export async function createSession(input: CreateSessionInput): Promise<Collabor
   const { parseAgentDefinition, parseToolDefinition } = await import("../../../lib/integrations/pi-agent/persistent-agent");
   return _createSession(input, eventEmitter, { parseAgentDefinition, parseToolDefinition });
 }
+
+export { getSessionTaskSnapshot } from './protocol-snapshot';
+export {
+  readSupervisorTaskBoard,
+  type SupervisorTaskAcceptance,
+  type SupervisorTaskArtifact,
+  type SupervisorTaskBoardConversation,
+  type SupervisorTaskBoardConversationEntry,
+  type SupervisorTaskBoardProject,
+  type SupervisorTaskBoardProjection,
+  type SupervisorTaskBoardStatus,
+  type SupervisorTaskBoardTask,
+  type SupervisorTaskDataChange,
+  type SupervisorTaskFailure,
+} from './task-board-projection';
