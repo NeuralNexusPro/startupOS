@@ -137,7 +137,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="flex max-h-[86vh] w-[560px] flex-col rounded-2xl border border-white/10 bg-black/70 backdrop-blur-2xl shadow-2xl">
+      <div className="topbar-menu-surface settings-dialog-surface flex max-h-[86vh] w-[560px] flex-col rounded-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
           <span className="text-sm font-semibold text-white/90">LLM 设置</span>

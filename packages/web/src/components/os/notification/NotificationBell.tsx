@@ -43,7 +43,7 @@ export default function NotificationBell() {
       <button
         ref={bellRef}
         onClick={() => setIsOpen(!isOpen)}
-        className="relative p-1 text-white/70 hover:text-white transition-colors"
+        className="topbar-icon-button relative"
         aria-label="Notifications"
       >
         <svg

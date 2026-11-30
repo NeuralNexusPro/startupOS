@@ -19,6 +19,7 @@ import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { cn } from '@originos/core/lib/utils';
 import { syncDockApps } from '@originos/core/lib/integrations/electron/window';
+import { resolveVisualAccentClass } from '@/lib/visual-accent';
 import useDockStore from '@/store/dockStore';
 
 // ============================================================================
@@ -69,6 +70,7 @@ export function AppCard({
   const { apps, addApp } = useDockStore();
   const isPinnedToDock = apps.some(app => app.id === id);
   const [showDeleteConfirm, setShowDeleteConfirm] = React.useState(false);
+  const accentClass = resolveVisualAccentClass(color);
 
   const handleClick = () => {
     if (path) {
@@ -169,7 +171,8 @@ export function AppCard({
 
     <Card
       className={cn(
-        'group h-full cursor-pointer overflow-hidden border-slate-200 bg-white text-slate-900 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md',
+        'home-card group h-full cursor-pointer overflow-hidden text-foreground transition-colors duration-150',
+        accentClass,
         className
       )}
       onClick={handleClick}
@@ -179,16 +182,10 @@ export function AppCard({
         <div className="flex items-start justify-between mb-3">
           <div
             className={cn(
-              'relative w-14 h-14 rounded-2xl flex items-center justify-center text-2xl bg-gradient-to-br',
-              'from-[var(--tw-gradient-from)] to-[var(--tw-gradient-to)] shadow-md',
-              'group-hover:shadow-lg transition-shadow'
+              'home-card-accent relative flex h-12 w-12 items-center justify-center rounded-lg text-xl transition-colors',
+              accentClass
             )}
-            style={{
-              '--tw-gradient-from': `${color}20`,
-              '--tw-gradient-to': `${color}5`,
-            } as React.CSSProperties}
           >
-            <div className="pointer-events-none absolute inset-[1px] rounded-2xl border border-white/30" />
             {icon.startsWith('data:') || icon.startsWith('http') ? (
               <img src={icon} alt={name} className="w-8 h-8" />
             ) : (
@@ -227,10 +224,10 @@ export function AppCard({
 
         {/* App Info */}
         <div>
-          <h3 className="mb-1 font-medium text-slate-900 transition-colors group-hover:text-primary">
+          <h3 className="mb-1 font-medium text-foreground transition-colors group-hover:text-primary">
             {name}
           </h3>
-          <p className="min-h-[2.5rem] line-clamp-2 text-sm leading-relaxed text-slate-500" title={description}>
+          <p className="min-h-[2.5rem] line-clamp-2 text-sm leading-relaxed text-muted-foreground" title={description}>
             {description}
           </p>
         </div>
@@ -238,7 +235,6 @@ export function AppCard({
         {/* Action Button */}
         {getActionButton()}
       </div>
-      <div className="pointer-events-none absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-slate-200 to-transparent" />
     </Card>
     </div>
   );

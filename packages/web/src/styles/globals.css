@@ -10,86 +10,146 @@
 
 @layer base {
   :root {
-    /* 核心颜色系统 - Dark Mode (默认) */
-    --background: 214 100% 3%;
-    --foreground: 215 20% 90%;
-    --card: 220 30% 13%;
-    --card-foreground: 215 20% 90%;
-    --popover: 220 30% 13%;
-    --popover-foreground: 215 20% 90%;
-    --primary: 217 91% 60%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 220 30% 20%;
-    --secondary-foreground: 215 20% 90%;
-    --muted: 220 30% 20%;
-    --muted-foreground: 215 10% 60%;
-    --accent: 217 91% 60%;
-    --accent-foreground: 210 40% 98%;
-    --destructive: 0 84% 60%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 220 15% 28%;
-    --input: 220 15% 28%;
-    --ring: 217 91% 60%;
+    /*
+     * OriginOS 企业 AI 色彩系统（深色）
+     * 石墨中性表面承载常规操作；品牌 CTA 以金与钢的交织表达双螺旋。
+     * 科技感来自精确的层级和材质，而不是发光的品牌色。
+     */
+    --background: 210 14% 8%;
+    --foreground: 150 10% 96%;
+    --card: 210 13% 12%;
+    --card-foreground: 150 10% 96%;
+    --popover: 210 13% 12%;
+    --popover-foreground: 150 10% 96%;
+    --primary: 38 48% 43%;
+    --primary-foreground: 35 28% 9%;
+    --secondary: 205 12% 18%;
+    --secondary-foreground: 150 10% 96%;
+    --muted: 205 12% 18%;
+    --muted-foreground: 160 8% 66%;
+    --accent: 174 18% 22%;
+    --accent-foreground: 150 10% 96%;
+    --destructive: 3 52% 57%;
+    --destructive-foreground: 35 25% 96%;
+    --border: 196 11% 27%;
+    --input: 196 11% 27%;
+    --ring: 38 48% 43%;
+    --brand-gradient-from: 43 64% 67%;
+    --brand-gradient-core: 35 48% 31%;
+    --brand-gradient-to: 31 43% 20%;
     --radius: 0.75rem;
 
     /* 视觉设计规范特定颜色 (Story 1.1 & 1.2) - Dark Mode */
-    --panel-bg: 220 30% 13%;       /* #1A1F2E - 模态面板背景 */
-    --input-bg: 220 35% 10%;       /* #0F141F - 输入框背景 */
-    --border-subtle: 220 15% 25%;  /* #374151 - 细边框 */
-    --text-primary: 215 20% 90%;   /* #E5E7EB - 主要文本 */
-    --text-secondary: 215 10% 60%; /* #9CA3AF - 次要文本 */
-    --text-tertiary: 210 10% 40%;  /* #6B7280 - 第三级文本 */
-    --overlay-bg: 214 100% 3%;     /* #0A1929 - 遮罩层 */
+    --panel-bg: 210 13% 12%;
+    --input-bg: 210 13% 10%;
+    --border-subtle: 196 11% 24%;
+    --text-primary: 150 10% 96%;
+    --text-secondary: 160 8% 66%;
+    --text-tertiary: 160 6% 48%;
+    --overlay-bg: 210 14% 8%;
 
     /* 交互元素颜色 - Dark Mode */
-    --interactive-bg: 220 30% 20%;           /* 交互元素背景 */
-    --interactive-bg-hover: 220 30% 25%;     /* 交互元素悬停 */
-    --interactive-bg-active: 220 30% 30%;    /* 交互元素激活 */
-    --interactive-border: 220 15% 35%;       /* 交互元素边框 */
-    --interactive-border-hover: 217 91% 60%; /* 交互元素边框悬停 */
+    --interactive-bg: 205 12% 18%;
+    --interactive-bg-hover: 200 13% 23%;
+    --interactive-bg-active: 190 15% 28%;
+    --interactive-border: 196 11% 33%;
+    --interactive-border-hover: 38 48% 43%;
   }
 
   .light {
-    /* 核心颜色系统 - Light Mode */
-    --background: 210 40% 98%;
-    --foreground: 222 84% 5%;
+    /* 雾白工作表面 + 石墨主操作色；品牌 CTA 使用双金属交织。 */
+    --background: 150 20% 98%;
+    --foreground: 180 16% 13%;
     --card: 0 0% 100%;
-    --card-foreground: 222 84% 5%;
+    --card-foreground: 180 16% 13%;
     --popover: 0 0% 100%;
-    --popover-foreground: 222 84% 5%;
-    --primary: 217 91% 45%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96%;
-    --secondary-foreground: 222 47% 11%;
-    --muted: 210 40% 96%;
-    --muted-foreground: 215 16% 47%;
-    --accent: 210 40% 96%;
-    --accent-foreground: 222 47% 11%;
-    --destructive: 0 84% 60%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214 32% 91%;
-    --input: 214 32% 91%;
-    --ring: 180 100% 35%;
+    --popover-foreground: 180 16% 13%;
+    --primary: 210 14% 20%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 165 18% 94%;
+    --secondary-foreground: 180 18% 24%;
+    --muted: 160 15% 94%;
+    --muted-foreground: 180 8% 42%;
+    --accent: 166 34% 92%;
+    --accent-foreground: 180 18% 24%;
+    --destructive: 3 47% 45%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 165 13% 85%;
+    --input: 165 13% 85%;
+    --ring: 210 14% 20%;
+    /* 浅色模式是高明度的抛光香槟金；与深色模式的黑曜暗金形成明确对比。 */
+    --brand-gradient-from: 46 78% 92%;
+    --brand-gradient-core: 42 63% 67%;
+    --brand-gradient-to: 34 43% 50%;
 
     /* 视觉设计规范特定颜色 - Light Mode */
-    --panel-bg: 0 0% 100%;           /* #FFFFFF - 模态面板背景 */
-    --input-bg: 210 40% 96%;         /* #F9FAFB - 输入框背景 */
-    --border-subtle: 214 32% 91%;    /* #E5E7EB - 细边框 */
-    --text-primary: 222 47% 11%;     /* #1F2937 - 主要文本 (深色，高对比度) */
-    --text-secondary: 215 16% 47%;   /* #6B7280 - 次要文本 */
-    --text-tertiary: 215 14% 65%;    /* #9CA3AF - 第三级文本 */
-    --overlay-bg: 210 40% 98%;       /* #F9FAFB - 遮罩层 */
+    --panel-bg: 0 0% 100%;
+    --input-bg: 160 15% 94%;
+    --border-subtle: 165 13% 85%;
+    --text-primary: 180 16% 13%;
+    --text-secondary: 180 8% 42%;
+    --text-tertiary: 180 6% 56%;
+    --overlay-bg: 150 20% 98%;
 
     /* 交互元素颜色 - Light Mode */
-    --interactive-bg: 210 40% 96%;           /* 交互元素背景 */
-    --interactive-bg-hover: 210 40% 92%;     /* 交互元素悬停 */
-    --interactive-bg-active: 210 40% 88%;    /* 交互元素激活 */
-    --interactive-border: 214 32% 85%;       /* 交互元素边框 */
-    --interactive-border-hover: 180 100% 35%; /* 交互元素边框悬停 */
+    --interactive-bg: 160 15% 94%;
+    --interactive-bg-hover: 164 25% 92%;
+    --interactive-bg-active: 166 31% 88%;
+    --interactive-border: 165 13% 81%;
+    --interactive-border-hover: 210 14% 20%;
   }
 }
 
 @layer base {
+  @media (prefers-reduced-motion: no-preference) {
+    html.theme-transition::before {
+      position: fixed;
+      z-index: 2147483647;
+      inset: -28% -34%;
+      pointer-events: none;
+      content: '';
+      opacity: 0;
+      background: linear-gradient(
+        108deg,
+        transparent 35%,
+        hsl(0 0% 100% / 0.04) 43%,
+        hsl(45 58% 84% / 0.28) 48%,
+        hsl(0 0% 100% / 0.46) 50%,
+        hsl(208 28% 82% / 0.24) 53%,
+        hsl(0 0% 100% / 0.04) 58%,
+        transparent 66%
+      );
+      box-shadow: 0 0 72px hsl(42 58% 80% / 0.18);
+      mix-blend-mode: screen;
+      transform: translateX(-62%) skewX(-12deg);
+      animation: originos-theme-mirror-sweep 860ms cubic-bezier(0.16, 0.82, 0.24, 1) both;
+    }
+
+    @keyframes originos-theme-mirror-sweep {
+      0% {
+        opacity: 0;
+        transform: translateX(-62%) skewX(-12deg);
+      }
+
+      24% {
+        opacity: 0.14;
+      }
+
+      52% {
+        opacity: 0.88;
+      }
+
+      70% {
+        opacity: 0.36;
+      }
+
+      100% {
+        opacity: 0;
+        transform: translateX(62%) skewX(-12deg);
+      }
+    }
+  }
+
   * {
     @apply border-border;
   }
@@ -105,6 +165,245 @@
 }
 
 @layer components {
+  .home-card {
+    border-color: hsl(var(--border));
+    background: hsl(var(--card));
+  }
+
+  /* Shared shell for every right-workspace view. Feature modules keep their
+     own controls and data density, but enter the page through the same calm
+     surface, spacing rhythm, and elevation. */
+  .workspace-panel {
+    border: 1px solid hsl(var(--border));
+    border-radius: 1rem;
+    background: hsl(var(--card));
+    box-shadow: 0 14px 32px -26px hsl(var(--foreground) / 0.34);
+  }
+
+  .workspace-section {
+    margin-bottom: 1.5rem;
+    padding: 1.5rem;
+  }
+
+  .workspace-empty-state {
+    border-style: dashed;
+    padding: 2rem;
+    text-align: center;
+  }
+
+  .workspace-system-surface {
+    min-height: 38rem;
+    height: calc(100vh - 12.5rem);
+    overflow: hidden;
+  }
+
+  /* Top bar controls share one compact interaction target. Status is expressed
+     by the small dot/badge only; icon color never becomes a competing signal. */
+  .topbar-icon-button {
+    display: inline-flex;
+    height: 2rem;
+    width: 2rem;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.5rem;
+    color: hsl(var(--muted-foreground));
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+
+  .topbar-icon-button:hover {
+    background-color: hsl(var(--secondary));
+    color: hsl(var(--foreground));
+  }
+
+  .topbar-icon-button:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px hsl(var(--ring) / 0.45);
+  }
+
+  .topbar-status-icon {
+    display: inline-flex;
+    height: 2rem;
+    width: 2rem;
+    align-items: center;
+    justify-content: center;
+    color: hsl(var(--muted-foreground));
+  }
+
+  /* Menus summoned from the app chrome stay on the same semantic surface as
+     the workspace. Legacy controls inside settings and scheduler keep their
+     layout but inherit these values at this explicit boundary. */
+  .topbar-menu-surface {
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--popover) / 0.98);
+    color: hsl(var(--popover-foreground));
+    box-shadow: 0 18px 42px -26px hsl(var(--foreground) / 0.58);
+    backdrop-filter: blur(16px);
+  }
+
+  .topbar-menu-surface .border-white\/10,
+  .topbar-menu-surface .border-white\/5 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  .topbar-menu-surface .bg-neutral-950,
+  .topbar-menu-surface .bg-gray-900\/95,
+  .topbar-menu-surface .bg-black\/20,
+  .topbar-menu-surface .bg-white\/5,
+  .topbar-menu-surface .bg-white\/10,
+  .topbar-menu-surface .bg-white\/15 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .topbar-menu-surface .text-white,
+  .topbar-menu-surface .text-white\/90,
+  .topbar-menu-surface .text-white\/80,
+  .topbar-menu-surface .text-white\/75,
+  .topbar-menu-surface .text-white\/70,
+  .topbar-menu-surface .text-slate-100,
+  .topbar-menu-surface .text-slate-200 {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .topbar-menu-surface .text-white\/60,
+  .topbar-menu-surface .text-white\/50,
+  .topbar-menu-surface .text-white\/45,
+  .topbar-menu-surface .text-white\/35,
+  .topbar-menu-surface .text-white\/30,
+  .topbar-menu-surface .text-slate-500,
+  .topbar-menu-surface .text-slate-400,
+  .topbar-menu-surface .text-slate-300 {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+
+  .topbar-menu-surface .hover\:bg-white\/10:hover,
+  .topbar-menu-surface .hover\:bg-white\/20:hover,
+  .topbar-menu-surface .hover\:bg-white\/5:hover {
+    background-color: hsl(var(--accent)) !important;
+  }
+
+  .topbar-menu-surface .hover\:text-white:hover,
+  .topbar-menu-surface .hover\:text-white\/80:hover,
+  .topbar-menu-surface .hover\:text-white\/60:hover {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .topbar-menu-surface input,
+  .topbar-menu-surface select,
+  .topbar-menu-surface textarea {
+    border-color: hsl(var(--input)) !important;
+    background-color: hsl(var(--background)) !important;
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .topbar-menu-surface input::placeholder,
+  .topbar-menu-surface textarea::placeholder {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+
+  .topbar-menu-surface option {
+    background-color: hsl(var(--popover)) !important;
+    color: hsl(var(--popover-foreground)) !important;
+  }
+
+  /* A compact mark and a recessed wordmark give the shell a recognizable
+     identity without adding decorative gradients to an operating surface. */
+  .originos-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.625rem;
+    overflow: hidden;
+    box-shadow: 0 1px 2px hsl(var(--foreground) / 0.2);
+  }
+
+  .originos-mark img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .originos-wordmark {
+    color: hsl(var(--foreground));
+    font-size: 0.8125rem;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1;
+    text-shadow: 0 1px 0 hsl(var(--primary-foreground) / 0.12), 0 -1px 0 hsl(var(--foreground) / 0.2);
+  }
+
+  @media (min-width: 768px) {
+    .workspace-section {
+      padding: 2rem;
+    }
+  }
+
+  .brand-gradient {
+    background:
+      radial-gradient(ellipse at 14% -24%, hsl(48 86% 90% / 0.52), transparent 38%),
+      radial-gradient(ellipse at 88% 126%, hsl(27 58% 9% / 0.56), transparent 48%),
+      linear-gradient(
+        112deg,
+        hsl(var(--brand-gradient-from)) 0%,
+        hsl(var(--brand-gradient-core)) 46%,
+        hsl(var(--brand-gradient-to)) 100%
+      ) !important;
+    background-blend-mode: screen, multiply, normal;
+    color: hsl(0 0% 100%) !important;
+    box-shadow:
+      inset 0 1px 0 hsl(45 84% 92% / 0.4),
+      inset 0 -1px 0 hsl(30 38% 11% / 0.42),
+      0 1px 1px hsl(30 38% 11% / 0.18);
+    text-shadow: 0 1px 1px hsl(30 42% 8% / 0.72);
+  }
+
+  .light .brand-gradient {
+    background:
+      radial-gradient(ellipse at 14% -24%, hsl(0 0% 100% / 0.76), transparent 40%),
+      radial-gradient(ellipse at 94% 120%, hsl(27 47% 33% / 0.32), transparent 52%),
+      radial-gradient(ellipse at 52% -34%, hsl(48 88% 92% / 0.64), transparent 44%),
+      linear-gradient(
+        112deg,
+        hsl(var(--brand-gradient-from)) 0%,
+        hsl(var(--brand-gradient-core)) 46%,
+        hsl(var(--brand-gradient-to)) 100%
+      ) !important;
+    background-blend-mode: screen, multiply, screen, normal;
+    color: hsl(29 27% 17%) !important;
+    box-shadow:
+      inset 0 1px 0 hsl(0 0% 100% / 0.7),
+      inset 0 -1px 0 hsl(27 30% 10% / 0.38),
+      0 1px 1px hsl(27 30% 14% / 0.16);
+    text-shadow: 0 1px 0 hsl(0 0% 100% / 0.34);
+  }
+
+  .brand-gradient:hover {
+    filter: brightness(0.96);
+  }
+
+  .home-card:hover {
+    border-color: var(--visual-accent-border);
+  }
+
+  .home-card-accent {
+    border: 1px solid var(--visual-accent-border);
+    background: var(--visual-accent-soft);
+    color: var(--visual-accent-ink);
+  }
+
+  .visual-accent-indigo,
+  .visual-accent-blue,
+  .visual-accent-slate,
+  .visual-accent-green,
+  .visual-accent-amber,
+  .visual-accent-orange,
+  .visual-accent-red,
+  .visual-accent-rose {
+    --visual-accent-ink: hsl(var(--foreground));
+    --visual-accent-soft: hsl(var(--secondary));
+    --visual-accent-border: hsl(var(--border));
+  }
+
   .native-window-surface {
     background: transparent;
   }
@@ -152,6 +451,243 @@
   .native-no-drag,
   .native-no-drag * {
     -webkit-app-region: no-drag;
+  }
+
+  /* The perception center can be embedded in the home workspace or opened on
+     its own. Keep its legacy content primitives aligned with the active app
+     theme in either presentation. */
+  .sense-center-surface .bg-slate-950,
+  .sense-center-surface .bg-slate-900,
+  .sense-center-surface .bg-white {
+    background-color: hsl(var(--card)) !important;
+  }
+
+  .sense-center-surface .bg-slate-800,
+  .sense-center-surface .bg-slate-100,
+  .sense-center-surface .bg-slate-50 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .sense-center-surface .border-slate-800,
+  .sense-center-surface .border-slate-700,
+  .sense-center-surface .border-slate-600,
+  .sense-center-surface .border-slate-200,
+  .sense-center-surface .border-blue-600 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  .sense-center-surface .text-slate-100,
+  .sense-center-surface .text-slate-200,
+  .sense-center-surface .text-slate-300,
+  .sense-center-surface .text-slate-950,
+  .sense-center-surface .text-slate-900,
+  .sense-center-surface .text-slate-800,
+  .sense-center-surface .text-slate-700 {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .sense-center-surface .text-slate-500,
+  .sense-center-surface .text-slate-400 {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+
+  .sense-center-surface .bg-blue-600 {
+    background-color: hsl(var(--primary)) !important;
+  }
+
+  .sense-center-surface .text-blue-400,
+  .sense-center-surface .text-blue-600 {
+    color: hsl(var(--primary)) !important;
+  }
+
+  .sense-center-surface .focus-visible\:ring-blue-600:focus-visible {
+    --tw-ring-color: hsl(var(--ring)) !important;
+  }
+
+  .sense-center-surface .bg-red-950,
+  .sense-center-surface .bg-yellow-950 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .sense-center-surface .text-red-100,
+  .sense-center-surface .text-red-400 {
+    color: hsl(var(--destructive)) !important;
+  }
+
+  /* Supervisor task board predates the home token system and carries literal
+     Slate/Indigo utilities. Keep that implementation isolated, but translate
+     its visual primitives at the board boundary so an opened board and the
+     embedded board follow the active light/dark theme identically. */
+  .task-board-surface {
+    background-color: hsl(var(--background)) !important;
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .task-board-surface .bg-white {
+    background-color: hsl(var(--card)) !important;
+  }
+
+  .task-board-surface .bg-slate-50,
+  .task-board-surface .bg-slate-100,
+  .task-board-surface .bg-slate-100\/80,
+  .task-board-surface .bg-indigo-50,
+  .task-board-surface .bg-indigo-100,
+  .task-board-surface .bg-violet-50,
+  .task-board-surface .bg-violet-100,
+  .task-board-surface .bg-rose-50,
+  .task-board-surface .bg-emerald-50 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .task-board-surface .border-slate-100,
+  .task-board-surface .border-slate-200,
+  .task-board-surface .border-indigo-200,
+  .task-board-surface .border-indigo-300,
+  .task-board-surface .border-indigo-400,
+  .task-board-surface .border-violet-200,
+  .task-board-surface .border-violet-300,
+  .task-board-surface .border-violet-400,
+  .task-board-surface .border-rose-200,
+  .task-board-surface .border-emerald-300 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  .task-board-surface .text-slate-950,
+  .task-board-surface .text-slate-900,
+  .task-board-surface .text-slate-800,
+  .task-board-surface .text-slate-700 {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .task-board-surface .text-slate-600,
+  .task-board-surface .text-slate-500,
+  .task-board-surface .text-slate-400 {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+
+  .task-board-surface .hover\:text-slate-700:hover,
+  .task-board-surface .hover\:text-slate-800:hover {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .task-board-surface .bg-indigo-600,
+  .task-board-surface .hover\:bg-indigo-700:hover {
+    background-color: hsl(var(--primary)) !important;
+  }
+
+  .task-board-surface .text-indigo-500,
+  .task-board-surface .text-indigo-600,
+  .task-board-surface .text-indigo-700,
+  .task-board-surface .text-violet-600,
+  .task-board-surface .text-violet-700,
+  .task-board-surface .text-violet-950 {
+    color: hsl(var(--primary)) !important;
+  }
+
+  .task-board-surface .hover\:bg-slate-50:hover,
+  .task-board-surface .hover\:bg-slate-100:hover,
+  .task-board-surface .hover\:bg-indigo-50:hover,
+  .task-board-surface .hover\:bg-violet-100:hover,
+  .task-board-surface .hover\:bg-rose-50:hover,
+  .task-board-surface .hover\:bg-emerald-50:hover {
+    background-color: hsl(var(--accent)) !important;
+  }
+
+  .task-board-surface .hover\:border-indigo-200:hover,
+  .task-board-surface .hover\:border-indigo-300:hover,
+  .task-board-surface .hover\:border-emerald-300:hover,
+  .task-board-surface .focus\:border-indigo-400:focus,
+  .task-board-surface .focus\:border-violet-400:focus {
+    border-color: hsl(var(--ring)) !important;
+  }
+
+  .task-board-surface .ring-indigo-100,
+  .task-board-surface .focus\:ring-indigo-400:focus,
+  .task-board-surface .focus\:ring-emerald-400:focus {
+    --tw-ring-color: hsl(var(--ring) / 0.38) !important;
+  }
+
+  /* The same scheduler powers a compact top-bar dialog and the automation
+     workspace. Scope the latter to the app tokens so it belongs to the home
+     surface in both themes without changing the quick-dialog presentation. */
+  .automation-embedded .bg-neutral-950,
+  .automation-embedded .bg-black\/20 {
+    background-color: hsl(var(--card)) !important;
+  }
+
+  .automation-embedded .bg-white\/5,
+  .automation-embedded .bg-white\/15 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .automation-embedded .border-white\/10 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  .automation-embedded .text-white\/90,
+  .automation-embedded .text-white\/80,
+  .automation-embedded .text-white\/70,
+  .automation-embedded .text-white\/60 {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .automation-embedded .text-white\/45,
+  .automation-embedded .text-white\/35,
+  .automation-embedded .placeholder\:text-white\/25::placeholder {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+
+  .automation-embedded .text-sky-100 {
+    color: hsl(var(--primary)) !important;
+  }
+
+  .automation-embedded input,
+  .automation-embedded select {
+    border-color: hsl(var(--input)) !important;
+    background-color: hsl(var(--background)) !important;
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .automation-embedded button:focus-visible,
+  .automation-embedded input:focus,
+  .automation-embedded select:focus {
+    outline: none;
+    box-shadow: 0 0 0 2px hsl(var(--ring) / 0.45);
+  }
+
+  /* Editor is a modal inside the embedded automation workspace. It needs its
+     own semantic scope because the compact top-bar dialog retains legacy
+     dark-only utility classes. */
+  .automation-editor-modal input,
+  .automation-editor-modal select {
+    border-color: hsl(var(--input)) !important;
+    background-color: hsl(var(--background)) !important;
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .automation-editor-modal .bg-black\/20,
+  .automation-editor-modal .bg-white\/5,
+  .automation-editor-modal .bg-white\/15 {
+    background-color: hsl(var(--secondary)) !important;
+  }
+
+  .automation-editor-modal .border-white\/10 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  .automation-editor-modal .text-white,
+  .automation-editor-modal .text-white\/90,
+  .automation-editor-modal .text-white\/80,
+  .automation-editor-modal .text-white\/75,
+  .automation-editor-modal .text-white\/70,
+  .automation-editor-modal .text-white\/60 {
+    color: hsl(var(--foreground)) !important;
+  }
+
+  .automation-editor-modal .text-white\/45,
+  .automation-editor-modal .text-white\/35,
+  .automation-editor-modal .placeholder\:text-white\/25::placeholder {
+    color: hsl(var(--muted-foreground)) !important;
   }
 }
 

@@ -12,7 +12,7 @@ export function ScheduleButton() {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+        className="topbar-icon-button"
         title="定时任务"
         aria-label="定时任务"
       >

@@ -2,7 +2,7 @@
 // 首页无项目时的欢迎面板展示组件。
 'use client';
 
-import { LayoutGrid, Search, FolderOpen, Command, Star } from 'lucide-react';
+import { LayoutGrid, Search, FolderOpen, Command, PanelTop } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 
@@ -15,40 +15,29 @@ export function WelcomeSection({ onCreateProject }: {
   onCreateProject: () => void;
 }) {
   return (
-    <div className="relative overflow-hidden rounded-[2rem] border border-white/10 bg-black/20 p-8 text-center shadow-[0_30px_120px_rgba(0,0,0,0.35)] backdrop-blur-2xl md:p-12">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(59,130,246,0.2),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(16,185,129,0.14),transparent_32%)]" />
-      <div className="relative mx-auto flex max-w-4xl flex-col items-center justify-center">
-        <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70">
-          <Star className="h-3.5 w-3.5 text-amber-300" />
-          桌面已就绪
+    <div className="workspace-panel overflow-hidden p-8 text-center md:p-12">
+      <div className="mx-auto flex max-w-4xl flex-col items-center justify-center">
+        <div className="mb-7 flex h-12 w-12 items-center justify-center rounded-lg bg-secondary text-primary">
+          <PanelTop className="h-5 w-5" />
         </div>
 
-        <div className="w-24 h-24 mx-auto mb-8 rounded-[1.75rem] bg-gradient-to-br from-primary/30 via-sky-400/20 to-emerald-400/10 flex items-center justify-center border border-primary/30 shadow-[0_20px_60px_rgba(37,99,235,0.25)]">
-          <div className="relative scale-[2]">
-            <div className="w-2 h-2 rounded-full bg-primary" />
-            <div className="absolute -right-4 top-0 w-2 h-2 rounded-full bg-primary" />
-            <div className="absolute -left-2 top-2 w-2 h-2 rounded-full bg-primary" />
-            <div className="absolute -right-2 top-2 w-2 h-2 rounded-full bg-primary" />
-          </div>
-        </div>
-
-        <h1 className="mb-3 text-4xl font-bold text-text-primary md:text-5xl">
+        <h1 className="mb-3 text-4xl font-semibold tracking-tight text-foreground md:text-5xl">
           欢迎进入 OriginOS
         </h1>
-        <p className="mb-8 max-w-2xl text-lg text-white/70 md:text-xl">
-          这是一个可对话、可编排、可打开多个工作窗口的 AI Native 桌面。先创建一个项目，或者直接从应用启动器进入工作流。
+        <p className="mb-8 max-w-2xl text-lg text-muted-foreground md:text-xl">
+          在这里组织项目、打开工具，并持续推进日常工作。先创建一个项目，或者直接从应用页进入工作流。
         </p>
 
         <div className="mb-10 flex flex-wrap items-center justify-center gap-4">
           <Button
             size="lg"
             onClick={onCreateProject}
-            className="gap-2 rounded-2xl bg-primary px-6 text-primary-foreground shadow-[0_12px_40px_rgba(37,99,235,0.35)] hover:bg-primary/90"
+            className="gap-2 rounded-lg bg-primary px-6 text-primary-foreground hover:bg-primary/90"
           >
-            <span className="text-xl">✦</span>
+            <FolderOpen className="h-4 w-4" />
             创建项目
           </Button>
-          <div className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white/65">
+          <div className="inline-flex items-center gap-2 rounded-lg border border-border bg-secondary/60 px-4 py-3 text-sm text-muted-foreground">
             <Search className="h-4 w-4" />
             按下 Command/Ctrl + K 打开 Spotlight
           </div>
@@ -56,10 +45,10 @@ export function WelcomeSection({ onCreateProject }: {
 
         <div className="mx-auto mb-8 grid w-full max-w-2xl grid-cols-1 gap-3 md:grid-cols-2">
           {DESKTOP_WIDGETS.map((widget) => (
-            <div key={widget.label} className="rounded-2xl border border-white/10 bg-white/[0.06] px-4 py-4 text-left backdrop-blur-xl">
+            <div key={widget.label} className="rounded-lg border border-border bg-secondary/40 px-4 py-4 text-left">
               <widget.icon className="mb-3 h-5 w-5 text-primary" />
-              <div className="text-xs uppercase tracking-[0.24em] text-white/45">{widget.label}</div>
-              <div className="mt-1 text-base font-semibold text-white/90">{widget.value}</div>
+              <div className="text-xs font-medium text-muted-foreground">{widget.label}</div>
+              <div className="mt-1 text-base font-semibold text-foreground">{widget.value}</div>
             </div>
           ))}
         </div>
@@ -69,7 +58,7 @@ export function WelcomeSection({ onCreateProject }: {
           onClick={() => {
             document.querySelector('[data-tour="apps-section"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }}
-          className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white/70 transition-colors hover:border-primary/30 hover:bg-white/10"
+          className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-4 py-3 text-sm text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
         >
           <LayoutGrid className="h-4 w-4 text-primary" />
           打开应用启动器

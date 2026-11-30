@@ -10,6 +10,7 @@ import type { SystemNotificationActivationTarget } from '@originos/core/lib/inte
 interface ScheduleDialogProps {
   open: boolean;
   onClose: () => void;
+  variant?: 'dialog' | 'embedded';
 }
 
 type ActionMode = 'agent' | 'skill' | 'notify' | 'system-tool';
@@ -68,7 +69,7 @@ interface DeleteScheduleResponse {
   error?: { message: string };
 }
 
-export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
+export function ScheduleDialog({ open, onClose, variant = 'dialog' }: ScheduleDialogProps) {
   const [tasks, setTasks] = React.useState<ScheduledTask[]>([]);
   const [agents, setAgents] = React.useState<UserAgentOption[]>([]);
   const [skills, setSkills] = React.useState<SkillOption[]>([]);
@@ -467,15 +468,16 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
     }
   }
 
-  if (typeof document === 'undefined') return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-[10000] flex items-start justify-end bg-black/30 px-4 pt-12 backdrop-blur-sm">
-      <div className="flex max-h-[78vh] w-[520px] flex-col rounded-xl border border-white/10 bg-neutral-950 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+  const content = (
+    <div className={variant === 'embedded' ? 'automation-embedded h-full w-full' : 'fixed inset-0 z-[10000] flex items-start justify-end bg-black/30 px-4 pt-12 backdrop-blur-sm'}>
+      <div className={`flex flex-col ${variant === 'embedded' ? 'workspace-panel h-full w-full' : 'topbar-menu-surface schedule-dialog-surface max-h-[78vh] w-[520px] rounded-xl'}`}>
+        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3 automation-header">
           <div className="flex items-center gap-2">
-            <CalendarClock className="h-4 w-4 text-sky-100" />
-            <span className="text-sm font-semibold text-white/90">定时任务</span>
+            <CalendarClock className="h-4 w-4 text-sky-100 automation-icon" />
+            <div>
+              <span className="text-sm font-semibold text-white/90 automation-title">定时任务</span>
+              {variant === 'embedded' ? <p className="mt-0.5 text-xs text-muted-foreground">设置在合适的时间自动启动助手、技能或系统提醒。</p> : null}
+            </div>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -486,14 +488,16 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
               <Plus className="h-3.5 w-3.5" />
               新建
             </button>
-            <button type="button" onClick={onClose} className="text-white/45 transition-colors hover:text-white">
-              <X className="h-4 w-4" />
-            </button>
+            {variant === 'dialog' ? (
+              <button type="button" onClick={onClose} className="text-white/45 transition-colors hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            ) : null}
           </div>
         </div>
 
-        <div className="flex flex-col gap-4 overflow-y-auto px-4 py-4">
-          <section className="flex flex-col gap-2">
+        <div className={`flex overflow-y-auto px-4 py-4 ${variant === 'embedded' && showCreate ? 'min-h-0 flex-1 flex-col gap-6 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(22rem,0.7fr)] lg:items-start' : 'min-h-0 flex-1 flex-col gap-4'}`}>
+          <section className="flex min-w-0 flex-col gap-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-white/75">任务列表</span>
               <button type="button" onClick={() => void loadTasks()} className="text-white/45 transition-colors hover:text-white">
@@ -549,22 +553,36 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
           </section>
 
           {showCreate ? (
-            <section className="flex flex-col gap-3 rounded-lg border border-white/10 bg-white/5 p-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white/75">
-                <Sparkles className="h-3.5 w-3.5" />
-                {editingTaskId ? '编辑任务' : '新建任务'}
+            <div className={variant === 'embedded' ? 'automation-editor-modal fixed inset-0 z-[10001] flex items-center justify-center bg-black/35 p-4 backdrop-blur-sm' : ''}>
+            <section className={`flex min-w-0 flex-col gap-3 border border-white/10 bg-white/5 p-3 ${variant === 'embedded' ? 'workspace-panel max-h-[calc(100vh-4rem)] w-full max-w-2xl overflow-y-auto border-0 bg-card p-5 text-foreground shadow-2xl' : 'rounded-lg'}`}>
+              <div className={`flex items-center justify-between gap-2 text-xs font-semibold ${variant === 'embedded' ? 'text-foreground' : 'text-white/75'}`}>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {editingTaskId ? '编辑任务' : '新建任务'}
+                </div>
+                {variant === 'embedded' ? (
+                  <button
+                    type="button"
+                    onClick={() => { setShowCreate(false); setEditingTaskId(null); }}
+                    className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                    title="取消"
+                    aria-label="取消"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                ) : null}
               </div>
               <input
                 value={title}
                 onChange={(event) => setTitle(event.target.value)}
                 placeholder="任务标题"
-                className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none placeholder:text-white/25 focus:border-white/25"
+                className={variant === 'embedded' ? 'rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:ring-2 focus:ring-ring' : 'rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none placeholder:text-white/25 focus:border-white/25'}
               />
               <div className="grid grid-cols-[120px_1fr] gap-2">
                 <select
                   value={triggerMode}
                   onChange={(event) => setTriggerMode(event.target.value as TriggerMode)}
-                  className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none focus:border-white/25"
+                  className={variant === 'embedded' ? 'rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring' : 'rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none focus:border-white/25'}
                 >
                   <option value="once" className="bg-gray-900 text-white">一次</option>
                   <option value="interval" className="bg-gray-900 text-white">每隔</option>
@@ -588,7 +606,7 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
                 <select
                   value={actionMode}
                   onChange={(event) => setActionMode(event.target.value as ActionMode)}
-                  className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none focus:border-white/25"
+                  className={variant === 'embedded' ? 'rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring' : 'rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-xs text-white outline-none focus:border-white/25'}
                 >
                   <option value="agent" className="bg-gray-900 text-white">启动角色</option>
                   <option value="skill" className="bg-gray-900 text-white">启动技能</option>
@@ -626,12 +644,13 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
                 type="button"
                 onClick={() => void saveTask()}
                 disabled={loading}
-                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-white/15 px-3 text-xs font-medium text-white transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-45"
+                className={variant === 'embedded' ? 'brand-gradient inline-flex h-10 items-center justify-center gap-1.5 rounded-lg px-3 text-sm font-medium transition-[filter,transform] hover:-translate-y-px disabled:cursor-not-allowed disabled:opacity-45' : 'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-white/15 px-3 text-xs font-medium text-white transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-45'}
               >
                 <Plus className="h-3.5 w-3.5" />
                 {editingTaskId ? '保存定时任务' : '创建定时任务'}
               </button>
             </section>
+            </div>
           ) : null}
 
           {notice ? (
@@ -647,9 +666,12 @@ export function ScheduleDialog({ open, onClose }: ScheduleDialogProps) {
           ) : null}
         </div>
       </div>
-    </div>,
-    document.body
+    </div>
   );
+
+  if (variant === 'embedded') return content;
+  if (typeof document === 'undefined') return null;
+  return createPortal(content, document.body);
 }
 
 function formatNotificationFailure(data: unknown): string {

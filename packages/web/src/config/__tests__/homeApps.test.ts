@@ -13,13 +13,9 @@ describe('HOME_APPS launcher entries', () => {
     });
   });
 
-  it('places 感知与连接 immediately after 工作区 as an action', () => {
-    const workspaceIndex = HOME_APPS.findIndex((app) => app.id === 'app-workspace');
-    expect(HOME_APPS[workspaceIndex + 1]).toMatchObject({
-      id: 'app-sense-center',
-      name: '感知与连接',
-      type: 'action',
-      action: 'open-sense-center',
-    });
+  it('keeps system navigation entries out of the application launcher', () => {
+    expect(HOME_APPS.map((app) => app.id)).not.toContain('app-workspace');
+    expect(HOME_APPS.map((app) => app.id)).not.toContain('app-sense-center');
+    expect(HOME_APPS.map((app) => app.id)).not.toContain('app-task-board');
   });
 });

@@ -132,6 +132,7 @@
 | 0.5 | 会话持久化 | ✅ Complete | High |
 | 0.6 | 错误处理与恢复 | ✅ Complete | High |
 | 0.7 | Pi Runtime 0.80.x 升级与 pi-agent-goal 兼容迁移 | 🟠 Verification | Critical |
+| 0.8 | Pi Runtime 1.x 升级兼容性与迁移 | 📋 Planning | High |
 
 ---
 

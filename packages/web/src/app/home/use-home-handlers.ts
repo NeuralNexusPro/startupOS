@@ -95,6 +95,32 @@ export function useHomeHandlers(input: {
   loadUserSkills: () => void;
 }) {
   const { projects, projectsRef, userAgents, userSkills, loadProjects, createProject, loadUserAgents, loadUserSkills } = input;
+  const creatorRefreshTimers = React.useRef(new Map<string, number>());
+
+  const refreshUserLibrary = React.useCallback(() => {
+    loadUserAgents();
+    loadUserSkills();
+  }, [loadUserAgents, loadUserSkills]);
+
+  const stopCreatorLibraryRefresh = React.useCallback((skillName: string) => {
+    const timer = creatorRefreshTimers.current.get(skillName);
+    if (timer !== undefined) {
+      window.clearInterval(timer);
+      creatorRefreshTimers.current.delete(skillName);
+    }
+  }, []);
+
+  const startCreatorLibraryRefresh = React.useCallback((skillName: string) => {
+    if (!['agent-creator', 'role-agent-creator', 'skill-creator-app'].includes(skillName)) return;
+    stopCreatorLibraryRefresh(skillName);
+    refreshUserLibrary();
+    creatorRefreshTimers.current.set(skillName, window.setInterval(refreshUserLibrary, 2_000));
+  }, [refreshUserLibrary, stopCreatorLibraryRefresh]);
+
+  React.useEffect(() => () => {
+    for (const timer of creatorRefreshTimers.current.values()) window.clearInterval(timer);
+    creatorRefreshTimers.current.clear();
+  }, []);
 
   const handleCreateProject = async () => {
     console.log('[HomePage] Opening interview window');
@@ -120,6 +146,7 @@ export function useHomeHandlers(input: {
       });
       projectId = project.id;
       console.log('[HomePage] Temp project created:', projectId);
+      await loadProjects();
     } catch (err) {
       console.error('[HomePage] Failed to create temp project:', err);
     }
@@ -287,11 +314,11 @@ export function useHomeHandlers(input: {
     if (!isElectron()) return;
     return subscribeToNativeWindowClosed((windowId) => {
       AppWindowManager.getInstance().handleNativeWindowClosed(windowId);
+      if (windowId.startsWith('skill-')) stopCreatorLibraryRefresh(windowId.slice('skill-'.length));
       // 窗口关闭后刷新首页项目/Agent/技能列表
-      loadUserAgents();
-      loadUserSkills();
+      refreshUserLibrary();
     });
-  }, [loadUserAgents, loadUserSkills]);
+  }, [refreshUserLibrary, stopCreatorLibraryRefresh]);
 
   // Initial data load
   React.useEffect(() => {
@@ -301,13 +328,14 @@ export function useHomeHandlers(input: {
 
   // 监听 SkillDialog 关闭事件，刷新 Agent 和技能列表
   React.useEffect(() => {
-    const handleSessionClose = () => {
-      loadUserAgents();
-      loadUserSkills();
+    const handleSessionClose = (event: Event) => {
+      const detail = (event as CustomEvent<{ skillName?: string }>).detail;
+      if (detail?.skillName) stopCreatorLibraryRefresh(detail.skillName);
+      refreshUserLibrary();
     };
     window.addEventListener('skill:session-close', handleSessionClose);
     return () => window.removeEventListener('skill:session-close', handleSessionClose);
-  }, [loadUserAgents, loadUserSkills]);
+  }, [refreshUserLibrary, stopCreatorLibraryRefresh]);
 
   React.useEffect(() => {
     const handleProjectUpdated = () => {
@@ -339,6 +367,7 @@ export function useHomeHandlers(input: {
   const handleSkillLaunch = (skillName: string, name: string, initialMessage?: string) => {
     console.log('[HomePage] Opening skill:', skillName);
     const windowManager = AppWindowManager.getInstance();
+    startCreatorLibraryRefresh(skillName);
 
     windowManager.openComponentWindow(
       `skill-${skillName}`,
@@ -357,6 +386,7 @@ export function useHomeHandlers(input: {
           minWidth: 600,
           minHeight: 400,
         },
+        onClose: () => stopCreatorLibraryRefresh(skillName),
         metadata: { entryType: 'skill', entryId: skillName, sessionId: `skill-${skillName}`, projectId: `skill-${skillName}` },
       }
     );

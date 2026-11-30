@@ -62,33 +62,6 @@ export const HOME_APPS: HomeAppConfig[] = [
     type: 'skill',
     skillName: 'search-and-install-skill',
   },
-  {
-    id: 'app-workspace',
-    name: '工作区',
-    description: '管理项目文件，编辑 Markdown 文档',
-    icon: '📝',
-    color: 'from-yellow-500',
-    type: 'action',
-    action: 'open-workspace',
-  },
-  {
-    id: 'app-sense-center',
-    name: '感知与连接',
-    description: '接收邮箱和企业消息，自动交给 Agent 处理',
-    icon: '📡',
-    color: 'from-blue-600',
-    type: 'action',
-    action: 'open-sense-center',
-  },
-  {
-    id: 'app-task-board',
-    name: '任务看板',
-    description: '按项目查看 Supervisor 派发给各 Agent 的任务与产出',
-    icon: '📋',
-    color: 'from-indigo-500',
-    type: 'action',
-    action: 'open-task-board',
-  },
   // --- 系统内置 Skill (SKILL_APPS) ---
   {
     id: 'app-brainstorming',
