@@ -106,22 +106,23 @@ export default function Dock({ forceExpanded = false }: { forceExpanded?: boolea
   const handleIconClick = (appId: string) => {
     const app = apps.find((a) => a.id === appId);
     if (!app) return;
+    const windowId = app.windowId ?? appId;
 
     // 如果窗体已打开，恢复并聚焦（而非打开新窗体）
-    const existingWindow = windows[appId];
+    const existingWindow = windows[windowId];
     if (existingWindow) {
       const { restoreWindow, focusWindow } = useAppWindowStore.getState();
       if (existingWindow.state === 'minimized') {
-        restoreWindow(appId);
+        restoreWindow(windowId);
       }
-      focusWindow(appId);
+      focusWindow(windowId);
       return;
     }
 
     // 对于正在运行的 app（native 原生窗口，由主窗口 renderer 管理），
     // dock 窗口的 appWindowStore 为空，需要通过 IPC 让主窗口聚焦对应窗体
     if (app.isRunning) {
-      sendDockAction({ action: 'focus-window', windowId: appId });
+      sendDockAction({ action: 'focus-window', windowId });
       return;
     }
 

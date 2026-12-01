@@ -77,34 +77,34 @@ export function PerceptionStatusButton({ connectors, health, eventTraces, loadin
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="relative flex h-11 w-11 items-center justify-center rounded-xl text-white/75 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        className="topbar-icon-button relative"
         aria-label={`感知连接：${loading ? '正在加载' : copy.label}`}
         aria-expanded={open}
         aria-haspopup="dialog"
       >
         <RadioTower className="h-4 w-4" />
-        <span className={`absolute right-2 top-2 h-2 w-2 rounded-full ring-2 ring-slate-950 ${loading ? 'animate-pulse bg-blue-600 motion-reduce:animate-none' : copy.dot}`} aria-hidden="true" />
+        <span className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full ring-2 ring-background ${loading ? 'animate-pulse bg-blue-600 motion-reduce:animate-none' : copy.dot}`} aria-hidden="true" />
       </button>
 
       {open && (
-        <div ref={panelRef} role="dialog" aria-label="感知连接状态" className="absolute right-0 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/10 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur-2xl">
-          <div className="flex items-start justify-between border-b border-white/10 p-4">
-            <div><p className="text-xs uppercase tracking-widest text-slate-500">感知与连接</p><p className="mt-1 font-semibold">{loading ? '正在加载' : copy.label}</p></div>
-            <button type="button" onClick={() => { setOpen(false); triggerRef.current?.focus(); }} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="关闭感知连接状态"><X className="h-4 w-4" /></button>
+        <div ref={panelRef} role="dialog" aria-label="感知连接状态" className="topbar-menu-surface absolute right-0 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl">
+          <div className="flex items-start justify-between border-b border-border p-4">
+            <div><p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">感知与连接</p><p className="mt-1 font-semibold text-foreground">{loading ? '正在加载' : copy.label}</p></div>
+            <button type="button" onClick={() => { setOpen(false); triggerRef.current?.focus(); }} className="rounded-lg p-2 text-muted-foreground hover:bg-secondary hover:text-foreground" aria-label="关闭感知连接状态"><X className="h-4 w-4" /></button>
           </div>
           <div className="space-y-3 p-4 text-sm">
-            {error ? <p role="alert" className="text-slate-300">暂时无法读取连接状态</p> : summary.enabled === 0 ? <p className="text-slate-300">连接邮箱或企业消息后，外部事件可自动交给 Agent。</p> : <p className="text-slate-300">{summary.healthy} 个连接正常{summary.unhealthy > 0 ? `，${summary.unhealthy} 个需要处理` : ''}</p>}
+            {error ? <p role="alert" className="text-muted-foreground">暂时无法读取连接状态</p> : summary.enabled === 0 ? <p className="text-muted-foreground">连接邮箱或企业消息后，外部事件可自动交给 Agent。</p> : <p className="text-muted-foreground">{summary.healthy} 个连接正常{summary.unhealthy > 0 ? `，${summary.unhealthy} 个需要处理` : ''}</p>}
             {summary.enabled > 0 && (
               <ul className="max-h-40 space-y-2 overflow-y-auto" aria-label="连接列表">
                 {connectors.filter((connector) => connector.enabled).slice(0, 10).map((connector) => {
                   const status = healthByConnector.get(connector.id);
                   const healthy = status === 'healthy';
-                  return <li key={connector.id} className="flex items-center justify-between rounded-xl bg-white/5 px-3 py-2"><span className="truncate text-slate-200">{connector.id}</span><span className={healthy ? 'text-green-600' : 'text-yellow-600'}>{healthy ? '正常' : status ? '需要处理' : '等待连接状态'}</span></li>;
+                  return <li key={connector.id} className="flex items-center justify-between rounded-lg bg-secondary px-3 py-2"><span className="truncate text-foreground">{connector.id}</span><span className={healthy ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>{healthy ? '正常' : status ? '需要处理' : '等待连接状态'}</span></li>;
                 })}
-                {summary.enabled > 10 && <li className="px-3 text-xs text-slate-500">其余 {summary.enabled - 10} 个请在感知中心查看</li>}
+                {summary.enabled > 10 && <li className="px-3 text-xs text-muted-foreground">其余 {summary.enabled - 10} 个请在感知中心查看</li>}
               </ul>
             )}
-            <div className="flex justify-between text-xs text-slate-500"><span>最近收到事件</span><span>{latestEvent ? new Date(latestEvent).toLocaleString() : '暂无'}</span></div>
+            <div className="flex justify-between text-xs text-muted-foreground"><span>最近收到事件</span><span>{latestEvent ? new Date(latestEvent).toLocaleString() : '暂无'}</span></div>
             <Button size="sm" className="w-full" onClick={() => { setOpen(false); onManage(); }}>管理感知中心</Button>
           </div>
         </div>

@@ -178,6 +178,50 @@ function extractMessageSentText(event: RuntimeEvent): string {
   return "";
 }
 
+/**
+ * Convert the heterogeneous runtime failure payloads into a short, user-facing
+ * explanation. Runtime events are deliberately loosely typed at the transport
+ * boundary, so this helper must remain defensive and never render `[object
+ * Object]` to the conversation.
+ */
+export function formatRuntimeFailure(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return "运行时未提供具体失败原因。";
+  const read = (key: string): string | undefined => {
+    const value = payload[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    return undefined;
+  };
+
+  const reason = read("failureReason") ?? read("reason") ?? read("error") ?? read("message");
+  const code = read("code");
+  const stage = read("failureStage") ?? read("stage");
+  const toolName = read("toolName");
+  const details = payload["details"];
+  const detailText = typeof details === "string" ? details.trim() : undefined;
+  const parts = [reason ?? detailText].filter((value): value is string => Boolean(value));
+  if (code) parts.push(`错误码：${code}`);
+  if (stage) parts.push(`阶段：${stage}`);
+  if (toolName) parts.push(`工具：${toolName}`);
+  if (parts.length > 0) return parts.join("；");
+
+  const gaps = payload["gaps"];
+  if (Array.isArray(gaps)) {
+    const messages = gaps
+      .map((gap) => {
+        if (typeof gap !== "object" || gap === null) return "";
+        const item = gap as Record<string, unknown>;
+        const message = typeof item.message === "string" ? item.message.trim() : "";
+        const remediation = typeof item.remediation === "string" ? item.remediation.trim() : "";
+        return [message, remediation].filter(Boolean).join("：");
+      })
+      .filter(Boolean);
+    if (messages.length > 0) return messages.join("；");
+  }
+
+  return "运行时未提供具体失败原因。";
+}
+
 function replaceTrailingStreamMessage(
   messages: ForegroundMessage[],
   source: string,
@@ -277,6 +321,43 @@ export function mapEventToForegroundMessages(event: RuntimeEvent): ForegroundMes
     return [];
   }
 
+  if (event.type === "SUPERVISOR_AGENT_START") {
+    const count = event.payload?.["agentCount"];
+    return [{
+      id: event.id,
+      role: "supervisor",
+      text: typeof count === "number" ? `Supervisor 已启动，已加载 ${count} 个协作 Agent。` : "Supervisor 已启动，开始协调协作 Agent。",
+      timestamp: event.timestamp,
+      isCoordination: true,
+      coordinationType: "status",
+    }];
+  }
+
+  if (event.type === "SUPERVISOR_DECOMPOSITION") {
+    const items = event.payload?.["workItems"];
+    const count = Array.isArray(items) ? items.length : undefined;
+    return [{
+      id: event.id,
+      role: "supervisor",
+      text: count ? `Supervisor 已将目标拆分为 ${count} 个可执行步骤。` : "Supervisor 已完成任务拆解。",
+      timestamp: event.timestamp,
+      isCoordination: true,
+      coordinationType: "dispatch",
+    }];
+  }
+
+  if (event.type === "SUPERVISOR_DISPATCH") {
+    const workerId = String(event.payload?.["workerId"] ?? event.payload?.["agentId"] ?? "");
+    const action = String(event.payload?.["specificAction"] ?? event.payload?.["task"] ?? event.payload?.["goal"] ?? "").trim();
+    const text = workerId ? `Supervisor 已派发给 ${workerId}${action ? `：${action.slice(0, 120)}` : ""}` : "Supervisor 已派发协作步骤。";
+    return [{ id: event.id, role: "supervisor", text, timestamp: event.timestamp, isCoordination: true, coordinationType: "dispatch" }];
+  }
+
+  if (event.type === "SUPERVISOR_DECIDE") {
+    const decision = String(event.payload?.["decision"] ?? event.payload?.["action"] ?? event.payload?.["reason"] ?? "").trim();
+    return decision ? [{ id: event.id, role: "supervisor", text: `Supervisor 决策：${decision}`, timestamp: event.timestamp, isCoordination: true, coordinationType: "status" }] : [];
+  }
+
   if (event.type === "SUPERVISOR_WORKER_COMPLETE") {
     const wid = String(event.payload?.["workerId"] ?? "");
     let outputStr = "";
@@ -291,6 +372,18 @@ export function mapEventToForegroundMessages(event: RuntimeEvent): ForegroundMes
     } catch { outputStr = ""; }
     const text = outputStr ? `${wid} 完成：${outputStr}` : `${wid} 完成`;
     return [{ id: event.id, role: "supervisor", text, timestamp: event.timestamp, isCoordination: true, coordinationType: "result" }];
+  }
+
+  if (event.type === "SUPERVISOR_WORKER_FAILED") {
+    const wid = String(event.payload?.["workerId"] ?? event.source ?? "");
+    return [{
+      id: event.id,
+      role: "supervisor",
+      text: `${wid || "协作 Agent"} 执行失败：${formatRuntimeFailure(event.payload)}`,
+      timestamp: event.timestamp,
+      isCoordination: true,
+      coordinationType: "result",
+    }];
   }
 
   if (event.type === "TOOL_CALL") {
@@ -322,8 +415,29 @@ export function mapEventToForegroundMessages(event: RuntimeEvent): ForegroundMes
       return [{ id: event.id, role: "supervisor", text: "✅ 任务已完成，如需继续请告诉我。", timestamp: event.timestamp }];
     }
     if (state === "failed") {
-      return [{ id: event.id, role: "supervisor", text: "❌ 任务执行遇到问题，请告诉我如何继续。", timestamp: event.timestamp }];
+      return [{ id: event.id, role: "supervisor", text: `❌ 任务执行失败：${formatRuntimeFailure(event.payload)}`, timestamp: event.timestamp }];
     }
+    if (state === "partial") {
+      const completed = event.payload?.["completedCount"];
+      const failed = event.payload?.["failedCount"];
+      const counts = typeof completed === "number" || typeof failed === "number"
+        ? `（已完成 ${Number(completed ?? 0)}，失败 ${Number(failed ?? 0)}）`
+        : "";
+      const reason = formatRuntimeFailure(event.payload);
+      const readableReason = reason === "运行时未提供具体失败原因。"
+        ? "仍有步骤未完成，请打开任务看板查看阻塞项。"
+        : reason;
+      return [{ id: event.id, role: "supervisor", text: `⚠️ 协作未完全完成${counts}：${readableReason}`, timestamp: event.timestamp }];
+    }
+  }
+
+  if (event.type === "SESSION_ERROR" || event.type === "DAG_FAIL") {
+    return [{
+      id: event.id,
+      role: "supervisor",
+      text: `❌ 多 Agent 运行失败：${formatRuntimeFailure(event.payload)}`,
+      timestamp: event.timestamp,
+    }];
   }
 
   if (event.type === "WORKER_BLOCK") {

@@ -373,7 +373,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   }
 
   return (
-    <main className="flex h-full min-h-0 bg-slate-50 text-slate-950" aria-label="Supervisor 任务看板">
+    <main className="task-board-surface flex h-full min-h-0 bg-slate-50 text-slate-950" aria-label="Supervisor 任务看板">
       <aside className={`${navCollapsed ? 'hidden' : 'flex w-60'} shrink-0 flex-col border-r border-slate-200 bg-white`}>
         <div className="border-b border-slate-200 px-4 py-4">
           <div className="flex items-center gap-2 text-base font-semibold">

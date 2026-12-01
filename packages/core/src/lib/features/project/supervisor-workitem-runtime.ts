@@ -16,6 +16,10 @@ import type {
   SolutionTaskTemplate,
 } from '../solution';
 import type { ApprovedProjectTaskCreationService } from './project-task-creation';
+import type {
+  ProjectTaskCreationFactPort,
+  ProjectTaskSemanticInput,
+} from './project-task-creation';
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._@:-]*$/;
 const MAX_SCHEDULER_PASSES = 256;
@@ -29,6 +33,7 @@ export interface ProjectSupervisorWorkItemRuntimeDependencies {
   readonly contractCatalog: SolutionExecutionContractCatalogPort;
   readonly contractPort: Pick<SolutionExecutionContractPort, 'verifyIntegrity'>;
   readonly taskCreation: Pick<ApprovedProjectTaskCreationService, 'create'>;
+  readonly factPort?: ProjectTaskCreationFactPort;
   readonly executionPort: Pick<
     CollaborationExecutionPort,
     'executeWorkItem' | 'inspect' | 'recover'
@@ -80,6 +85,18 @@ function objectiveTerms(value: string): ReadonlySet<string> {
   return terms;
 }
 
+function objectiveSemanticTags(value: string): ReadonlySet<string> {
+  const normalized = normalizeObjective(value);
+  const tags = new Set<string>();
+  if (normalized.includes('githubtrending')
+    || normalized.includes('github热榜')
+    || normalized.includes('热榜')
+    || normalized.includes('趋势榜')) {
+    tags.add('github-trending');
+  }
+  return tags;
+}
+
 function longestCommonRun(left: string, right: string): number {
   if (!left || !right) return 0;
   let previous = new Array<number>(right.length + 1).fill(0);
@@ -112,11 +129,22 @@ function candidateScore(candidate: Candidate, objective: string): number {
   for (const term of objectiveTerms(objective)) {
     if (templateTerms.has(term)) overlap += term.length * term.length;
   }
+  const templateSemanticTags = objectiveSemanticTags(templateText);
+  for (const tag of objectiveSemanticTags(objective)) {
+    if (templateSemanticTags.has(tag)) overlap += 64;
+  }
   const commonRun = longestCommonRun(
     normalizeObjective(template.objective),
     normalizedObjective,
   );
   return overlap + commonRun * commonRun * 2;
+}
+
+function candidateIndexReply(objective: string, candidateCount: number): number | undefined {
+  const match = objective.trim().match(/^(?:选(?:择)?\s*)?(?:第\s*)?(\d+)\s*(?:项|号)?\s*[、.。)]?$/u);
+  if (!match) return undefined;
+  const index = Number(match[1]) - 1;
+  return Number.isInteger(index) && index >= 0 && index < candidateCount ? index : undefined;
 }
 
 function attemptPayloadHash(
@@ -188,6 +216,10 @@ export class ProjectSupervisorWorkItemRuntime implements SupervisorWorkItemRunti
     const selected = this.selectCandidate(candidates, objective);
     if (selected.ok === false) return selected;
     const { contract } = selected.candidate.published;
+    const semanticInputs = await this.resolveSemanticInputs(
+      input.projectId,
+      selected.candidate,
+    );
 
     const created = await this.dependencies.taskCreation.create({
       projectId: input.projectId,
@@ -197,7 +229,7 @@ export class ProjectSupervisorWorkItemRuntime implements SupervisorWorkItemRunti
       contractHash: contract.contractHash,
       taskTemplateId: selected.candidate.template.id,
       objective,
-      semanticInputs: [],
+      semanticInputs,
       requestId: input.requestId,
     });
     if (created.ok === false) {
@@ -230,6 +262,53 @@ export class ProjectSupervisorWorkItemRuntime implements SupervisorWorkItemRunti
         snapshot: receipt.run,
       },
     };
+  }
+
+  private async resolveSemanticInputs(
+    projectId: string,
+    candidate: Candidate,
+  ): Promise<readonly ProjectTaskSemanticInput[]> {
+    if (!this.dependencies.factPort) return [];
+    const { contract } = candidate.published;
+    const agentInputs = candidate.template.candidateAgentIds.flatMap((agentId) =>
+      contract.agents.find((agent) => agent.agentId === agentId)?.inputs ?? []);
+    const skillInputs = candidate.template.candidateSkillIds.flatMap((skillId) =>
+      contract.skills.find((skill) => skill.skillId === skillId)?.inputs ?? []);
+    const required = new Map<string, (typeof agentInputs)[number]['factType']>();
+    for (const input of [...agentInputs, ...skillInputs]) {
+      if (!input.required) continue;
+      const { factType } = input;
+      required.set([
+        factType.ontologyId,
+        factType.ontologyVersion,
+        factType.conceptId,
+        factType.factTypeId,
+      ].join('/'), factType);
+    }
+
+    const resolved: ProjectTaskSemanticInput[] = [];
+    const usedSlots = new Set<string>();
+    for (const factType of required.values()) {
+      const slot = contract.semanticContext.objectSlots.find(({ concept }) =>
+        concept.ontologyId === factType.ontologyId
+        && concept.ontologyVersion === factType.ontologyVersion
+        && concept.conceptId === factType.conceptId);
+      if (!slot || usedSlots.has(slot.id)) continue;
+      const result = await this.dependencies.factPort.queryFacts({
+        projectId,
+        ontologyId: factType.ontologyId,
+        ontologyVersion: factType.ontologyVersion,
+        conceptId: factType.conceptId,
+        factTypeId: factType.factTypeId,
+        latestOnly: true,
+      });
+      if (!result.ok || result.facts.length < 1) continue;
+      const latest = result.facts.reduce((left, right) =>
+        right.acceptedAt.getTime() >= left.acceptedAt.getTime() ? right : left);
+      resolved.push({ slotId: slot.id, factRef: latest.ref });
+      usedSlots.add(slot.id);
+    }
+    return resolved;
   }
 
   async advance(input: AdvanceSupervisorWorkItemsInput): Promise<CollaborationRunSnapshot> {
@@ -314,6 +393,10 @@ export class ProjectSupervisorWorkItemRuntime implements SupervisorWorkItemRunti
       )] };
     }
     if (candidates.length === 1) return { ok: true, candidate: candidates[0]! };
+    const selectedIndex = candidateIndexReply(objective, candidates.length);
+    if (selectedIndex !== undefined) {
+      return { ok: true, candidate: candidates[selectedIndex]! };
+    }
     const normalized = normalizeObjective(objective);
     const exact = candidates.filter(({ template }) =>
       normalizeObjective(template.objective) === normalized);

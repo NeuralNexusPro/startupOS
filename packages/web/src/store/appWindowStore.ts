@@ -52,7 +52,8 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
                     isResizing: false,
                     // 如果窗口是最小化状态，恢复为 normal
                     state: w.state === 'minimized' ? 'normal' as AppWindowState : w.state,
-                    position: { ...w.position, zIndex: state.maxZIndex + WINDOW_ZINDEX_STEP }
+                    position: { ...w.position, zIndex: state.maxZIndex + WINDOW_ZINDEX_STEP },
+                    lastActivatedAt: Date.now(),
                   }
                 : { ...w, isFocused: false },
             ])
@@ -125,7 +126,11 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
     closeWindow: (windowId: string) => {
       const closingWindow = get().windows[windowId];
       console.log('[appWindowStore] closeWindow:', windowId, 'hasOnClose:', !!closingWindow?.onClose);
-      closingWindow?.onClose?.();
+      try {
+        closingWindow?.onClose?.();
+      } catch (error) {
+        console.error('[appWindowStore] window onClose failed:', windowId, error);
+      }
       set((state) => {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
         const { [windowId]: closed, ...remaining } = state.windows;
@@ -136,8 +141,15 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
           ? newOrder[newOrder.length - 1]
           : null;
 
+        const focusedWindows = Object.fromEntries(
+          Object.entries(remaining).map(([id, windowData]) => [
+            id,
+            { ...windowData, isFocused: id === newFocusedId },
+          ])
+        );
+
         return {
-          windows: remaining as Record<string, AppWindowData>,
+          windows: focusedWindows as Record<string, AppWindowData>,
           windowOrder: newOrder,
           focusedWindowId: newFocusedId,
         };
@@ -240,6 +252,7 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
                   isFocused: true,
                   state: w.state === 'minimized' ? 'normal' as AppWindowState : w.state,
                   position: { ...w.position, zIndex: state.maxZIndex + WINDOW_ZINDEX_STEP },
+                  lastActivatedAt: Date.now(),
                 }
               : { ...w, isFocused: false },
           ])
@@ -247,6 +260,7 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
 
         return {
           windows: updatedWindows,
+          windowOrder: [...state.windowOrder.filter((id) => id !== windowId), windowId],
           focusedWindowId: windowId,
           maxZIndex: state.maxZIndex + WINDOW_ZINDEX_STEP,
         };

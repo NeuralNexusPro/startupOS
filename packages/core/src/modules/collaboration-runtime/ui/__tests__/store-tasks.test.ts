@@ -17,8 +17,40 @@ import {
   eventActivityAgentId,
   eventToAgentStatus,
   mergeSnapshotTasksPure,
+  formatRuntimeFailure,
+  mapEventToForegroundMessages,
   useCollaborationUi,
 } from "../store";
+
+describe("Supervisor conversation projection", () => {
+  it("surfaces supervisor planning and dispatch events in the conversation", () => {
+    const decomposition = mapEventToForegroundMessages(makeEvent(
+      "sup-plan",
+      "SUPERVISOR_DECOMPOSITION",
+      { workItems: [{ workItemId: "w1" }, { workItemId: "w2" }] },
+    ));
+    const dispatch = mapEventToForegroundMessages(makeEvent(
+      "sup-dispatch",
+      "SUPERVISOR_DISPATCH",
+      { workerId: "researcher", specificAction: "收集市场规模和竞品事实" },
+    ));
+    expect(decomposition[0]?.text).toContain("2 个可执行步骤");
+    expect(dispatch[0]?.text).toContain("researcher");
+    expect(dispatch[0]?.text).toContain("收集市场规模");
+  });
+
+  it("renders structured runtime failures instead of a generic error", () => {
+    const failure = mapEventToForegroundMessages(makeEvent(
+      "dag-fail",
+      "DAG_FAIL",
+      { failureReason: "Worker researcher 连接超时", failureStage: "worker", code: "WORKER_TIMEOUT" },
+    ));
+    expect(failure[0]?.text).toContain("Worker researcher 连接超时");
+    expect(failure[0]?.text).toContain("WORKER_TIMEOUT");
+    expect(formatRuntimeFailure({ gaps: [{ message: "缺少执行契约", remediation: "请先发布解决方案" }] }))
+      .toBe("缺少执行契约：请先发布解决方案");
+  });
+});
 
 describe("Agent runtime activity", () => {
   it("attributes Supervisor task assignment to the worker and marks it running", () => {

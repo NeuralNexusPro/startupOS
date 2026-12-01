@@ -298,7 +298,7 @@ function canonicalOntologyFromBusinessModel(projectId: string, businessModel: Bu
   }
 
   return {
-    id: `ontology_${projectId}`,
+    id: `ontology-${projectId}`,
     projectId,
     name: generateProjectTitle(businessModel),
     schemaVersion: '1.0.0',

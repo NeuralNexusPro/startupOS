@@ -16,7 +16,7 @@ const roots: string[] = [];
 function ontology(projectId: string, version = '1.0.0'): CanonicalOntology {
   const now = new Date('2026-09-27T00:00:00.000Z');
   return {
-    id: `ontology_${projectId}`,
+    id: `ontology-${projectId}`,
     projectId,
     name: '项目本体',
     schemaVersion: '1.0.0',
@@ -175,6 +175,26 @@ describe('ProjectOntologyEntryService', () => {
     const service = new ProjectOntologyEntryService(dataRoot);
     await expect(service.resolveProject(projectId)).resolves.toEqual({ kind: 'legacy_migration_required', migrationAvailable: true });
     await expect(new CanonicalOntologyStore(dataRoot).readOntology(projectId)).resolves.toBeNull();
+  });
+
+  it('recognizes the historical cognitive knowledge ontology as a migration source', async () => {
+    const dataRoot = await root();
+    const projectId = 'project-knowledge-legacy';
+    await writeProject(dataRoot, projectId);
+    const legacyPath = path.join(dataRoot, 'projects', projectId, 'knowledge', 'ontology.json');
+    await fs.mkdir(path.dirname(legacyPath), { recursive: true });
+    await fs.writeFile(legacyPath, JSON.stringify({
+      id: 'knowledge-ontology', projectId, name: '历史知识', version: '1.0.0',
+      entities: [{ id: 'entity-1', type: 'Concept', name: '客户', attributes: [] }], relations: [], rules: [],
+    }), 'utf8');
+
+    const service = new ProjectOntologyEntryService(dataRoot);
+    await expect(service.resolveProject(projectId)).resolves.toEqual({
+      kind: 'legacy_migration_required', migrationAvailable: true,
+    });
+    await expect(service.previewLegacyOntology(projectId)).resolves.toMatchObject({
+      sourceKind: 'knowledge-ontology', ontology: { concepts: [{ id: 'entity-1', name: '客户' }] },
+    });
   });
 
   it('offers explicit migration when a stale canonical reference still has a legacy source', async () => {

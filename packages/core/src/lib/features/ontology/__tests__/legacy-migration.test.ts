@@ -49,6 +49,13 @@ const businessModel = {
   businessRules: [{ name: 'Complete order', description: 'Order must be complete', condition: 'complete' }],
 };
 
+const knowledgeOntology = {
+  id: 'knowledge-ontology', projectId: 'project-1', name: 'Knowledge Ontology', version: '1.0.0',
+  createdAt: instant.getTime(), updatedAt: instant.getTime(),
+  entities: [{ id: 'trend-project', type: 'Concept', name: '趋势项目', attributes: [{ key: 'source', value: 'github', type: 'string' }] }],
+  relations: [], rules: [], typeSchemas: {},
+};
+
 describe('legacy ontology migration', () => {
   let root: string;
   let store: CanonicalOntologyStore;
@@ -76,6 +83,9 @@ describe('legacy ontology migration', () => {
     const repeated = previewLegacyOntologyMigration(businessModel, {
       projectId: 'project-1', sourceKind: 'business-model', sourceId: 'business.json', now: instant,
     });
+    const knowledgePreview = previewLegacyOntologyMigration(knowledgeOntology, {
+      projectId: 'project-1', sourceKind: 'knowledge-ontology', sourceId: 'knowledge/ontology.json', now: instant,
+    });
 
     expect(oldPreview.ontology?.concepts[0]?.sourceRefs?.[0]).toMatchObject({ sourceType: 'import', sourceId: 'old.json' });
     const hierarchyPreview = previewLegacyOntologyMigration({
@@ -96,6 +106,9 @@ describe('legacy ontology migration', () => {
     });
     expect(businessPreview.ontology?.transitions[0]).toMatchObject({
       fromStateId: 'concept_0-state-0', toStateId: 'concept_0-state-1',
+    });
+    expect(knowledgePreview.ontology).toMatchObject({
+      projectId: 'project-1', concepts: [{ id: 'trend-project', name: '趋势项目' }],
     });
   });
 

@@ -29,6 +29,7 @@ const LEGACY_SOURCE_KINDS: readonly LegacyOntologySourceKind[] = [
   'ontology',
   'ontology-model',
   'business-model',
+  'knowledge-ontology',
 ];
 
 function legacySourcePath(projectId: string, sourceKind: LegacyOntologySourceKind): string {
@@ -37,6 +38,9 @@ function legacySourcePath(projectId: string, sourceKind: LegacyOntologySourceKin
   }
   if (sourceKind === 'ontology-model') {
     return path.join('projects', projectId, 'ontology', 'ontology-model.json');
+  }
+  if (sourceKind === 'knowledge-ontology') {
+    return path.join('projects', projectId, 'knowledge', 'ontology.json');
   }
   return path.join('projects', projectId, 'ontology', 'ontology.json');
 }
@@ -254,6 +258,7 @@ export class ProjectOntologyEntryService {
       path.join(projectRoot, 'output', 'business-model.json'),
       path.join(projectRoot, 'reference', 'business-model.json'),
       path.join(projectRoot, 'ontology', 'ontology.json'),
+      path.join(projectRoot, 'knowledge', 'ontology.json'),
     ];
     for (const candidate of candidates) {
       if (await pathExists(candidate)) return true;

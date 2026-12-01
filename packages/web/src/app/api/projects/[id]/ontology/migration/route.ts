@@ -8,6 +8,7 @@ const SOURCE_KINDS = new Set<LegacyOntologySourceKind>([
   'ontology',
   'ontology-model',
   'business-model',
+  'knowledge-ontology',
 ]);
 
 function response(data: unknown, status = 200): NextResponse {

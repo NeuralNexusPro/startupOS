@@ -91,7 +91,7 @@ export function SenseCenter({ initialJevProvider }: { initialJevProvider?: JevPr
   };
 
   return (
-    <main className="flex h-full min-h-0 flex-col bg-slate-950 text-slate-100" aria-label="感知中心">
+    <main className="sense-center-surface flex h-full min-h-0 flex-col bg-background text-foreground" aria-label="感知中心">
       <header className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
         <div><h1 className="font-bold">感知中心</h1><p className="text-xs text-slate-400">邮箱与 IM 外部事件触发器</p></div>
         <Button variant="outline" size="sm" onClick={() => { void load(); void listPerceptionCapabilityStatuses().then(setCapabilityStatuses, () => setCapabilityStatuses([])); }} aria-label="刷新感知中心"><RefreshCw className="mr-2 h-4 w-4" />刷新</Button>

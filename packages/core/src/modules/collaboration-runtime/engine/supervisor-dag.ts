@@ -474,15 +474,17 @@ ${topologySummary}
   // 6. 等待 Supervisor 完成（进程不自动销毁，由 abortSession/window 关闭时清理）
   let finalResult: { completedAgents: string[]; failedAgents: string[] };
   let executionFailed = false;
+  let executionFailureReason: string | undefined;
   try {
     finalResult = await supervisorDonePromise;
   } catch (err) {
     executionFailed = true;
+    executionFailureReason = err instanceof Error ? err.message : String(err);
     console.error(`[SupervisorDag] Supervisor failed:`, err);
     logRuntime("dag.supervisor.failed", {
       projectId: config.projectId,
       sessionId: config.sessionId ?? "default",
-      error: err instanceof Error ? err.message : String(err),
+      error: executionFailureReason,
       elapsedMs: Date.now() - dagStartedAt,
     });
     finalResult = { completedAgents, failedAgents };
@@ -515,12 +517,30 @@ ${topologySummary}
       state: fullyAccepted ? "completed" : "partial",
       completedCount: finalResult.completedAgents.length,
       failedCount: finalResult.failedAgents.length,
+      ...(executionFailureReason ? { failureReason: executionFailureReason, failureStage: "supervisor" } : {}),
     },
     source: "supervisor",
     timestamp: new Date().toISOString(),
   };
   void eventStore.append(aggregateEvent);
   eventEmitter?.emit(aggregateEvent);
+  if (executionFailureReason) {
+    const failureMessage: RuntimeEvent = {
+      id: `sup-failed-message-${Date.now()}`,
+      sessionId: config.sessionId ?? "supervisor",
+      seq: 0,
+      type: "ASSISTANT_MESSAGE",
+      payload: {
+        content: `多 Agent 任务未能完成：${executionFailureReason}。请根据失败原因修正后重试。`,
+        failureReason: executionFailureReason,
+        failureStage: "supervisor",
+      },
+      source: "supervisor",
+      timestamp: new Date().toISOString(),
+    };
+    void eventStore.append(failureMessage);
+    eventEmitter?.emit(failureMessage);
+  }
   logRuntime("dag.done", {
     projectId: config.projectId,
     sessionId: config.sessionId ?? "default",

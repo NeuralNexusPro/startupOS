@@ -137,12 +137,26 @@ export async function startDag(
 
   const requestId = session.executionRequestId ?? `request:${id}`;
   session.executionRequestId = requestId;
-  const bound = await runtime.bind({
-    projectId: session.projectId,
-    collaborationSessionId: id,
-    requestId,
-    objective: session.globalGoal ?? '',
-  });
+  let bound;
+  try {
+    bound = await runtime.bind({
+      projectId: session.projectId,
+      collaborationSessionId: id,
+      requestId,
+      objective: session.globalGoal ?? '',
+    });
+  } catch (error: unknown) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`[collaboration] formal binding ${id} failed:`, error);
+    const gaps = [{
+      code: 'SUPERVISOR_BINDING_FAILED',
+      message: `任务契约绑定失败：${reason}`,
+      remediation: '请修正契约或事实输入后重试；本次会话已恢复为可重新发布状态。',
+      path: 'binding',
+    }];
+    await reportDesignGaps(store, session, id, gaps);
+    return { status: 'design_gap', result: { gaps } };
+  }
   if (bound.ok === false) {
     await reportDesignGaps(store, session, id, bound.gaps);
     return { status: 'design_gap', result: { gaps: bound.gaps } };
@@ -394,8 +408,14 @@ async function reportDesignGaps(
     id: `formal-design-gap-${Date.now()}`,
     sessionId,
     seq: 0,
-    type: 'SESSION_ERROR',
-    payload: { authority: 'collaboration-workitem-ledger', stage: 'binding', gaps },
+    type: 'SUPERVISOR_DECIDE',
+    payload: {
+      authority: 'collaboration-workitem-ledger',
+      decision: 'clarify_or_plan_before_binding',
+      reason: 'No approved execution contract can safely bind this free-form objective yet.',
+      stage: 'planning',
+      gaps,
+    },
     source: 'supervisor',
     timestamp: new Date().toISOString(),
   });
@@ -405,7 +425,7 @@ async function reportDesignGaps(
     seq: 0,
     type: 'ASSISTANT_MESSAGE',
     payload: {
-      content: `当前任务还不能安全执行：${gaps.map((item) => `${item.message} ${item.remediation}`).join('；')}`,
+      content: `我已接收这个目标，但尚不能把它安全映射到已发布的执行合同：${gaps.map((item) => `${item.message} ${item.remediation}`).join('；')}。请补充目标范围、期望交付物或选择适用方案；系统不会把这类规划问题显示为执行失败。`,
     },
     source: 'supervisor',
     timestamp: new Date().toISOString(),

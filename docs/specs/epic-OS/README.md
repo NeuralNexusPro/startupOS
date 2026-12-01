@@ -78,6 +78,7 @@
 | OS.20 | 窗体会话历史切换与上下文恢复 | ✅ Done | High | Agent Runtime / Desktop UX | 2-3 天 |
 | OS.21 | 统一系统调度运行时与后台周期任务 | ✅ Implemented（Windows 人工验收待完成） | High | System Runtime | 3-5 天 |
 | OS.22 | 统一 Agent Channel 消息入口与多 Runtime 双工输出协议 | 📋 Planning | Critical | Agent / Project / Collaboration Runtime | 5-8 天 |
+| OS.23 | 令牌预算感知的会话上下文压缩与可观测性 | 📋 Planning | Critical | Agent Runtime | 3-5 天 |
 
 ---
 

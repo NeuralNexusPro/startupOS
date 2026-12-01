@@ -8,7 +8,7 @@
 
 ## 1. 核心思路
 
-用户通过 skill/agent 构建的前端应用产物已存在于 `/data` 目录下（HTML/CSS/JS 静态文件）。
+用户通过 skill/agent 构建的前端应用产物已存在于 `/data` 目录下（HTML/CSS/JS 静态文件）。产物既可能位于用户级 `skills/`、`agents/`，也可能位于项目级 `projects/<project-id>/...`。
 
 我们只需要：
 1. **提供 API 路由**：将 `/data` 下的文件作为静态 Web 页面服务
@@ -86,7 +86,7 @@ interface SandboxRuntimeState {
 GET /api/sandbox/apps
 ```
 
-扫描 `/data` 目录，返回所有包含 `index.html` 的子目录：
+扫描 `/data/skills`、`/data/agents` 与 `/data/projects`，返回所有包含 `index.html` 的子目录及独立 HTML 产物。应用 ID 始终是相对于 `/data` 的 POSIX 路径，保证 Windows、macOS 和 Linux 的 URL 一致：
 
 ```json
 {

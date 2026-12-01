@@ -58,6 +58,7 @@ const legacySourcePaths: Record<LegacyOntologySourceKind, (projectId: string) =>
   'business-model': (projectId) => path.join('projects', projectId, 'output', 'business-model.json'),
   'ontology-model': (projectId) => path.join('projects', projectId, 'ontology', 'ontology-model.json'),
   'ontology': (projectId) => path.join('projects', projectId, 'ontology', 'ontology.json'),
+  'knowledge-ontology': (projectId) => path.join('projects', projectId, 'knowledge', 'ontology.json'),
 };
 
 export class ProjectService {
