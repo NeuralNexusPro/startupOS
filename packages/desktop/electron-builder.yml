@@ -8,6 +8,7 @@ directories:
   buildResources: ../../resources
 electronVersion: 42.3.3
 afterSign: scripts/notarize-mac-app.js
+afterPack: scripts/stage-wecom-cli-after-pack.js
 electronDownload:
   version: 42.3.3
   mirror: https://npmmirror.com/mirrors/electron/
