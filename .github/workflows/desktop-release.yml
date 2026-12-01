@@ -124,6 +124,19 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # pnpm 9 on an Intel runner omits the arm64 optional WeCom CLI binary.
+      # Stage the pinned package for the arm64 target without changing the lockfile.
+      - name: Stage arm64 WeCom CLI
+        run: |
+          package_dir="packages/perception-plugins/wecom/node_modules/@wecom/cli-darwin-arm64"
+          if [[ ! -f "$package_dir/package.json" ]]; then
+            npm pack @wecom/cli-darwin-arm64@1.2.1 --pack-destination "$RUNNER_TEMP"
+            mkdir -p "$package_dir"
+            tar -xzf "$RUNNER_TEMP/wecom-cli-darwin-arm64-1.2.1.tgz" -C "$package_dir" --strip-components=1
+          fi
+          test -s "$package_dir/bin/wecom-cli"
+
+
       - name: Verify controlled Pi Task Runtime development contract
         run: |
           pnpm --filter @originos/pi-agent-adapter build
