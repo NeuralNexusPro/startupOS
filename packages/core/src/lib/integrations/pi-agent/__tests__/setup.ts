@@ -32,6 +32,9 @@ vi.mock("@originos/pi-agent-adapter", () => ({
 			if (config?.streamFn) {
 				this.streamFn = config.streamFn;
 			}
+			if (config?.transformContext) {
+				this.transformContext = config.transformContext;
+			}
 		}
 
 		state: {
@@ -47,6 +50,7 @@ vi.mock("@originos/pi-agent-adapter", () => ({
 		convertToLlm?: (messages: any[]) => any[];
 		transformContext?: (messages: any[]) => Promise<any[]>;
 		streamFn?: (model: any, context: any, options?: any) => any;
+		transformContext?: (messages: any[], signal?: AbortSignal) => Promise<any[]>;
 
 		prompt = vi.fn(async (message?: string) => {
 			if (!this.streamFn) return;

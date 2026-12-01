@@ -426,6 +426,24 @@ export class OriginOSAgent {
 			},
 			// 使用包装的 streamFn 注入 toolChoice
 			streamFn: streamFnWithToolChoice,
+			// pi-agent 在一次 prompt 内部自行推进工具回合。仅在 OriginOSAgent.prompt()
+			// 的入口压缩历史，会让长工具链绕过压缩并持续扩大下游模型上下文。
+			// transformContext 会在每一次模型请求前运行，因此这里同时更新持久 state
+			// 和本次请求上下文，避免下一次外部 prompt 又恢复已裁剪的旧 trace。
+			transformContext: async (messages: AgentMessage[]) => {
+				const historyBeforeCompression = messages.length;
+				const compression = compressRecentTrace(messages);
+				if (!compression.compressed) {
+					return messages;
+				}
+
+				const compressedMessages = compression.messages as AgentMessage[];
+				this.agent!.state.messages = compressedMessages;
+				logInfo(
+					`[LLM] >>> Compressed internal trace: ${historyBeforeCompression} → ${compressedMessages.length} | preservedTrace=${compression.preservedTraceCount}`,
+				);
+				return compressedMessages;
+			},
 		});
 
 		// 订阅 Agent 事件并转发到我们的事件发射器

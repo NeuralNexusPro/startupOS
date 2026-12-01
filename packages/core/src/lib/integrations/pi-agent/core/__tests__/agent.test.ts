@@ -983,6 +983,28 @@ describe("OriginOSAgent", () => {
 			expect(workingSummary).toBeDefined();
 			expect(workingSummary?.role).toBe("system");
 		});
+
+		it("compresses context for internal tool-loop model requests and persists the trimmed trace", async () => {
+			const internalAgent = (agent as any).agent;
+			const messages = [
+				{
+					role: "user",
+					content: [{ type: "text", text: "完成市场调研并输出结论" }],
+				},
+				...Array.from({ length: 24 }, (_, index) => ({
+					role: index % 2 === 0 ? "assistant" : "toolResult",
+					content: [{ type: "text", text: `internal-loop-${index}` }],
+				})),
+			];
+
+			const transformed = await internalAgent.transformContext(messages);
+
+			expect(transformed.length).toBeLessThan(messages.length);
+			expect(transformed.some((message: any) =>
+				JSON.stringify(message.content).includes("完成市场调研并输出结论"),
+			)).toBe(true);
+			expect(internalAgent.state.messages).toEqual(transformed);
+		});
 	});
 
 	describe("Tool Registration and Invocation", () => {
