@@ -364,18 +364,32 @@ export class OriginOSAgent {
 			},
 			convertToLlm,
 			transformContext: async (messages) => {
-				const withSessionContext = injectSessionContext(messages, this.sessionContext);
+				// pi-agent 在一次 prompt 内部自行推进工具回合。仅在 OriginOSAgent.prompt()
+				// 的入口压缩历史，会让长工具链绕过压缩并持续扩大下游模型上下文。
+				// transformContext 会在每一次模型请求前运行，因此这里同时更新持久 state
+				// 和本次请求上下文，避免下一次外部 prompt 又恢复已裁剪的旧 trace。
+				const historyBeforeCompression = messages.length;
+				const compression = compressRecentTrace(messages);
+				const history = compression.messages as AgentMessage[];
+				if (compression.compressed) {
+					this.agent!.state.messages = history;
+					logInfo(
+						`[LLM] >>> Compressed internal trace: ${historyBeforeCompression} → ${history.length} | preservedTrace=${compression.preservedTraceCount}`,
+					);
+				}
+
+				const withSessionContext = injectSessionContext(history, this.sessionContext);
 				const updateEstimate = (turnRecall = '') => {
 					this.contextTokenEstimate = estimateAgentContextTokens({
 						stableSystem: this.agent?.state.systemPrompt ?? this.config?.systemPrompt,
 						sessionContext: this.sessionContext,
 						turnRecall,
-						history: messages,
+						history,
 					});
 				};
 				updateEstimate();
-				const lastUserIndex = messages.map((message) => message.role).lastIndexOf('user');
-				const lastUserMessage = messages[lastUserIndex];
+				const lastUserIndex = history.map((message) => message.role).lastIndexOf('user');
+				const lastUserMessage = history[lastUserIndex];
 				const query = getMessageText(lastUserMessage);
 				if (!query || !lastUserMessage || !this.turnContextProvider) return withSessionContext;
 				try {
@@ -426,24 +440,6 @@ export class OriginOSAgent {
 			},
 			// 使用包装的 streamFn 注入 toolChoice
 			streamFn: streamFnWithToolChoice,
-			// pi-agent 在一次 prompt 内部自行推进工具回合。仅在 OriginOSAgent.prompt()
-			// 的入口压缩历史，会让长工具链绕过压缩并持续扩大下游模型上下文。
-			// transformContext 会在每一次模型请求前运行，因此这里同时更新持久 state
-			// 和本次请求上下文，避免下一次外部 prompt 又恢复已裁剪的旧 trace。
-			transformContext: async (messages: AgentMessage[]) => {
-				const historyBeforeCompression = messages.length;
-				const compression = compressRecentTrace(messages);
-				if (!compression.compressed) {
-					return messages;
-				}
-
-				const compressedMessages = compression.messages as AgentMessage[];
-				this.agent!.state.messages = compressedMessages;
-				logInfo(
-					`[LLM] >>> Compressed internal trace: ${historyBeforeCompression} → ${compressedMessages.length} | preservedTrace=${compression.preservedTraceCount}`,
-				);
-				return compressedMessages;
-			},
 		});
 
 		// 订阅 Agent 事件并转发到我们的事件发射器

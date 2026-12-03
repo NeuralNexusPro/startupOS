@@ -19,6 +19,7 @@ import type { OriginOSAgentConfig, OriginOSAgentState } from "../../types";
 import type { ProjectContext } from "../../system/config";
 import { removeLoopDetector } from "../../tools/loop-detector";
 import { createWorkingSummaryMessage } from "../../runtime-working-summary";
+import { compressRecentTrace } from "../../recent-trace-compression";
 
 // ============================================================================
 // Test Data
@@ -213,7 +214,7 @@ describe("OriginOSAgent", () => {
 			const failure = receivedEvents.find((event) =>
 				event.type === "message_end" && event.message?.completionFailure
 			);
-			expect(failure?.message?.content?.[0]?.text).toContain("任务未能自动完成");
+			expect(failure?.message?.content?.[0]?.text).toContain("任务执行结果已保留，但 Supervisor 未能生成最终汇总");
 		});
 
 		it("runs semantic completion judging without recovery for an accepted response", async () => {
@@ -998,12 +999,69 @@ describe("OriginOSAgent", () => {
 			];
 
 			const transformed = await internalAgent.transformContext(messages);
+			const expectedPersistedHistory = compressRecentTrace(messages).messages;
 
 			expect(transformed.length).toBeLessThan(messages.length);
 			expect(transformed.some((message: any) =>
 				JSON.stringify(message.content).includes("完成市场调研并输出结论"),
 			)).toBe(true);
-			expect(internalAgent.state.messages).toEqual(transformed);
+			expect(transformed[0]?.content?.[0]?.text).toContain("originos_session_context");
+			expect(internalAgent.state.messages).toEqual(expectedPersistedHistory);
+		});
+
+		it("keeps the execution contract intact across a long task working chain", async () => {
+			const internalAgent = (agent as any).agent;
+			const objective = "完成供应商准入风险分析并输出可验证的结论";
+			let history: any[] = [{
+				role: "user",
+				content: [{ type: "text", text: objective }],
+			}];
+
+			for (let step = 1; step <= 16; step += 1) {
+				const callId = `long-chain-${step}`;
+				history.push({
+					role: "assistant",
+					content: [{
+						type: "toolCall",
+						id: callId,
+						name: "read_file",
+						arguments: { filePath: `evidence-${step}.md` },
+					}],
+				});
+				history.push({
+					role: "toolResult",
+					toolName: "read_file",
+					toolCallId: callId,
+					content: [{ type: "text", text: `evidence-${step}` }],
+				});
+
+				const modelContext = await internalAgent.transformContext(history);
+				const expectedHistory = compressRecentTrace(history).messages as any[];
+				const persistedHistory = internalAgent.state.messages.length > 0
+					? internalAgent.state.messages as any[]
+					: history;
+				const serializedContext = JSON.stringify(modelContext);
+				const serializedHistory = JSON.stringify(persistedHistory);
+
+				expect(serializedContext).toContain(objective);
+				expect(serializedContext).toContain("originos_session_context");
+				expect(serializedHistory).toContain(objective);
+				expect(serializedHistory).not.toContain("originos_session_context");
+				expect(persistedHistory).toEqual(expectedHistory);
+
+				const toolCallIds = new Set(persistedHistory.flatMap((message) =>
+					(message.content ?? [])
+						.filter((block: any) => block.type === "toolCall")
+						.map((block: any) => block.id),
+				));
+				for (const message of persistedHistory.filter((entry) => entry.role === "toolResult")) {
+					expect(toolCallIds.has(message.toolCallId)).toBe(true);
+				}
+
+				history = persistedHistory;
+			}
+
+			expect(history.length).toBeLessThanOrEqual(18);
 		});
 	});
 
