@@ -18,6 +18,28 @@ export interface SessionAutoStartState {
   isThinking: boolean;
 }
 
+export interface ReusableSessionCandidate {
+  sessionId: string;
+  messageCount: number;
+}
+
+/**
+ * Reuse the latest session when it has no messages yet so reopening an agent
+ * or clicking "new session" repeatedly does not accumulate empty sessions.
+ */
+export function findReusableEmptySessionId(
+  sessions: readonly ReusableSessionCandidate[],
+  excludeSessionId?: string | null,
+): string | null {
+  const latest = excludeSessionId
+    ? sessions.find((session) => session.sessionId !== excludeSessionId)
+    : sessions[0];
+  if (!latest || latest.messageCount > 0) {
+    return null;
+  }
+  return latest.sessionId;
+}
+
 export function shouldAutoStartSession(state: SessionAutoStartState): boolean {
   return state.isInitialized
     && !state.isRestoring

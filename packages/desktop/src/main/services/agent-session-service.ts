@@ -276,7 +276,7 @@ export class AgentSessionService {
 
     ipcMain.handle(
       IPC_CHANNELS.AGENT_SESSION_DELETE,
-      async (_event, request: { sessionId: string }): Promise<IpcResponse<unknown>> => {
+      async (_event, request: { sessionId: string; projectId?: string }): Promise<IpcResponse<unknown>> => {
         try {
           if (!request.sessionId) {
             return {
@@ -285,7 +285,7 @@ export class AgentSessionService {
               timestamp: new Date().toISOString(),
             };
           }
-          const deleted = await agentSessionService.deleteSession(request.sessionId);
+          const deleted = await agentSessionService.deleteSession(request.sessionId, request.projectId);
           if (!deleted) {
             return {
               success: false,
