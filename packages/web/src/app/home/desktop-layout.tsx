@@ -22,6 +22,7 @@ import {
   FolderKanban,
   HelpCircle,
   Layers,
+  Network,
   Library,
   Moon,
   Radio,
@@ -52,6 +53,7 @@ import { HOME_APPS } from '@/config/homeApps';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
+import { AgentCollaborationBuilder } from '@/components/os/agent-collaboration/AgentCollaborationBuilder';
 import { usePerceptionStore } from '@/store/perceptionStore';
 import { useThemeStore } from '@/store/themeStore';
 
@@ -158,7 +160,7 @@ function TopMenuBar({
   );
 }
 
-type HomeSection = 'projects' | 'apps' | 'agents' | 'skills' | 'memory' | 'task-board' | 'sense-center' | 'automation';
+type HomeSection = 'projects' | 'apps' | 'agents' | 'skills' | 'memory' | 'agent-collaboration' | 'task-board' | 'sense-center' | 'automation';
 
 function HomeSidebar({
   activeSection,
@@ -177,6 +179,7 @@ function HomeSidebar({
     { id: 'projects', label: '项目', icon: FolderKanban },
     { id: 'apps', label: '应用', icon: Library },
     { id: 'agents', label: '我的助手（角色）', icon: Bot },
+    { id: 'agent-collaboration', label: '构建 Agent 协作', icon: Network },
     { id: 'skills', label: '自定义技能', icon: Wand2 },
     { id: 'memory', label: '我的记忆', icon: BrainCircuit },
   ];
@@ -349,6 +352,10 @@ export function DesktopLayout(input: {
     agents: {
       title: '我的助手',
       description: '管理通用 AI 助手和按角色配置的智能伙伴。',
+    },
+    'agent-collaboration': {
+      title: '构建 Agent 协作',
+      description: '定义交付物、完成标准和人工确认，再让助手协作。',
     },
     skills: {
       title: '自定义技能',
@@ -654,6 +661,12 @@ export function DesktopLayout(input: {
             )}
 
             {activeSection === 'memory' && <MemoryCenter />}
+
+            {activeSection === 'agent-collaboration' && (
+              <section className="workspace-panel workspace-system-surface">
+                <AgentCollaborationBuilder agents={userAgents} onOpenTaskBoard={() => setActiveSection('task-board')} />
+              </section>
+            )}
 
             {activeSection === 'task-board' && (
               <section className="workspace-panel workspace-system-surface">

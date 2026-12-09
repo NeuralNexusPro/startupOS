@@ -1,0 +1,110 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { ArrowRight, Check, Plus, Trash2 } from 'lucide-react';
+
+import type { AgentCollaborationDefinition, CollaborationDelivery } from '@originos/core/lib/features/agent-collaboration';
+
+interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
+interface Props { agents: AvailableAgent[]; onOpenTaskBoard: () => void }
+
+function emptyDelivery(agentId = ''): CollaborationDelivery {
+  return {
+    id: `delivery-${crypto.randomUUID()}`, agentId, title: '', artifactName: '',
+    criteria: [{ id: `criterion-${crypto.randomUUID()}`, description: '', check: 'human' }],
+    dependsOn: [], requiresHitl: true, approverName: '', notificationConnectorIds: [],
+  };
+}
+
+export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): React.JSX.Element {
+  const [saved, setSaved] = useState<AgentCollaborationDefinition[]>([]);
+  const [id, setId] = useState<string>();
+  const [name, setName] = useState('');
+  const [goal, setGoal] = useState('');
+  const [finalDeliverable, setFinalDeliverable] = useState('');
+  const [deliveries, setDeliveries] = useState<CollaborationDelivery[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const load = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch('/api/agent-collaborations');
+      const result = await response.json() as { data?: AgentCollaborationDefinition[]; error?: string };
+      if (!response.ok) throw new Error(result.error || '无法读取协作');
+      setSaved(result.data ?? []);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法读取协作'); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const update = (deliveryId: string, patch: Partial<CollaborationDelivery>): void => {
+    setDeliveries((current) => current.map((item) => item.id === deliveryId ? { ...item, ...patch } : item));
+  };
+  const select = (item: AgentCollaborationDefinition): void => {
+    setId(item.id); setName(item.name); setGoal(item.goal);
+    setFinalDeliverable(item.finalDeliverable); setDeliveries(item.deliveries);
+    setNotice(''); setError('');
+  };
+  const startNew = (): void => {
+    setId(undefined); setName(''); setGoal(''); setFinalDeliverable('');
+    setDeliveries([]); setNotice(''); setError('');
+  };
+  const save = async (): Promise<void> => {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const response = await fetch('/api/agent-collaborations', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id, name, goal, finalDeliverable, deliveries }),
+      });
+      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string };
+      if (!response.ok || !result.data) throw new Error(result.error || '保存失败');
+      setId(result.data.id); setNotice('协作草稿已保存');
+      await load();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败'); }
+    finally { setBusy(false); }
+  };
+
+  return <section aria-label="构建 Agent 协作" className="grid min-h-[34rem] gap-6 xl:grid-cols-[15rem_minmax(0,1fr)]">
+    <aside className="space-y-3 border-b border-border pb-5 xl:border-b-0 xl:border-r xl:pr-5">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-foreground">我的协作</h2>
+        <button type="button" onClick={startNew} className="rounded-lg p-2 text-primary hover:bg-primary/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" aria-label="新建协作"><Plus className="h-4 w-4" /></button>
+      </div>
+      {saved.length === 0 && <p className="text-sm leading-6 text-muted-foreground">先定义交付物，再安排助手协作。</p>}
+      {saved.map((item) => <button key={item.id} type="button" onClick={() => select(item)} aria-current={id === item.id ? 'true' : undefined} className={`w-full rounded-xl px-3 py-3 text-left text-sm ${id === item.id ? 'bg-primary/10 text-foreground' : 'text-muted-foreground hover:bg-secondary'}`}>
+        <span className="block font-medium">{item.name}</span><span className="mt-1 block text-xs">{item.deliveries.length} 项交付任务</span>
+      </button>)}
+    </aside>
+    <div className="min-w-0 space-y-6">
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div><h2 className="text-xl font-semibold text-foreground">定义协作交付</h2><p className="mt-1 text-sm text-muted-foreground">逐项写清谁交付什么、怎样算完成，以及是否需要你确认。</p></div>
+        <button type="button" onClick={onOpenTaskBoard} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
+      </header>
+      <div className="grid gap-4 md:grid-cols-2">
+        <label className="space-y-1 text-sm font-medium">协作名称<input value={name} onChange={(event) => setName(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：产品发布准备" /></label>
+        <label className="space-y-1 text-sm font-medium">最终交付物<input value={finalDeliverable} onChange={(event) => setFinalDeliverable(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：可审核的发布方案" /></label>
+        <label className="space-y-1 text-sm font-medium md:col-span-2">协作目标<textarea value={goal} onChange={(event) => setGoal(event.target.value)} className="min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="描述希望完成的工作和结果" /></label>
+      </div>
+      <div className="space-y-3">
+        <div className="flex items-center justify-between"><h3 className="text-base font-semibold">成员交付任务</h3><button type="button" onClick={() => setDeliveries((current) => [...current, emptyDelivery(agents[0]?.id)])} disabled={agents.length === 0} className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50"><Plus className="h-4 w-4" />添加交付任务</button></div>
+        {agents.length === 0 && <p className="rounded-xl bg-secondary px-4 py-4 text-sm text-muted-foreground">还没有可用助手。先在“我的助手”创建助手或专家。</p>}
+        {deliveries.map((item, index) => <div key={item.id} className="space-y-4 rounded-xl border border-border bg-card p-4">
+          <div className="flex items-center justify-between"><h4 className="font-medium">交付任务 {index + 1}</h4><button type="button" onClick={() => setDeliveries((current) => current.filter((entry) => entry.id !== item.id))} aria-label={`删除交付任务 ${index + 1}`} className="rounded-lg p-2 text-muted-foreground hover:bg-secondary hover:text-foreground"><Trash2 className="h-4 w-4" /></button></div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="space-y-1 text-sm">负责助手<select value={item.agentId} onChange={(event) => update(item.id, { agentId: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="">请选择</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
+            <label className="space-y-1 text-sm">任务名称<input value={item.title} onChange={(event) => update(item.id, { title: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
+            <label className="space-y-1 text-sm md:col-span-2">交付物名称<input value={item.artifactName} onChange={(event) => update(item.id, { artifactName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
+            <label className="space-y-1 text-sm md:col-span-2">完成标准<textarea value={item.criteria[0]?.description ?? ''} onChange={(event) => update(item.id, { criteria: [{ id: item.criteria[0]?.id ?? `criterion-${crypto.randomUUID()}`, check: item.criteria[0]?.check ?? 'human', description: event.target.value }] })} className="min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="明确可检查的结果和证据" /></label>
+            <label className="space-y-1 text-sm">标准类型<select value={item.criteria[0]?.check ?? 'human'} onChange={(event) => update(item.id, { criteria: [{ id: item.criteria[0]?.id ?? `criterion-${crypto.randomUUID()}`, check: event.target.value as 'human' | 'artifact_exists', description: item.criteria[0]?.description ?? '' }], requiresHitl: event.target.value === 'human' ? true : item.requiresHitl })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="human">需要人工判断</option><option value="artifact_exists">检查产物存在</option></select></label>
+            <label className="flex items-center gap-2 self-end rounded-lg bg-secondary px-3 py-2 text-sm"><input type="checkbox" checked={item.requiresHitl} onChange={(event) => update(item.id, { requiresHitl: event.target.checked })} />交付后需要人工确认</label>
+            {item.requiresHitl && <label className="space-y-1 text-sm">审批人<input value={item.approverName ?? ''} onChange={(event) => update(item.id, { approverName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="审批人名称" /></label>}
+            <div className="space-y-1 text-sm"><span>依赖的上游交付</span><div className="flex flex-wrap gap-2">{deliveries.filter((entry) => entry.id !== item.id).map((entry) => <label key={entry.id} className="flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs"><input type="checkbox" checked={item.dependsOn.includes(entry.id)} onChange={(event) => update(item.id, { dependsOn: event.target.checked ? [...item.dependsOn, entry.id] : item.dependsOn.filter((value) => value !== entry.id) })} />{entry.artifactName || entry.title || '未命名交付'}</label>)}</div></div>
+          </div>
+        </div>)}
+      </div>
+      {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+      {notice && <p role="status" className="flex items-center gap-2 text-sm text-primary"><Check className="h-4 w-4" />{notice}</p>}
+      <div className="flex justify-end border-t border-border pt-4"><button type="button" onClick={() => void save()} disabled={busy} className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">{busy ? '正在保存…' : '保存协作草稿'}</button></div>
+    </div>
+  </section>;
+}
