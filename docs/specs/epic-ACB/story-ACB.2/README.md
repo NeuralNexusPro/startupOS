@@ -1,6 +1,6 @@
 # Story ACB.2：构建界面与契约校验
 
-**状态：** Planning  
+**状态：** In Progress（菜单与草稿编辑完成）
 **优先级：** High  
 **负责人：** 待分配  
 **关联 Epic：** [构建 Agent 协作](../README.md)

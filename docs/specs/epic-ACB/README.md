@@ -1,6 +1,6 @@
 # Epic ACB：构建 Agent 协作
 
-**状态：** Planning  
+**状态：** In Progress（草稿构建基础已提交，运行与通知待接入）
 **优先级：** High  
 **基线：** `origin/dev` `7b893d4`（2026-12-09）  
 **负责人：** 待分配
@@ -38,8 +38,8 @@
 
 | Story | 名称 | 核心结果 | 依赖 |
 |---|---|---|---|
-| [ACB.1](story-ACB.1/README.md) | 独立协作作用域与交付契约 | 明确持久化、版本和运行映射；验证两类 Agent | 无 |
-| [ACB.2](story-ACB.2/README.md) | 构建界面与契约校验 | 从菜单选人、定义产物/标准/HITL/交接并发布 | ACB.1 |
+| [ACB.1](story-ACB.1/README.md) | 独立协作作用域与交付契约 | 草稿 JSON 与校验已接入；发布版本和运行映射待做 | 无 |
+| [ACB.2](story-ACB.2/README.md) | 构建界面与契约校验 | 菜单与草稿表单已接入；多标准、通知配置与发布待做 | ACB.1 |
 | [ACB.3](story-ACB.3/README.md) | 运行与交付验收门控 | 复用多 Agent 运行时，按契约判定完成和推进 | ACB.1–2 |
 | [ACB.4](story-ACB.4/README.md) | 通知渠道与投递回执 | 复用感知连接器，增加受控主动通知能力 | ACB.1、ACB.3 |
 | [ACB.5](story-ACB.5/README.md) | 任务看板与恢复 | 产物级查看、HITL、返工、历史恢复 | ACB.3–4 |

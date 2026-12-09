@@ -1,0 +1,17 @@
+# ACB.1 运行作用域接线记录
+
+## 已完成的边界
+
+`agent-collaborations/{id}.json` 保存独立协作草稿，不进入项目目录。`agent-collaboration` Core feature 提供类型、校验和存储；Web API 仅做请求映射；首页入口使用既有 `desktop-layout` 样式与布局。
+
+## 运行时现状
+
+- `collaboration-runtime/facade/session-store.ts` 的 `CreateSessionInput` 必填 `projectId`，自动补 `proj-` 前缀，并把会话持久化到 `data/projects/{projectId}/collaboration-sessions`。
+- `engine/supervisor-dag-manifest.ts` 从 `data/projects/{projectId}/solutions/v*/agents.json` 读取拓扑；Supervisor 与 Workflow 路径均使用该目录。
+- `engine/supervisor-dag.ts` 用同一 `projectId` 派生黑板、Agent 工作目录及项目协作上下文；看板、产物解析和 HITL 也按项目过滤。
+
+因此不能仅给新定义套一个 `projectId` 就宣称运行时接入完成。下一实施阶段需要显式运行作用域（项目或独立协作）、统一的路径解析边界和从协作契约构建拓扑的适配器。既有项目运行路径必须保持兼容。运行状态与交付验收应继续沿用现有账本，不在新 feature 创建第二套执行状态。
+
+## 首个运行接线验收
+
+同一独立协作草稿发布为不可变版本后，创建会话不生成项目实体或项目方案目录；重启后能恢复会话和产物；项目内协作的现有路径与回归测试保持通过。

@@ -1,6 +1,6 @@
 # Story ACB.1：独立协作作用域与交付契约
 
-**状态：** Planning  
+**状态：** In Progress（草稿存储与基础校验完成）
 **优先级：** Critical  
 **负责人：** 待分配  
 **关联 Epic：** [构建 Agent 协作](../README.md)
