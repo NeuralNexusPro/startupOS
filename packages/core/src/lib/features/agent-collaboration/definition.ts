@@ -40,6 +40,13 @@ export function validateAgentCollaboration(
     if (!delivery.title.trim()) add(`${prefix}.title`, '请输入任务名称');
     if (!delivery.artifactName.trim()) add(`${prefix}.artifactName`, '请输入交付物名称');
     if (delivery.criteria.length === 0) add(`${prefix}.criteria`, '请定义完成标准');
+    const criterionIds = new Set<string>();
+    for (const [criterionIndex, criterion] of delivery.criteria.entries()) {
+      if (!ID.test(criterion.id) || criterionIds.has(criterion.id)) {
+        add(`${prefix}.criteria[${criterionIndex}].id`, '完成标准 ID 无效或重复');
+      }
+      criterionIds.add(criterion.id);
+    }
     if (delivery.criteria.some((criterion) => !criterion.description.trim())) add(`${prefix}.criteria`, '完成标准不能为空');
     if (delivery.criteria.some((criterion) => criterion.check === 'human') && !delivery.requiresHitl) {
       add(`${prefix}.requiresHitl`, '定性完成标准必须开启人工确认');
@@ -50,6 +57,9 @@ export function validateAgentCollaboration(
   for (const [index, delivery] of definition.deliveries.entries()) {
     for (const parent of delivery.dependsOn) {
       if (!adjacency.has(parent) || parent === delivery.id) add(`deliveries[${index}].dependsOn`, '依赖的交付任务无效');
+    }
+    if (new Set(delivery.dependsOn).size !== delivery.dependsOn.length) {
+      add(`deliveries[${index}].dependsOn`, '上游交付任务不能重复');
     }
   }
   const visiting = new Set<string>();
@@ -72,6 +82,10 @@ function filePath(root: string, id: string): string {
   if (!ID.test(id)) throw new Error('协作 ID 无效');
   return path.join(directory(root), `${id}.json`);
 }
+function versionPath(root: string, id: string, version: number): string {
+  if (!Number.isSafeInteger(version) || version < 1) throw new Error('协作版本无效');
+  return path.join(directory(root), id, 'versions', `v${version}.json`);
+}
 
 export async function listAgentCollaborations(root = getDataRoot()): Promise<AgentCollaborationDefinition[]> {
   let names: string[];
@@ -92,12 +106,19 @@ export async function getAgentCollaboration(id: string, root = getDataRoot()): P
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
 }
 
+export async function getPublishedAgentCollaboration(
+  id: string, version: number, root = getDataRoot(),
+): Promise<AgentCollaborationDefinition | null> {
+  try { return JSON.parse(await fs.readFile(versionPath(root, id, version), 'utf8')) as AgentCollaborationDefinition; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+}
+
 export async function saveAgentCollaboration(
   input: Omit<AgentCollaborationDefinition, 'id' | 'version' | 'createdAt' | 'updatedAt'> & { id?: string },
   root = getDataRoot(),
-  availableAgentIds = new Set(listUserAgents().map((agent) => agent.id)),
 ): Promise<AgentCollaborationDefinition> {
   inputSchema.parse(input);
+  if (input.status !== 'draft') throw new Error('交付契约只能通过发布操作锁定');
   const id = input.id ?? `collab-${randomUUID()}`;
   const previous = await getAgentCollaboration(id, root);
   if (previous?.status === 'published') throw new Error('已发布协作不可覆盖，请创建新版本');
@@ -106,14 +127,49 @@ export async function saveAgentCollaboration(
     ...input, id, version: previous?.version ?? 1,
     createdAt: previous?.createdAt ?? now, updatedAt: now,
   };
-  if (definition.status === 'published') {
-    const issues = validateAgentCollaboration(definition, availableAgentIds);
-    if (issues.length) throw new Error(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
-  }
   await fs.mkdir(directory(root), { recursive: true });
   const target = filePath(root, id);
   const temporary = `${target}.${randomUUID()}.tmp`;
   await fs.writeFile(temporary, `${JSON.stringify(definition, null, 2)}\n`, { flag: 'wx' });
   await fs.rename(temporary, target);
   return definition;
+}
+
+export async function publishAgentCollaboration(
+  id: string,
+  root = getDataRoot(),
+  availableAgentIds = new Set(listUserAgents().map((agent) => agent.id)),
+): Promise<AgentCollaborationDefinition> {
+  const draft = await getAgentCollaboration(id, root);
+  if (!draft || draft.status !== 'draft') throw new Error('没有可发布的协作草稿');
+  const issues = validateAgentCollaboration(draft, availableAgentIds);
+  if (issues.length) throw new Error(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
+  const published: AgentCollaborationDefinition = { ...draft, status: 'published', updatedAt: new Date().toISOString() };
+  const snapshot = versionPath(root, id, published.version);
+  await fs.mkdir(path.dirname(snapshot), { recursive: true });
+  await fs.writeFile(snapshot, `${JSON.stringify(published, null, 2)}\n`, { flag: 'wx' });
+  const current = filePath(root, id);
+  const temporary = `${current}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(published, null, 2)}\n`, { flag: 'wx' });
+    await fs.rename(temporary, current);
+  } catch (error) {
+    await fs.rm(temporary, { force: true });
+    await fs.rm(snapshot, { force: true });
+    throw error;
+  }
+  return published;
+}
+
+export async function reviseAgentCollaboration(id: string, root = getDataRoot()): Promise<AgentCollaborationDefinition> {
+  const published = await getAgentCollaboration(id, root);
+  if (!published || published.status !== 'published') throw new Error('只能从已发布协作创建新版本');
+  const next: AgentCollaborationDefinition = {
+    ...published, version: published.version + 1, status: 'draft', updatedAt: new Date().toISOString(),
+  };
+  const current = filePath(root, id);
+  const temporary = `${current}.${randomUUID()}.tmp`;
+  await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { flag: 'wx' });
+  await fs.rename(temporary, current);
+  return next;
 }

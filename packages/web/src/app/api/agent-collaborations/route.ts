@@ -1,12 +1,24 @@
 import { NextResponse } from 'next/server';
 
-import { listAgentCollaborations, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import { listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<NextResponse> {
   try { return NextResponse.json({ data: await listAgentCollaborations() }); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '无法读取协作' }, { status: 500 }); }
+}
+
+export async function PATCH(request: Request): Promise<NextResponse> {
+  try {
+    const body = await request.json() as { id?: string; action?: string };
+    if (!body || typeof body.id !== 'string') return NextResponse.json({ error: '协作 ID 无效' }, { status: 400 });
+    if (body.action === 'publish') return NextResponse.json({ data: await publishAgentCollaboration(body.id) });
+    if (body.action === 'revise') return NextResponse.json({ data: await reviseAgentCollaboration(body.id) });
+    return NextResponse.json({ error: '操作无效' }, { status: 400 });
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : '协作操作失败' }, { status: 400 });
+  }
 }
 
 export async function POST(request: Request): Promise<NextResponse> {

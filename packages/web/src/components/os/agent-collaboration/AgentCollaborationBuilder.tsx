@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, Check, Plus, Trash2 } from 'lucide-react';
 
-import type { AgentCollaborationDefinition, CollaborationDelivery } from '@originos/core/lib/features/agent-collaboration';
+import type { AgentCollaborationDefinition, CollaborationDelivery, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
 
 interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
 interface Props { agents: AvailableAgent[]; onOpenTaskBoard: () => void }
@@ -26,6 +26,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const selected = saved.find((item) => item.id === id);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -39,6 +40,10 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
 
   const update = (deliveryId: string, patch: Partial<CollaborationDelivery>): void => {
     setDeliveries((current) => current.map((item) => item.id === deliveryId ? { ...item, ...patch } : item));
+  };
+  const updateCriterion = (delivery: CollaborationDelivery, criterionId: string, patch: Partial<DeliveryCriterion>): void => {
+    const criteria = delivery.criteria.map((criterion) => criterion.id === criterionId ? { ...criterion, ...patch } : criterion);
+    update(delivery.id, { criteria, requiresHitl: criteria.some((criterion) => criterion.check === 'human') || delivery.requiresHitl });
   };
   const select = (item: AgentCollaborationDefinition): void => {
     setId(item.id); setName(item.name); setGoal(item.goal);
@@ -63,6 +68,29 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
     } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败'); }
     finally { setBusy(false); }
   };
+  const changeVersion = async (action: 'publish' | 'revise'): Promise<void> => {
+    if (!id) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      if (action === 'publish') {
+        const saveResponse = await fetch('/api/agent-collaborations', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id, name, goal, finalDeliverable, deliveries }),
+        });
+        const saveResult = await saveResponse.json() as { error?: string };
+        if (!saveResponse.ok) throw new Error(saveResult.error || '保存草稿失败');
+      }
+      const response = await fetch('/api/agent-collaborations', {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, action }),
+      });
+      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string };
+      if (!response.ok || !result.data) throw new Error(result.error || '操作失败');
+      select(result.data);
+      setNotice(action === 'publish' ? `协作契约 v${result.data.version} 已发布` : `已创建 v${result.data.version} 草稿`);
+      await load();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '操作失败'); }
+    finally { setBusy(false); }
+  };
 
   return <section aria-label="构建 Agent 协作" className="grid min-h-[34rem] gap-6 xl:grid-cols-[15rem_minmax(0,1fr)]">
     <aside className="space-y-3 border-b border-border pb-5 xl:border-b-0 xl:border-r xl:pr-5">
@@ -72,7 +100,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
       </div>
       {saved.length === 0 && <p className="text-sm leading-6 text-muted-foreground">先定义交付物，再安排助手协作。</p>}
       {saved.map((item) => <button key={item.id} type="button" onClick={() => select(item)} aria-current={id === item.id ? 'true' : undefined} className={`w-full rounded-xl px-3 py-3 text-left text-sm ${id === item.id ? 'bg-primary/10 text-foreground' : 'text-muted-foreground hover:bg-secondary'}`}>
-        <span className="block font-medium">{item.name}</span><span className="mt-1 block text-xs">{item.deliveries.length} 项交付任务</span>
+        <span className="block font-medium">{item.name}</span><span className="mt-1 block text-xs">v{item.version} · {item.status === 'published' ? '已发布' : '草稿'} · {item.deliveries.length} 项交付任务</span>
       </button>)}
     </aside>
     <div className="min-w-0 space-y-6">
@@ -80,6 +108,8 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
         <div><h2 className="text-xl font-semibold text-foreground">定义协作交付</h2><p className="mt-1 text-sm text-muted-foreground">逐项写清谁交付什么、怎样算完成，以及是否需要你确认。</p></div>
         <button type="button" onClick={onOpenTaskBoard} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
       </header>
+      {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div>}
+      <fieldset disabled={selected?.status === 'published'} className="space-y-6 disabled:opacity-70">
       <div className="grid gap-4 md:grid-cols-2">
         <label className="space-y-1 text-sm font-medium">协作名称<input value={name} onChange={(event) => setName(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：产品发布准备" /></label>
         <label className="space-y-1 text-sm font-medium">最终交付物<input value={finalDeliverable} onChange={(event) => setFinalDeliverable(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：可审核的发布方案" /></label>
@@ -94,8 +124,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
             <label className="space-y-1 text-sm">负责助手<select value={item.agentId} onChange={(event) => update(item.id, { agentId: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="">请选择</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
             <label className="space-y-1 text-sm">任务名称<input value={item.title} onChange={(event) => update(item.id, { title: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
             <label className="space-y-1 text-sm md:col-span-2">交付物名称<input value={item.artifactName} onChange={(event) => update(item.id, { artifactName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
-            <label className="space-y-1 text-sm md:col-span-2">完成标准<textarea value={item.criteria[0]?.description ?? ''} onChange={(event) => update(item.id, { criteria: [{ id: item.criteria[0]?.id ?? `criterion-${crypto.randomUUID()}`, check: item.criteria[0]?.check ?? 'human', description: event.target.value }] })} className="min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="明确可检查的结果和证据" /></label>
-            <label className="space-y-1 text-sm">标准类型<select value={item.criteria[0]?.check ?? 'human'} onChange={(event) => update(item.id, { criteria: [{ id: item.criteria[0]?.id ?? `criterion-${crypto.randomUUID()}`, check: event.target.value as 'human' | 'artifact_exists', description: item.criteria[0]?.description ?? '' }], requiresHitl: event.target.value === 'human' ? true : item.requiresHitl })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="human">需要人工判断</option><option value="artifact_exists">检查产物存在</option></select></label>
+            <div className="space-y-3 md:col-span-2"><div className="flex items-center justify-between"><span className="text-sm">完成标准</span><button type="button" onClick={() => update(item.id, { criteria: [...item.criteria, { id: `criterion-${crypto.randomUUID()}`, description: '', check: 'artifact_exists' }] })} className="text-sm font-medium text-primary">添加标准</button></div>{item.criteria.map((criterion, criterionIndex) => <div key={criterion.id} className="grid gap-2 rounded-lg bg-secondary/60 p-3 md:grid-cols-[minmax(0,1fr)_12rem_auto]"><label className="space-y-1 text-sm">标准 {criterionIndex + 1}<textarea value={criterion.description} onChange={(event) => updateCriterion(item, criterion.id, { description: event.target.value })} className="min-h-16 w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="明确可检查的结果和证据" /></label><label className="space-y-1 text-sm">类型<select value={criterion.check} onChange={(event) => updateCriterion(item, criterion.id, { check: event.target.value as DeliveryCriterion['check'] })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="human">需要人工判断</option><option value="artifact_exists">检查产物存在</option></select></label><button type="button" onClick={() => update(item.id, { criteria: item.criteria.filter((entry) => entry.id !== criterion.id) })} aria-label={`删除标准 ${criterionIndex + 1}`} className="self-end rounded-lg p-2 text-muted-foreground hover:bg-secondary hover:text-foreground"><Trash2 className="h-4 w-4" /></button></div>)}</div>
             <label className="flex items-center gap-2 self-end rounded-lg bg-secondary px-3 py-2 text-sm"><input type="checkbox" checked={item.requiresHitl} onChange={(event) => update(item.id, { requiresHitl: event.target.checked })} />交付后需要人工确认</label>
             {item.requiresHitl && <label className="space-y-1 text-sm">审批人<input value={item.approverName ?? ''} onChange={(event) => update(item.id, { approverName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="审批人名称" /></label>}
             <div className="space-y-1 text-sm"><span>依赖的上游交付</span><div className="flex flex-wrap gap-2">{deliveries.filter((entry) => entry.id !== item.id).map((entry) => <label key={entry.id} className="flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs"><input type="checkbox" checked={item.dependsOn.includes(entry.id)} onChange={(event) => update(item.id, { dependsOn: event.target.checked ? [...item.dependsOn, entry.id] : item.dependsOn.filter((value) => value !== entry.id) })} />{entry.artifactName || entry.title || '未命名交付'}</label>)}</div></div>
@@ -104,7 +133,8 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
       </div>
       {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
       {notice && <p role="status" className="flex items-center gap-2 text-sm text-primary"><Check className="h-4 w-4" />{notice}</p>}
-      <div className="flex justify-end border-t border-border pt-4"><button type="button" onClick={() => void save()} disabled={busy} className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">{busy ? '正在保存…' : '保存协作草稿'}</button></div>
+      <div className="flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => void save()} disabled={busy} className="rounded-lg border border-border px-5 py-2 text-sm font-medium disabled:opacity-50">{busy ? '正在保存…' : '保存草稿'}</button>{id && <button type="button" onClick={() => void changeVersion('publish')} disabled={busy} className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">发布交付契约</button>}</div>
+      </fieldset>
     </div>
   </section>;
 }
