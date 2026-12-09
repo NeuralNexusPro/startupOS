@@ -11,6 +11,7 @@ const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
 const criterionSchema = z.object({ id: z.string(), description: z.string(), check: z.enum(['artifact_exists', 'human']) });
 const deliverySchema = z.object({
   id: z.string(), agentId: z.string(), title: z.string(), artifactName: z.string(),
+  artifactPath: z.string().optional(), externalInputs: z.array(z.string()).optional(),
   criteria: z.array(criterionSchema), dependsOn: z.array(z.string()),
   requiresHitl: z.boolean(), approverName: z.string().optional(),
   notificationConnectorIds: z.array(z.string()),
@@ -32,6 +33,7 @@ export function validateAgentCollaboration(
   if (!definition.finalDeliverable.trim()) add('finalDeliverable', '请输入最终交付物');
   if (definition.deliveries.length < 2) add('deliveries', '至少选择两个交付任务');
   const ids = new Set<string>();
+  const artifactPaths = new Set<string>();
   for (const [index, delivery] of definition.deliveries.entries()) {
     const prefix = `deliveries[${index}]`;
     if (!ID.test(delivery.id) || ids.has(delivery.id)) add(`${prefix}.id`, '交付任务 ID 无效或重复');
@@ -39,7 +41,23 @@ export function validateAgentCollaboration(
     if (!availableAgentIds.has(delivery.agentId)) add(`${prefix}.agentId`, '所选 Agent 不存在');
     if (!delivery.title.trim()) add(`${prefix}.title`, '请输入任务名称');
     if (!delivery.artifactName.trim()) add(`${prefix}.artifactName`, '请输入交付物名称');
+    if (delivery.dependsOn.length === 0 && !(delivery.externalInputs ?? []).some((input) => input.trim())) {
+      add(`${prefix}.externalInputs`, '起始任务需要定义外部输入');
+    }
+    if ((delivery.externalInputs ?? []).some((input) => !input.trim())) add(`${prefix}.externalInputs`, '外部输入不能为空');
     if (delivery.criteria.length === 0) add(`${prefix}.criteria`, '请定义完成标准');
+    if (delivery.criteria.some((criterion) => criterion.check === 'artifact_exists')) {
+      const artifactPath = delivery.artifactPath?.trim() ?? '';
+      const segments = artifactPath.split('/');
+      if (!artifactPath || artifactPath.includes('\\') || path.isAbsolute(artifactPath) || artifactPath.includes(':')
+        || segments.some((segment) => segment === '..' || segment === '.' || !segment)) {
+        add(`${prefix}.artifactPath`, '自动检查需要安全的产物相对路径');
+      } else {
+        const key = artifactPath.toLocaleLowerCase();
+        if (artifactPaths.has(key)) add(`${prefix}.artifactPath`, '产物路径不能与其他交付任务重复');
+        artifactPaths.add(key);
+      }
+    }
     const criterionIds = new Set<string>();
     for (const [criterionIndex, criterion] of delivery.criteria.entries()) {
       if (!ID.test(criterion.id) || criterionIds.has(criterion.id)) {
@@ -83,6 +101,7 @@ function filePath(root: string, id: string): string {
   return path.join(directory(root), `${id}.json`);
 }
 function versionPath(root: string, id: string, version: number): string {
+  if (!ID.test(id)) throw new Error('协作 ID 无效');
   if (!Number.isSafeInteger(version) || version < 1) throw new Error('协作版本无效');
   return path.join(directory(root), id, 'versions', `v${version}.json`);
 }

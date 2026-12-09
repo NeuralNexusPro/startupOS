@@ -9,6 +9,10 @@ export interface CollaborationDelivery {
   agentId: string;
   title: string;
   artifactName: string;
+  /** Relative to this collaboration run's artifact directory. */
+  artifactPath?: string;
+  /** Inputs supplied by the user rather than an upstream delivery. */
+  externalInputs?: string[];
   criteria: DeliveryCriterion[];
   dependsOn: string[];
   requiresHitl: boolean;

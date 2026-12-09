@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
+import { buildAgentCollaborationExecutionPlan } from '../execution-plan';
 import type { AgentCollaborationDefinition } from '../types';
 
 const roots: string[] = [];
@@ -13,8 +14,8 @@ function definition(): AgentCollaborationDefinition {
   return {
     id: 'collab-one', name: '发布准备', goal: '准备发布', finalDeliverable: '发布方案',
     deliveries: [
-      { id: 'research', agentId: 'agent-a', title: '研究', artifactName: '调研报告', criteria: [{ id: 'c1', check: 'human', description: '结论可追溯' }], dependsOn: [], requiresHitl: true, approverName: '用户', notificationConnectorIds: [] },
-      { id: 'plan', agentId: 'agent-b', title: '规划', artifactName: '发布方案', criteria: [{ id: 'c2', check: 'artifact_exists', description: '方案文件存在' }], dependsOn: ['research'], requiresHitl: false, notificationConnectorIds: [] },
+      { id: 'research', agentId: 'agent-a', title: '研究', artifactName: '调研报告', externalInputs: ['用户提供的需求'], criteria: [{ id: 'c1', check: 'human', description: '结论可追溯' }], dependsOn: [], requiresHitl: true, approverName: '用户', notificationConnectorIds: [] },
+      { id: 'plan', agentId: 'agent-b', title: '规划', artifactName: '发布方案', artifactPath: 'plans/release.md', criteria: [{ id: 'c2', check: 'artifact_exists', description: '方案文件存在' }], dependsOn: ['research'], requiresHitl: false, notificationConnectorIds: [] },
     ], version: 1, status: 'draft', createdAt: '', updatedAt: '',
   };
 }
@@ -27,6 +28,19 @@ describe('agent collaboration definition', () => {
     const issues = validateAgentCollaboration(value, new Set(['agent-a', 'agent-b']));
     expect(issues.map((issue) => issue.path)).toContain('deliveries[0].requiresHitl');
     expect(issues).toContainEqual({ path: 'deliveries', message: '交付依赖不能形成循环' });
+  });
+
+  it('requires a source for entry work and a safe path for file checks', () => {
+    const value = definition();
+    value.deliveries[0]!.externalInputs = [];
+    value.deliveries[1]!.artifactPath = '../secret.md';
+    const issues = validateAgentCollaboration(value, new Set(['agent-a', 'agent-b']));
+    expect(issues.map((issue) => issue.path)).toContain('deliveries[0].externalInputs');
+    expect(issues.map((issue) => issue.path)).toContain('deliveries[1].artifactPath');
+  });
+
+  it('rejects invalid published snapshot identifiers', async () => {
+    await expect(getPublishedAgentCollaboration('../escape', 1, root())).rejects.toThrow('协作 ID 无效');
   });
 
   it('persists a valid collaboration independently of project data', async () => {
@@ -59,5 +73,15 @@ describe('agent collaboration definition', () => {
     expect((await getPublishedAgentCollaboration('collab-one', 1, dataRoot))?.name).toBe('发布准备');
     expect((await getAgentCollaboration('collab-one', dataRoot))?.name).toBe('第二版');
     await expect(saveAgentCollaboration({ ...definition(), status: 'published' }, dataRoot)).rejects.toThrow('只能通过发布');
+  });
+
+  it('resolves delivery order from the published snapshot and rejects unsupported agents', () => {
+    const value = { ...definition(), status: 'published' as const };
+    const agents = [{ id: 'agent-a', agentType: 'role-agent' as const }, { id: 'agent-b', agentType: 'assistant' as const }];
+    const plan = buildAgentCollaborationExecutionPlan(value, agents);
+    expect(plan.levels.map((level) => level.map((step) => step.deliveryId))).toEqual([['research'], ['plan']]);
+    expect(plan.levels[1]?.[0]?.artifactPath).toBe('plans/release.md');
+    expect(() => buildAgentCollaborationExecutionPlan(value, [{ ...agents[0]!, agentType: 'unknown' }, agents[1]!]))
+      .toThrow('Agent 类型不可运行');
   });
 });

@@ -1,0 +1,72 @@
+import type { UserAgent } from '../user-registry';
+import type { AgentCollaborationDefinition, CollaborationDelivery } from './types';
+import { validateAgentCollaboration } from './definition';
+
+export interface CollaborationPlanStep {
+  readonly deliveryId: string;
+  readonly agentId: string;
+  readonly agentType: 'assistant' | 'role-agent';
+  readonly title: string;
+  readonly artifactName: string;
+  readonly artifactPath?: string;
+  readonly externalInputs: readonly string[];
+  readonly dependsOn: readonly string[];
+  readonly criteria: CollaborationDelivery['criteria'];
+  readonly requiresHitl: boolean;
+  readonly approverName?: string;
+  readonly notificationConnectorIds: readonly string[];
+}
+
+export interface AgentCollaborationExecutionPlan {
+  readonly definitionId: string;
+  readonly definitionVersion: number;
+  readonly goal: string;
+  readonly finalDeliverable: string;
+  readonly levels: readonly (readonly CollaborationPlanStep[])[];
+}
+
+/** Resolve a published delivery contract without creating a project or starting agents. */
+export function buildAgentCollaborationExecutionPlan(
+  definition: AgentCollaborationDefinition,
+  availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[],
+): AgentCollaborationExecutionPlan {
+  if (definition.status !== 'published') throw new Error('只能从已发布的交付契约启动协作');
+  const agentById = new Map(availableAgents.map((agent) => [agent.id, agent]));
+  const issues = validateAgentCollaboration(definition, new Set(agentById.keys()));
+  if (issues.length > 0) throw new Error(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
+  const invalidAgent = definition.deliveries.find((delivery) => {
+    const type = agentById.get(delivery.agentId)?.agentType;
+    return type !== 'assistant' && type !== 'role-agent';
+  });
+  if (invalidAgent) throw new Error(`交付任务 ${invalidAgent.title} 的 Agent 类型不可运行`);
+
+  const remaining = new Map(definition.deliveries.map((delivery) => [delivery.id, delivery]));
+  const completed = new Set<string>();
+  const levels: CollaborationPlanStep[][] = [];
+  while (remaining.size > 0) {
+    const ready = [...remaining.values()].filter((delivery) => delivery.dependsOn.every((id) => completed.has(id)));
+    if (ready.length === 0) throw new Error('交付依赖不能形成循环');
+    levels.push(ready.map((delivery) => ({
+      deliveryId: delivery.id,
+      agentId: delivery.agentId,
+      agentType: agentById.get(delivery.agentId)!.agentType as 'assistant' | 'role-agent',
+      title: delivery.title,
+      artifactName: delivery.artifactName,
+      artifactPath: delivery.artifactPath?.trim() || undefined,
+      externalInputs: delivery.externalInputs ?? [],
+      dependsOn: delivery.dependsOn,
+      criteria: delivery.criteria,
+      requiresHitl: delivery.requiresHitl,
+      approverName: delivery.approverName,
+      notificationConnectorIds: delivery.notificationConnectorIds,
+    })));
+    for (const delivery of ready) { remaining.delete(delivery.id); completed.add(delivery.id); }
+  }
+  return {
+    definitionId: definition.id,
+    definitionVersion: definition.version,
+    goal: definition.goal,
+    finalDeliverable: definition.finalDeliverable,
+    levels,
+  };
+}
