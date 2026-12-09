@@ -11,8 +11,30 @@ import useDockStore from '@/store/dockStore';
 import { IPC_CHANNELS } from '@originos/core/lib/integrations/electron';
 import type { DockApp } from '@originos/core/types';
 
-const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'project', 'solution', 'skill']);
+export const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'project', 'solution', 'skill']);
 const DOCK_AGENT_ENTRY_TYPES = new Set(['role-agent', 'agent', 'assistant', 'unknown']);
+
+export function resolveNativeWindowType(entryType: string | undefined, windowId: string): string {
+  if (entryType === 'skill') {
+    return 'skill';
+  }
+  if (windowId.includes('interview')) {
+    return 'interview';
+  }
+  if (
+    entryType === 'role-agent'
+    || entryType === 'agent'
+    || entryType === 'collaboration'
+    || entryType === 'solution'
+    || entryType === 'project-workspace'
+    || entryType === 'sandbox'
+    || entryType === 'sense-center'
+    || entryType === 'supervisor-task-board'
+  ) {
+    return entryType;
+  }
+  return 'workspace';
+}
 
 export class AppWindowManager {
   private static instance: AppWindowManager | null = null;
@@ -66,29 +88,7 @@ export class AppWindowManager {
       const entryType = metadata?.['entryType'] as string | undefined;
       const props = (config.content as ComponentContent).props ?? {};
 
-      // Derive windowType from entryType and window id pattern
-      let windowType: string;
-      if (entryType === 'skill') {
-        windowType = 'skill';
-      } else if (windowId.includes('interview')) {
-        windowType = 'interview';
-      } else if (entryType === 'role-agent' || entryType === 'agent') {
-        windowType = entryType;
-      } else if (entryType === 'collaboration') {
-        windowType = 'collaboration';
-      } else if (entryType === 'solution') {
-        windowType = 'solution';
-      } else if (entryType === 'project-workspace') {
-        windowType = 'project-workspace';
-      } else if (entryType === 'sandbox') {
-        windowType = 'sandbox';
-      } else if (entryType === 'sense-center') {
-        windowType = 'sense-center';
-      } else if (entryType === 'supervisor-task-board') {
-        windowType = 'supervisor-task-board';
-      } else {
-        windowType = 'workspace';
-      }
+      const windowType = resolveNativeWindowType(entryType, windowId);
 
       // Serialize only primitive props (skip functions and React components)
       const query: Record<string, string> = { windowType, title: config.title };

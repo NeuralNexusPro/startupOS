@@ -283,6 +283,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         const entryTypeMap: Record<string, EntryType> = {
           'role-agent': 'role-agent',
           'assistant': 'agent',
+          'agent': 'agent',
+          'unknown': 'agent',
           'project': 'project',
           'skill': 'skill',
         };
@@ -503,7 +505,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         projectId: `agent-${agentId}`,
         projectName: displayName,
         basePath: `data/agents/${agentId}`,
-        entryType: resolvedAgentType as 'agent' | 'role-agent',
+        entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
         entryId: agentId,
       },
       {
@@ -565,7 +567,15 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       </div>
     ) : null;
 
-  if (resolvedAgentType !== 'role-agent' && !agent) {
+  const isLauncherBackedAgent =
+    resolvedAgentType === 'role-agent'
+    || resolvedAgentType === 'assistant'
+    || resolvedAgentType === 'agent'
+    || resolvedAgentType === 'unknown'
+    || resolvedAgentType === 'project'
+    || resolvedAgentType === 'skill';
+
+  if (!isLauncherBackedAgent && !agent) {
     return (
       <div className="flex items-center justify-center h-full text-gray-500">
         Agent not found
@@ -577,7 +587,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     <div className="flex flex-col h-full text-gray-800 dark:text-gray-200">
       <div className="native-drag-region p-4 border-b border-white/20 dark:border-white/10">
         <div className="flex items-center gap-3">
-          <span className="text-3xl">{agent?.icon || '🎭'}</span>
+          <span className="text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
           <div className="flex-1">
             <div className="flex items-center gap-2">
               <h2 className="font-semibold text-lg text-gray-900 dark:text-white">
