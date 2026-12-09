@@ -30,6 +30,8 @@ import {
   Sun,
   TableProperties,
   Wand2,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 
 import { WelcomeSection } from './welcome-section';
@@ -53,6 +55,7 @@ import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
 import { usePerceptionStore } from '@/store/perceptionStore';
+import { useSpotlightStore } from '@/store/spotlightStore';
 import { useThemeStore } from '@/store/themeStore';
 
 // ============================================================================
@@ -64,16 +67,19 @@ function TopMenuBar({
   onOpenSenseCenter,
   onOpenSettings,
   isSidebarCollapsed,
+  isMacElectron,
 }: {
   onOpenGuide: () => void;
   onOpenSenseCenter: () => void;
   onOpenSettings: () => void;
   isSidebarCollapsed: boolean;
+  isMacElectron: boolean;
 }) {
   // Keep the server render and the first client render identical. Reading the
   // wall clock in the state initializer can cross a minute boundary during
   // hydration and make React replace the whole desktop document.
   const [currentTime, setCurrentTime] = React.useState<Date | null>(null);
+  const [isOnline, setIsOnline] = React.useState<boolean>(true);
   const connectors = usePerceptionStore((state) => state.connectors);
   const health = usePerceptionStore((state) => state.health);
   const eventTraces = usePerceptionStore((state) => state.eventTraces);
@@ -83,6 +89,7 @@ function TopMenuBar({
   const theme = useThemeStore((state) => state.theme);
   const initializeTheme = useThemeStore((state) => state.initialize);
   const toggleTheme = useThemeStore((state) => state.toggleTheme);
+  const openSpotlight = useSpotlightStore((state) => state.open);
 
   React.useEffect(() => {
     setCurrentTime(new Date());
@@ -90,12 +97,23 @@ function TopMenuBar({
     return () => clearInterval(timer);
   }, []);
 
+  React.useEffect(() => {
+    const syncNetworkStatus = () => setIsOnline(navigator.onLine);
+    syncNetworkStatus();
+    window.addEventListener('online', syncNetworkStatus);
+    window.addEventListener('offline', syncNetworkStatus);
+    return () => {
+      window.removeEventListener('online', syncNetworkStatus);
+      window.removeEventListener('offline', syncNetworkStatus);
+    };
+  }, []);
+
   React.useEffect(() => { void loadPerception(); }, [loadPerception]);
   React.useEffect(() => { initializeTheme(); }, [initializeTheme]);
 
   return (
     <>
-    <div className={`fixed top-0 right-0 z-40 flex h-14 items-center justify-between border-b border-border bg-background/95 px-5 backdrop-blur-xl transition-[left] duration-200 ${isSidebarCollapsed ? 'left-0 lg:left-20' : 'left-0 lg:left-64'}`}>
+    <div className={`native-drag-region fixed top-0 right-0 z-40 flex h-14 items-center justify-between border-b border-border bg-background/95 px-5 backdrop-blur-xl transition-[left] duration-200 ${isMacElectron ? 'pl-20 lg:pl-5' : ''} ${isSidebarCollapsed ? 'left-0 lg:left-20' : 'left-0 lg:left-64'}`}>
       {/* Left side */}
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2" aria-label="OriginOS">
@@ -109,19 +127,23 @@ function TopMenuBar({
       </div>
 
       {/* Right side */}
-      <div className="flex items-center gap-4">
-        <div className="hidden items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm md:flex">
+      <div className="native-no-drag flex items-center gap-4">
+        <button
+          type="button"
+          onClick={openSpotlight}
+          title={isMacElectron ? '打开 Spotlight (⌘K)' : '打开 Spotlight (Ctrl+K)'}
+          className="hidden cursor-pointer items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-secondary/70 hover:text-foreground md:flex"
+        >
           <Search className="h-3.5 w-3.5" />
           Spotlight
-        </div>
+        </button>
         {/* Network status */}
-        <div className="topbar-status-icon" title="离线">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <path d="M1 1 L15 15" />
-            <path d="M2 4 L6 8" />
-            <path d="M6 7 L10 11" />
-            <path d="M10 10 L14 14" />
-          </svg>
+        <div
+          className={`topbar-status-icon ${isOnline ? 'text-muted-foreground' : 'text-amber-500'}`}
+          title={isOnline ? '网络已连接' : '网络已离线'}
+          aria-label={isOnline ? '网络已连接' : '网络已离线'}
+        >
+          {isOnline ? <Wifi className="h-4 w-4" /> : <WifiOff className="h-4 w-4" />}
         </div>
 
         {/* Time */}
@@ -163,12 +185,14 @@ type HomeSection = 'projects' | 'apps' | 'agents' | 'skills' | 'memory' | 'task-
 function HomeSidebar({
   activeSection,
   isCollapsed,
+  isMacElectron,
   onCreateProject,
   onNavigate,
   onToggle,
 }: {
   activeSection: HomeSection;
   isCollapsed: boolean;
+  isMacElectron: boolean;
   onCreateProject: () => void;
   onNavigate: (section: HomeSection) => void;
   onToggle: () => void;
@@ -182,20 +206,23 @@ function HomeSidebar({
   ];
 
   return (
-    <aside className={`fixed inset-y-0 left-0 z-50 hidden flex-col border-r border-border bg-secondary/45 px-3 py-4 text-foreground transition-[width] duration-200 lg:flex ${isCollapsed ? 'w-20' : 'w-64'}`}>
-      <div className="mb-8 flex h-9 items-center gap-3 px-2">
+    <aside className={`fixed inset-y-0 left-0 z-50 hidden flex-col overflow-hidden border-r border-border bg-secondary/45 px-3 pb-4 text-foreground transition-[width] duration-200 lg:flex ${isMacElectron ? 'pt-12' : 'pt-4'} ${isCollapsed ? 'w-20' : 'w-64'}`}>
+      {isMacElectron && (
+        <div className="native-drag-region absolute inset-x-0 top-0 h-11" aria-hidden="true" />
+      )}
+      <div className="native-drag-region mb-8 flex h-9 items-center gap-3 overflow-hidden whitespace-nowrap px-2">
         <div className="originos-mark h-9 w-9 shrink-0" aria-hidden="true"><img src={originosIcon.src} alt="" /></div>
-        {!isCollapsed && <span className="originos-wordmark text-base">OriginOS</span>}
+        {!isCollapsed && <span className="originos-wordmark whitespace-nowrap text-base">OriginOS</span>}
       </div>
 
       <button
         type="button"
         onClick={onCreateProject}
-        className={`brand-gradient mb-6 flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-[filter,transform] hover:-translate-y-px ${isCollapsed ? 'px-0' : ''}`}
+        className={`brand-gradient mb-6 flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap rounded-lg px-3 py-2.5 text-sm font-medium transition-[filter,transform] hover:-translate-y-px ${isCollapsed ? 'px-0' : ''}`}
         title="创建项目"
       >
         <PlusCircle className="h-4 w-4 shrink-0" />
-        {!isCollapsed && <span>新建项目</span>}
+        {!isCollapsed && <span className="whitespace-nowrap">新建项目</span>}
       </button>
 
       <nav className="space-y-1" aria-label="首页导航">
@@ -209,47 +236,47 @@ function HomeSidebar({
               onClick={() => onNavigate(item.id)}
               aria-current={active ? 'page' : undefined}
               title={isCollapsed ? item.label : undefined}
-              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${active ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
+              className={`flex w-full items-center gap-3 overflow-hidden whitespace-nowrap rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${active ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              {!isCollapsed && <span>{item.label}</span>}
+              {!isCollapsed && <span className="whitespace-nowrap">{item.label}</span>}
             </button>
           );
         })}
       </nav>
 
       <div className="mt-6 border-t border-border pt-4">
-        {!isCollapsed && <p className="mb-2 px-3 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">系统</p>}
+        {!isCollapsed && <p className="mb-2 overflow-hidden whitespace-nowrap px-3 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">系统</p>}
         <div className="space-y-1">
           <button
             type="button"
             onClick={() => onNavigate('task-board')}
             aria-current={activeSection === 'task-board' ? 'page' : undefined}
             title={isCollapsed ? '任务看板' : undefined}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'task-board' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
+            className={`flex w-full items-center gap-3 overflow-hidden whitespace-nowrap rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'task-board' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
           >
             <TableProperties className="h-4 w-4 shrink-0" />
-            {!isCollapsed && <span>任务看板</span>}
+            {!isCollapsed && <span className="whitespace-nowrap">任务看板</span>}
           </button>
           <button
             type="button"
             onClick={() => onNavigate('sense-center')}
             aria-current={activeSection === 'sense-center' ? 'page' : undefined}
             title={isCollapsed ? '感知与连接' : undefined}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'sense-center' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
+            className={`flex w-full items-center gap-3 overflow-hidden whitespace-nowrap rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'sense-center' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
           >
             <Radio className="h-4 w-4 shrink-0" />
-            {!isCollapsed && <span>感知与连接</span>}
+            {!isCollapsed && <span className="whitespace-nowrap">感知与连接</span>}
           </button>
           <button
             type="button"
             onClick={() => onNavigate('automation')}
             aria-current={activeSection === 'automation' ? 'page' : undefined}
             title={isCollapsed ? '自动化' : undefined}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'automation' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
+            className={`flex w-full items-center gap-3 overflow-hidden whitespace-nowrap rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${isCollapsed ? 'justify-center px-0' : ''} ${activeSection === 'automation' ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'}`}
           >
             <CalendarClock className="h-4 w-4 shrink-0" />
-            {!isCollapsed && <span>自动化</span>}
+            {!isCollapsed && <span className="whitespace-nowrap">自动化</span>}
           </button>
         </div>
       </div>
@@ -258,11 +285,11 @@ function HomeSidebar({
         <button
           type="button"
           onClick={onToggle}
-          className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-card hover:text-foreground ${isCollapsed ? 'justify-center px-0' : ''}`}
+          className={`flex w-full items-center gap-3 overflow-hidden whitespace-nowrap rounded-xl px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-card hover:text-foreground ${isCollapsed ? 'justify-center px-0' : ''}`}
           title={isCollapsed ? '展开导航' : '收起导航'}
         >
-          {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-          {!isCollapsed && <span>收起导航</span>}
+          {isCollapsed ? <ChevronRight className="h-4 w-4 shrink-0" /> : <ChevronLeft className="h-4 w-4 shrink-0" />}
+          {!isCollapsed && <span className="whitespace-nowrap">收起导航</span>}
         </button>
       </div>
     </aside>
@@ -332,6 +359,7 @@ export function DesktopLayout(input: {
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<HomeSection>('projects');
+  const isMacElectron = isElectronEnv && typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
 
   const navigateToSection = React.useCallback((section: HomeSection) => {
     setActiveSection(section);
@@ -377,6 +405,7 @@ export function DesktopLayout(input: {
       <HomeSidebar
         activeSection={activeSection}
         isCollapsed={isSidebarCollapsed}
+        isMacElectron={isMacElectron}
         onCreateProject={() => void handleCreateProject()}
         onNavigate={navigateToSection}
         onToggle={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
@@ -387,12 +416,13 @@ export function DesktopLayout(input: {
         onOpenSenseCenter={() => setActiveSection('sense-center')}
         onOpenSettings={() => setShowSettings(true)}
         isSidebarCollapsed={isSidebarCollapsed}
+        isMacElectron={isMacElectron}
       />
 
       {/* Main Content - a calm, navigable work surface */}
-      <div data-tour="main-content" className={`absolute inset-0 px-4 pb-24 pt-16 transition-[padding] duration-200 md:px-8 lg:pr-10 ${isSidebarCollapsed ? 'lg:pl-28' : 'lg:pl-72'} ${isElectronEnv ? 'pt-16' : 'pt-16'}`}>
+      <div data-tour="main-content" className={`absolute inset-0 pt-14 transition-[padding] duration-200 ${isSidebarCollapsed ? 'lg:pl-20' : 'lg:pl-64'}`}>
         <div className="h-full overflow-y-auto">
-          <div className="w-full py-6">
+          <div className={`w-full px-4 pt-6 md:px-8 lg:px-8 ${isElectronEnv ? 'pb-10' : 'pb-24'}`}>
             <section id={`home-${activeSection}`} data-tour="desktop-overview" className="mb-6">
               <div>
                 <h1 className="text-3xl font-semibold tracking-tight text-foreground md:text-4xl">{sectionCopy[activeSection].title}</h1>

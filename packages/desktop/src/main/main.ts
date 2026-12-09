@@ -362,9 +362,10 @@ function createWindow(): BrowserWindow {
     title: 'OriginOS CE',
     backgroundColor: process.platform === 'darwin' ? '#00000000' : '#e7edf3',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 16 } : undefined,
     vibrancy: process.platform === 'darwin' ? 'under-window' : undefined,
     visualEffectState: process.platform === 'darwin' ? 'active' : undefined,
-    hasShadow: false,
+    hasShadow: true,
     webPreferences: {
       preload: resolvePreloadPath(),
       contextIsolation: true,
