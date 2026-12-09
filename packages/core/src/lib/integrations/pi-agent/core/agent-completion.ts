@@ -131,6 +131,22 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 		return;
 	}
 
+	const lastToolTrace = ctx.completionToolTrace[ctx.completionToolTrace.length - 1];
+	if (lastToolTrace?.startsWith("ask_user_question: succeeded")) {
+		ctx.pendingPromiseStop = false;
+		ctx.eventEmitter.emit({
+			type: "completion_accepted",
+			message: candidate.message,
+			content: candidate.text,
+		} as unknown as AgentEvent);
+		if (ctx.deferredAgentEndEvent) {
+			const deferred = ctx.deferredAgentEndEvent;
+			ctx.deferredAgentEndEvent = null;
+			ctx.emitUiEvent(deferred);
+		}
+		return;
+	}
+
 	let decision: SemanticCompletionDecision | null = null;
 	let lastFailure: CompletionJudgeAttemptError | null = null;
 	try {

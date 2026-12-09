@@ -778,11 +778,20 @@ export class AgentSessionService {
                   'tool_running',
                   typeof event['toolName'] === 'string' ? event['toolName'] : undefined
                 );
-                sendToRenderer('tool_start', { toolName: event['toolName'] });
+                sendToRenderer('tool_start', {
+                  toolCallId: event['toolCallId'],
+                  toolName: event['toolName'],
+                  args: event['args'],
+                });
                 break;
               case 'tool_execution_end':
                 processHealthMonitor.setAgentActivity(request.sessionId, 'model_wait');
-                sendToRenderer('tool_end', { toolName: event['toolName'] });
+                sendToRenderer('tool_end', {
+                  toolCallId: event['toolCallId'],
+                  toolName: event['toolName'],
+                  result: event['result'],
+                  isError: event['isError'],
+                });
                 // 检测 write_file 写入解决方案文件，主动通知前端刷新
                 if (event['toolName'] === 'write_file') {
                   const result = event['result'] as Record<string, unknown> | undefined;
