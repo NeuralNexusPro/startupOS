@@ -92,6 +92,8 @@ export class OriginOSAgent {
 	private projectContext: ProjectContext;
 	private eventEmitter = new EventEmitter<AgentEvent>();
 	private isDestroyed = false;
+	private activeOperationCount = 0;
+	private lastOperationFinishedAt = 0;
 	private healthMonitor: HealthMonitor;
 	private config?: OriginOSAgentConfig;
 	private loggedStreamContent = "";
@@ -1022,6 +1024,7 @@ export class OriginOSAgent {
 
 		const t0 = Date.now();
 		const completionPolicy = options.completionPolicy ?? "chat_guard";
+		this.activeOperationCount += 1;
 		try {
 			this.resetCompletionGuard(getPromptText(message));
 			const messages = Array.isArray(message) ? message : [message];
@@ -1070,6 +1073,8 @@ export class OriginOSAgent {
 			);
 			throw agentError;
 		} finally {
+			this.activeOperationCount -= 1;
+			this.lastOperationFinishedAt = Date.now();
 			this.activeCompletionPolicy = "chat_guard";
 		}
 	}
@@ -1091,6 +1096,7 @@ export class OriginOSAgent {
 		this.resetCompletionGuard(getMessageText(latestUserRequest));
 		const completionPolicy = options.completionPolicy ?? "chat_guard";
 		this.activeCompletionPolicy = completionPolicy;
+		this.activeOperationCount += 1;
 		try {
 			if (completionPolicy === "task_runtime") {
 				await this.agent.continue();
@@ -1103,8 +1109,18 @@ export class OriginOSAgent {
 			}
 			await this.runWithCompletionGuard(() => this.agent!.continue());
 		} finally {
+			this.activeOperationCount -= 1;
+			this.lastOperationFinishedAt = Date.now();
 			this.activeCompletionPolicy = "chat_guard";
 		}
+	}
+
+	isBusy(): boolean {
+		return this.activeOperationCount > 0;
+	}
+
+	getLastOperationFinishedAt(): number {
+		return this.lastOperationFinishedAt;
 	}
 
 	/**

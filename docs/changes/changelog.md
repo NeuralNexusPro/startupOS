@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-09 — fix：防止运行中任务被空闲清理中断
+
+**类型**：fix
+**影响模块**：`packages/core/src/lib/integrations/pi-agent/core/agent.ts`、`packages/core/src/lib/integrations/pi-agent/agent-manager.ts`
+**摘要**：长时间运行的 Agent 仍会被 30 分钟空闲清理或数量上限回收，导致后续访问已销毁实例时报错。现在清理时跳过正在执行 prompt/continue 的 Agent，并从任务结束后开始计算空闲时间。发布版本为 v0.5.5。
+
 ## 2026-10-09 — release：准备 v0.4.5
 
 **类型**：release

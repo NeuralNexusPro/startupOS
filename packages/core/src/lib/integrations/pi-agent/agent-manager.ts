@@ -662,8 +662,8 @@ export class AgentManager {
 
     // Remove idle agents that exceed timeout (skip window-bound agents)
     for (const [sessionId, entry] of entries) {
-      if (entry.isWindowBound) continue;
-      const idleTime = now - entry.lastAccessedAt;
+      if (entry.isWindowBound || entry.agent.isBusy()) continue;
+      const idleTime = now - Math.max(entry.lastAccessedAt, entry.agent.getLastOperationFinishedAt());
 
       if (idleTime > this.config.idleTimeoutMs) {
         toRemove.push(sessionId);
@@ -671,7 +671,7 @@ export class AgentManager {
     }
 
     // Remove excess agents if over limit (skip window-bound agents)
-    const nonWindowBoundEntries = entries.filter(([_, e]) => !e.isWindowBound);
+    const nonWindowBoundEntries = entries.filter(([_, e]) => !e.isWindowBound && !e.agent.isBusy());
     if (nonWindowBoundEntries.length > this.config.maxIdleAgents) {
       const excess = nonWindowBoundEntries.length - this.config.maxIdleAgents;
       for (let i = 0; i < excess; i++) {
