@@ -148,6 +148,7 @@ describe('AppWindowManager native lifecycle', () => {
     expect(sessionService.destroyAgentSession).toHaveBeenCalledWith({
       sessionId: '3d-modeler',
       projectId: '3d-modeler',
+      entryType: 'agent',
     });
     expect(sessionService.consolidateMemory).toHaveBeenCalledWith('agent', '3d-modeler');
   });

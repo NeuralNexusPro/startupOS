@@ -75,7 +75,7 @@ export class AppWindowManager {
           onClose: () => {
             originalOnClose?.();
             // Agent destruction — use projectId for runtime mode where agent is keyed by UUID, not stable sessionId
-            destroyAgentSession({ sessionId, projectId }).catch((err) => console.error('[AppWindowManager] agent destroy failed:', err));
+            destroyAgentSession({ sessionId, projectId, entryType }).catch((err) => console.error('[AppWindowManager] agent destroy failed:', err));
             // Memory consolidation (fire-and-forget)
             consolidateMemory(entryType, entryId).catch((err) => console.error('[AppWindowManager] memory consolidation failed:', err));
           },

@@ -17,7 +17,7 @@ import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-ag
 import { useAgentRegistryStore } from '@/store/agentRegistry';
 import { useSettingsStore } from '@/store/settingsStore';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
-import { deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { AgentStatus } from '@originos/core/types';
 import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
 import MessageList, { type Message } from './MessageList';
@@ -235,6 +235,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         entryId: agentId,
       });
       if (!restored || !transitionGuardRef.current.isCurrent(restoreToken)) return;
+      if (entryType === 'agent') {
+        const binding = await bindAgentWindowSession({ sessionId: selectedSessionId, projectId: agentId });
+        if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
+        if (!transitionGuardRef.current.isCurrent(restoreToken)) return;
+      }
       initializedSessionRef.current = selectedSessionId;
       setActiveSessionId(selectedSessionId);
       setShowHistory(false);
@@ -323,6 +328,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         );
         if (!transitionGuardRef.current.isCurrent(initializationToken)) {
           return;
+        }
+        if (entryType === 'agent') {
+          const binding = await bindAgentWindowSession({ sessionId, projectId: agentId });
+          if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
+          if (!transitionGuardRef.current.isCurrent(initializationToken)) return;
         }
         initializedSessionRef.current = sessionId;
         setActiveSessionId(sessionId);

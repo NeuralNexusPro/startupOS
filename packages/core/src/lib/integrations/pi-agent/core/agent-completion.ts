@@ -377,6 +377,15 @@ export async function runWithCompletionGuard(
 		return;
 	}
 
+	// ask_user_question already handed control to the UI. A model that stops
+	// without additional text is still waiting for the user's answer; do not
+	// inject an internal recovery prompt before accepting that stop.
+	const lastToolTrace = ctx.completionToolTrace[ctx.completionToolTrace.length - 1];
+	if (lastToolTrace?.startsWith("ask_user_question: succeeded")) {
+		await ctx.judgePendingCompletion();
+		return;
+	}
+
 	const emptyCandidate = ctx.pendingCompletionCandidate;
 	if (emptyCandidate && emptyCandidate.text.trim().length === 0) {
 		ctx.pendingCompletionCandidate = null;

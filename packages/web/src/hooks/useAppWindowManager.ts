@@ -32,7 +32,7 @@ function withAgentLifecycleOnClose(config: AppWindowConfig): AppWindowConfig {
     ...config,
     onClose: () => {
       originalOnClose?.();
-      destroyAgentSession({ sessionId, projectId }).catch((error: unknown) => {
+      destroyAgentSession({ sessionId, projectId, entryType }).catch((error: unknown) => {
         console.error('[useAppWindowManager] agent destroy failed:', error);
       });
       consolidateMemory(entryType, entryId).catch((error: unknown) => {
