@@ -5,6 +5,7 @@
 `agent-collaborations/{id}.json` 保存独立协作草稿，不进入项目目录。`agent-collaboration` Core feature 提供类型、校验和存储；Web API 仅做请求映射；首页入口使用既有 `desktop-layout` 样式与布局。
 
 发布时写入 `agent-collaborations/{id}/versions/v{version}.json` 快照。执行计划从该快照推导交付顺序，检查外部输入、产物相对路径与 Agent 类型；草稿不会进入执行计划。
+准备运行时将作用域、版本和执行计划冻结到 `agent-collaborations/{id}/runs/{runId}/binding.json`；该步骤不创建项目目录，也不代表任务已开始。后续运行态必须消费此绑定并把执行状态写入正式运行账本。
 
 ## 运行时现状
 

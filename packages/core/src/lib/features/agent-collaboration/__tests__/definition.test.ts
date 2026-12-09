@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
 import { buildAgentCollaborationExecutionPlan } from '../execution-plan';
+import { getAgentCollaborationRunDirectory, prepareAgentCollaborationRun, readAgentCollaborationRunBinding } from '../run-binding';
 import type { AgentCollaborationDefinition } from '../types';
 
 const roots: string[] = [];
@@ -83,5 +84,18 @@ describe('agent collaboration definition', () => {
     expect(plan.levels[1]?.[0]?.artifactPath).toBe('plans/release.md');
     expect(() => buildAgentCollaborationExecutionPlan(value, [{ ...agents[0]!, agentType: 'unknown' }, agents[1]!]))
       .toThrow('Agent 类型不可运行');
+  });
+
+  it('prepares a standalone run from a locked version without creating project data', async () => {
+    const dataRoot = root();
+    const agents = [{ id: 'agent-a', agentType: 'role-agent' as const }, { id: 'agent-b', agentType: 'assistant' as const }];
+    await saveAgentCollaboration(definition(), dataRoot);
+    await publishAgentCollaboration('collab-one', dataRoot, new Set(agents.map((agent) => agent.id)));
+    const binding = await prepareAgentCollaborationRun('collab-one', 1, dataRoot, agents);
+    expect(binding.scope).toEqual({ kind: 'agent-collaboration', definitionId: 'collab-one' });
+    expect(binding.plan.levels[1]?.[0]?.deliveryId).toBe('plan');
+    expect(existsSync(getAgentCollaborationRunDirectory('collab-one', binding.runId, dataRoot))).toBe(true);
+    expect(await readAgentCollaborationRunBinding('collab-one', binding.runId, dataRoot)).toEqual(binding);
+    expect(existsSync(path.join(dataRoot, 'projects'))).toBe(false);
   });
 });
