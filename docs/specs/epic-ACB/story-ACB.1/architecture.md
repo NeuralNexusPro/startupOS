@@ -9,6 +9,7 @@
 正式账本的路径边界已提供显式作用域解析：项目协作沿用 `projects/{projectId}/collaboration-runs/{runId}.json`，独立协作预留 `agent-collaborations/{id}/runs/{runId}/ledger.json`。当前 `CollaborationExecutionStore.start()` 仍只接收项目方案合同，尚不能据此启动独立协作。
 运行适配器现可从冻结的绑定生成独立协作 WorkItem 规划，保留 Agent 身份、上游依赖、外部输入、产物引用和 HITL 要求，并拒绝版本不一致或乱序依赖。
 `CollaborationExecutionStore` 已支持把冻结绑定持久化为独立协作 `prepared` 账本；重复创建返回同一快照，重启后可按作用域读取并校验绑定版本与工作项。`prepared` 只表示运行定义就绪，尚未开始 Worker 调度或执行验收。
+独立协作工作项现沿用该 Store 的文件互斥与 revision 门控：认领写入 operation ID 与租约，提交执行产物后按机器标准进入返工、待人工验收或完成；审批人通过/驳回/要求修改后才改变下游可执行性。重复操作幂等，冲突载荷拒绝。当前仍需真实 Worker 执行和有身份约束的看板审批入口。
 读取冻结绑定时还会从不可变发布版本重建执行计划并逐项比对；运行目录内被改写的负责人、依赖或产物定义不能进入账本与 Worker 启动路径。
 Worker 准入会在启动前重新核对 `data/agents/{id}` 的实时 Agent 身份和类型，并解析到既有 Assistant / RoleAgent 启动器；目录越界或 Agent.md 符号链接会拒绝。该准入尚未调用启动器。
 

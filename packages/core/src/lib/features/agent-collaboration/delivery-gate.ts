@@ -10,7 +10,7 @@ export type DeliveryCheckResult =
 
 /** Machine checks only. Human approval must arrive through the runtime audit ledger. */
 export async function checkSubmittedDelivery(
-  step: CollaborationPlanStep,
+  step: Pick<CollaborationPlanStep, 'criteria' | 'artifactPath' | 'requiresHitl' | 'approverName'>,
   artifactRoot: string,
 ): Promise<DeliveryCheckResult> {
   if (step.criteria.some((criterion) => criterion.check === 'artifact_exists')) {

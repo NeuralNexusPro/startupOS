@@ -1,6 +1,6 @@
 # Story ACB.3：运行与交付验收门控
 
-**状态：** In Progress（Core 机器检查、依赖释放、WorkItem 规划、prepared 账本和 Worker 身份准入完成；实际执行与审批回执待接入）
+**状态：** In Progress（Core 机器检查、依赖释放、WorkItem 规划、持久账本、返工和审批回执完成；实际 Worker 执行及看板审批入口待接入）
 **优先级：** Critical  
 **负责人：** 待分配  
 **关联 Epic：** [构建 Agent 协作](../README.md)

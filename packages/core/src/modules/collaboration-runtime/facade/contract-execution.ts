@@ -8,7 +8,8 @@ import path from 'node:path';
 
 import { RunObserver } from "./run-observation";
 import { getDataRoot } from '../../../lib/paths';
-import { readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
+import { getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
+import { checkSubmittedDelivery } from '../../../lib/features/agent-collaboration';
 import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
   AcceptedExternalOutputInput,
@@ -62,7 +63,7 @@ import {
 } from './contract-execution-ledger';
 import { runAdvanceLedger } from './contract-execution-advance';
 import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
-import { planStandaloneWorkItems, type StandaloneRunLedger } from './standalone-work-item-plan';
+import { planStandaloneWorkItems, type StandaloneRunLedger, type StandaloneWorkItemState } from './standalone-work-item-plan';
 
 export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private readonly mutationLock: CollaborationMutationLockPort;
@@ -130,7 +131,8 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       const snapshot: StandaloneRunLedger = {
         runId, scope: binding.scope, definitionVersion: binding.definitionVersion,
         status: 'prepared', revision: 0, createdAt: this.now(),
-        workItems: planStandaloneWorkItems(binding),
+        workItems: planStandaloneWorkItems(binding).map((item) => ({ ...item, status: 'pending', revision: 0 })),
+        operations: [],
       };
       const temporary = `${filePath}.${randomUUID()}.tmp`;
       await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
@@ -148,11 +150,177 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     if (snapshot.runId !== runId || snapshot.scope?.kind !== 'agent-collaboration'
       || snapshot.scope.definitionId !== definitionId
       || snapshot.definitionVersion !== binding.definitionVersion
-      || snapshot.status !== 'prepared' || snapshot.revision !== 0
-      || JSON.stringify(snapshot.workItems) !== JSON.stringify(planStandaloneWorkItems(binding))) {
+      || !['prepared', 'running', 'completed'].includes(snapshot.status) || !Number.isSafeInteger(snapshot.revision)
+      || !Array.isArray(snapshot.operations) || !Array.isArray(snapshot.workItems)
+      || JSON.stringify(snapshot.workItems.map(({ status, revision, claimOperationId, leaseExpiresAt, machineReceipt, approvalReceipt, ...plan }) => plan))
+        !== JSON.stringify(planStandaloneWorkItems(binding))) {
       throw new Error('独立协作账本与冻结绑定不一致');
     }
+    if (snapshot.workItems.some((item) => item.status === 'completed'
+      && (item.machineReceipt?.status !== 'accepted' && item.machineReceipt?.status !== 'pending_hitl'
+        || item.requiresHitl && item.approvalReceipt?.decision !== 'approve'))) {
+      throw new Error('独立协作账本缺少交付验收回执');
+    }
     return snapshot;
+  }
+
+  private async replaceStandaloneRunLedger(snapshot: StandaloneRunLedger): Promise<void> {
+    const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, snapshot.scope, snapshot.runId);
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
+    try { await fs.rename(temporary, filePath); }
+    finally { await fs.rm(temporary, { force: true }); }
+  }
+
+  async claimStandaloneWorkItem(input: {
+    definitionId: string;
+    runId: string;
+    workItemId: string;
+    operationId: string;
+    payloadHash: string;
+    expectedRunRevision: number;
+    expectedWorkItemRevision: number;
+    leaseMs?: number;
+  }): Promise<StandaloneRunLedger> {
+    identifier(input.operationId, 'operationId');
+    nonEmpty(input.payloadHash, 'payloadHash');
+    const leaseMs = input.leaseMs ?? 60_000;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > 300_000) {
+      throw new TypeError('Invalid standalone WorkItem lease');
+    }
+    return this.mutationLock.withLock(input.runId, async () => {
+      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+      const previous = current.operations.find((operation) => operation.operationId === input.operationId);
+      if (previous) {
+        if (previous.kind !== 'claim' || previous.workItemId !== input.workItemId
+          || previous.payloadHash !== input.payloadHash) throw new Error('协作操作 ID 与已有请求冲突');
+        return current;
+      }
+      const item = current.workItems.find((entry) => entry.id === input.workItemId);
+      if (!item) throw new Error('交付工作项不存在');
+      if (current.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
+        throw new CollaborationMutationConflictError('独立协作账本版本已变更');
+      }
+      if (item.dependsOn.some((parent) => current.workItems.find((entry) => entry.id === parent)?.status !== 'completed')) {
+        throw new Error('上游交付尚未验收通过');
+      }
+      const now = this.clock();
+      if (item.status === 'running' && (!item.leaseExpiresAt || Date.parse(item.leaseExpiresAt) > now.getTime())) {
+        throw new Error('交付工作项仍由有效租约执行');
+      }
+      if (item.status !== 'pending' && item.status !== 'revision' && item.status !== 'running') {
+        throw new Error('交付工作项当前不可认领');
+      }
+      const next: StandaloneRunLedger = {
+        ...current, status: 'running', revision: current.revision + 1,
+        workItems: current.workItems.map((entry) => entry.id === item.id ? {
+          ...entry, status: 'running' as const, revision: entry.revision + 1,
+          claimOperationId: input.operationId,
+          leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString(),
+        } : entry),
+        operations: [...current.operations, {
+          operationId: input.operationId, kind: 'claim', workItemId: item.id,
+          payloadHash: input.payloadHash, recordedAt: now.toISOString(),
+        }],
+      };
+      await this.replaceStandaloneRunLedger(next);
+      return next;
+    });
+  }
+
+  async submitStandaloneDelivery(input: {
+    definitionId: string; runId: string; workItemId: string; claimOperationId: string;
+    operationId: string; payloadHash: string;
+    expectedRunRevision: number; expectedWorkItemRevision: number;
+  }): Promise<StandaloneRunLedger> {
+    identifier(input.operationId, 'operationId');
+    nonEmpty(input.payloadHash, 'payloadHash');
+    const requestHash = createHash('sha256').update(JSON.stringify({
+      claimOperationId: input.claimOperationId, payloadHash: input.payloadHash,
+    })).digest('hex');
+    return this.mutationLock.withLock(input.runId, async () => {
+      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+      const previous = current.operations.find((operation) => operation.operationId === input.operationId);
+      if (previous) {
+        if (previous.kind !== 'submit' || previous.workItemId !== input.workItemId
+          || previous.payloadHash !== requestHash) throw new Error('协作操作 ID 与已有请求冲突');
+        return current;
+      }
+      const item = current.workItems.find((entry) => entry.id === input.workItemId);
+      if (!item || item.status !== 'running' || item.claimOperationId !== input.claimOperationId) {
+        throw new Error('交付工作项不属于当前执行租约');
+      }
+      if (current.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
+        throw new CollaborationMutationConflictError('独立协作账本版本已变更');
+      }
+      const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, this.dataRoot), 'artifacts');
+      const check = await checkSubmittedDelivery(item, artifactRoot);
+      const status: StandaloneWorkItemState['status'] = check.status === 'accepted'
+        ? 'completed' : check.status === 'pending_hitl' ? 'waiting_hitl' : 'revision';
+      const now = this.now();
+      const nextItems = current.workItems.map((entry) => entry.id === item.id ? {
+          ...entry, status, revision: entry.revision + 1,
+          machineReceipt: { operationId: input.operationId, status: check.status,
+            checkedAt: now, reason: check.status === 'rework' ? check.reason : undefined },
+          leaseExpiresAt: undefined,
+        } : entry);
+      const next: StandaloneRunLedger = {
+        ...current, revision: current.revision + 1,
+        status: nextItems.every((entry) => entry.status === 'completed') ? 'completed' : 'running',
+        workItems: nextItems,
+        operations: [...current.operations, { operationId: input.operationId, kind: 'submit',
+          workItemId: item.id, payloadHash: requestHash, recordedAt: now }],
+      };
+      await this.replaceStandaloneRunLedger(next);
+      return next;
+    });
+  }
+
+  async decideStandaloneDelivery(input: {
+    definitionId: string; runId: string; workItemId: string;
+    operationId: string; payloadHash: string; approverName: string;
+    decision: 'approve' | 'reject' | 'revise'; note?: string;
+    expectedRunRevision: number; expectedWorkItemRevision: number;
+  }): Promise<StandaloneRunLedger> {
+    identifier(input.operationId, 'operationId');
+    nonEmpty(input.payloadHash, 'payloadHash');
+    const requestHash = createHash('sha256').update(JSON.stringify({
+      payloadHash: input.payloadHash, approverName: input.approverName,
+      decision: input.decision, note: input.note,
+    })).digest('hex');
+    return this.mutationLock.withLock(input.runId, async () => {
+      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+      const previous = current.operations.find((operation) => operation.operationId === input.operationId);
+      if (previous) {
+        if (previous.kind !== 'decision' || previous.workItemId !== input.workItemId
+          || previous.payloadHash !== requestHash) throw new Error('协作操作 ID 与已有请求冲突');
+        return current;
+      }
+      const item = current.workItems.find((entry) => entry.id === input.workItemId);
+      if (!item || item.status !== 'waiting_hitl' || item.machineReceipt?.status !== 'pending_hitl') {
+        throw new Error('交付工作项不在待人工验收状态');
+      }
+      if (item.approverName !== input.approverName) throw new Error('当前用户不是指定审批人');
+      if (current.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
+        throw new CollaborationMutationConflictError('独立协作账本版本已变更');
+      }
+      const now = this.now();
+      const nextItems = current.workItems.map((entry) => entry.id === item.id ? {
+        ...entry, status: input.decision === 'approve' ? 'completed' as const : 'revision' as const,
+        revision: entry.revision + 1,
+        approvalReceipt: { operationId: input.operationId, decision: input.decision,
+          approverName: input.approverName, decidedAt: now, note: input.note },
+      } : entry);
+      const next: StandaloneRunLedger = {
+        ...current, revision: current.revision + 1,
+        status: nextItems.every((entry) => entry.status === 'completed') ? 'completed' : 'running',
+        workItems: nextItems,
+        operations: [...current.operations, { operationId: input.operationId, kind: 'decision',
+          workItemId: item.id, payloadHash: requestHash, recordedAt: now }],
+      };
+      await this.replaceStandaloneRunLedger(next);
+      return next;
+    });
   }
 
   async start(input: StartCollaborationRunInput): Promise<CollaborationRunSnapshot> {

@@ -12,7 +12,7 @@ function root(): string { const value = mkdtempSync(path.join(os.tmpdir(), 'acb-
 function item(agentType: StandaloneWorkItemPlan['agentType']): StandaloneWorkItemPlan {
   return { id: 'run-one:research', deliveryId: 'research', assignedAgentId: 'agent-a', agentType,
     dependsOn: [], externalInputs: ['目标'], inputArtifactRefs: [], outputArtifactRef: 'artifact:run-one:research',
-    requiresHitl: false };
+    criteria: [], requiresHitl: false };
 }
 
 describe('standalone Worker identity', () => {
