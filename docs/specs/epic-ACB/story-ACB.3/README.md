@@ -1,6 +1,6 @@
 # Story ACB.3：运行与交付验收门控
 
-**状态：** In Progress（Core Worker 适配与两级交付执行链已接入；公开运行入口、可信看板审批与真实客户端验收待做）
+**状态：** Implementation Complete；真实模型的客户端验收待配置 API key
 **优先级：** Critical  
 **负责人：** 待分配  
 **关联 Epic：** [构建 Agent 协作](../README.md)
@@ -19,3 +19,10 @@
 ## 完成判定
 
 至少两级交付链可运行；HITL 前后下游状态正确；失败、崩溃和恢复不会跳过验收，也不影响项目内既有协作。
+
+## 实施与验证
+
+- 已发布版本可从「构建 Agent 协作」启动独立运行，冻结计划映射为 WorkItem、依赖和产物引用。运行看板可逐项执行、查看证据、通过、退回和要求修改，并列出历史运行供重启恢复。
+- Assistant/RoleAgent 通过现有 Launcher 进入真实会话；Worker 回答和产物提交后由机器检查与 HITL 门控决定状态。证据按哈希复核，revision、operation ID 和租约控制重复操作与失败恢复。
+- Core 两级链测试覆盖 Worker 失败、人工验收阻断下游、交付完成、重启读取和证据篡改；原有项目内协作运行 21 项回归测试通过。Web 看板测试覆盖从启动到两级交付、查看证据及审批。
+- 2026-12-10 在 `desktop:dev` 完成真实客户端 API 的创建、发布、准备、Agent 启动尝试；本机未配置 Anthropic API key，首个 Worker 返回 `No API key for provider: anthropic`。账本记录为待返工，下游仍待执行。模型成功产出到人工验收的客户端实测需在配置模型后续跑。

@@ -164,6 +164,45 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     return snapshot;
   }
 
+  async listStandaloneRuns(definitionId: string): Promise<StandaloneRunLedger[]> {
+    const parent = path.dirname(getAgentCollaborationRunDirectory(definitionId, 'run-list', this.dataRoot));
+    let directories: Dirent[];
+    try { directories = await fs.readdir(parent, { withFileTypes: true }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const runs = await Promise.all(directories.filter((entry) => entry.isDirectory())
+      .map(async (entry) => {
+        try { return await this.inspectStandaloneRun(definitionId, entry.name); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw error;
+        }
+      }));
+    return runs.filter((run): run is StandaloneRunLedger => run !== null)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Read the exact evidence accepted into the ledger for human review. */
+  async readStandaloneEvidence(definitionId: string, runId: string, workItemId: string): Promise<string> {
+    const snapshot = await this.inspectStandaloneRun(definitionId, runId);
+    const item = snapshot.workItems.find((entry) => entry.id === workItemId);
+    if (!item?.workerReceipt) throw new Error('交付证据不存在');
+    const artifactRoot = await fs.realpath(path.join(
+      getAgentCollaborationRunDirectory(definitionId, runId, this.dataRoot), 'artifacts',
+    ));
+    const evidencePath = await fs.realpath(path.resolve(artifactRoot, item.workerReceipt.evidenceRef));
+    if (!evidencePath.startsWith(`${artifactRoot}${path.sep}`)) throw new Error('交付证据路径越界');
+    const stat = await fs.stat(evidencePath);
+    if (!stat.isFile() || stat.size > 100_000) throw new Error('交付证据文件无效');
+    const content = await fs.readFile(evidencePath, 'utf8');
+    if (createHash('sha256').update(content).digest('hex') !== item.workerReceipt.evidenceHash) {
+      throw new Error('交付证据已变更');
+    }
+    return content;
+  }
+
   private async replaceStandaloneRunLedger(snapshot: StandaloneRunLedger): Promise<void> {
     const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, snapshot.scope, snapshot.runId);
     const temporary = `${filePath}.${randomUUID()}.tmp`;
@@ -184,7 +223,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   }): Promise<StandaloneRunLedger> {
     identifier(input.operationId, 'operationId');
     nonEmpty(input.payloadHash, 'payloadHash');
-    const leaseMs = input.leaseMs ?? 60_000;
+    const leaseMs = input.leaseMs ?? 300_000;
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > 300_000) {
       throw new TypeError('Invalid standalone WorkItem lease');
     }

@@ -78,6 +78,8 @@ export {
   CollaborationWorkItemHandoffError,
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
+export { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
+export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 export {
   assertCollaborationArtifactIdentifier,
   collaborationArtifactPath,

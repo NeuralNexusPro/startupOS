@@ -59,6 +59,7 @@ describe('standalone two-stage execution', () => {
     const research = await executeStandaloneWorkItem(store, { definitionId: 'collab-one', runId: binding.runId,
       workItemId: researchId, operationId: 'execute-research' }, root, ports);
     expect(research.workItems[0]).toMatchObject({ status: 'waiting_hitl', workerReceipt: { sessionId: 'session-research' } });
+    expect(await store.readStandaloneEvidence('collab-one', binding.runId, researchId)).toBe('research 证据');
     await expect(executeStandaloneWorkItem(store, { definitionId: 'collab-one', runId: binding.runId,
       workItemId: planId, operationId: 'execute-plan' }, root, ports)).rejects.toThrow('上游交付尚未验收通过');
     expect(executed).toEqual(['research', 'research']);
@@ -74,5 +75,10 @@ describe('standalone two-stage execution', () => {
     expect(approved.workItems[1]?.status).toBe('pending');
     const restarted = new CollaborationExecutionStore(new SolutionExecutionContractStore(root), root);
     expect((await restarted.inspectStandaloneRun('collab-one', binding.runId)).status).toBe('completed');
+    expect((await restarted.listStandaloneRuns('collab-one')).map((run) => run.runId)).toEqual([binding.runId]);
+    writeFileSync(path.join(root, 'agent-collaborations', 'collab-one', 'runs', binding.runId,
+      'artifacts', research.workItems[0]!.workerReceipt!.evidenceRef), '被篡改的证据');
+    await expect(restarted.readStandaloneEvidence('collab-one', binding.runId, researchId))
+      .rejects.toThrow('交付证据已变更');
   });
 });
