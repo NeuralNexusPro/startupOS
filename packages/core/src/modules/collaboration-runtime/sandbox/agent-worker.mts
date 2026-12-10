@@ -1,4 +1,3 @@
-import type { ChatImageReference } from '../../../types/chat-image.js';
 // @ts-nocheck
 /**
  * Agent Worker — 子进程入口点。
@@ -20,6 +19,7 @@ import type { ChatImageReference } from '../../../types/chat-image.js';
  * 环境变量: AGENT_PROJECT_ID, AGENT_ID, AGENT_WORKING_DIR
  */
 
+import type { ChatImageReference } from '../../../types/chat-image.js';
 import { existsSync } from 'node:fs';
 import process from "node:process";
 import path from 'node:path';
