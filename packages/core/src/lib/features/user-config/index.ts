@@ -7,12 +7,13 @@
 
 import { readUserConfig, writeUserConfig, type UserConfig, type UserLLMConfig } from '../../storage/user-config';
 export { readUserConfig, writeUserConfig, type UserConfig, type UserLLMConfig, type UserPreferencesConfig } from '../../storage/user-config';
+import { normalizeVisionProvider } from '../../integrations/pi-agent/chat-images';
 import { normalizeRuntimeLLMConfig, type RuntimeLLMConfig } from '../../integrations/pi-agent/llm-config';
 
 export function readUserConfigWithProductDefaults(): UserConfig {
   const current = readUserConfig();
   if (current.llm) {
-    return current;
+    return { ...current, llm: { ...current.llm, supportsVision: current.llm.supportsVision === true } };
   }
 
   const llm = readProductLLMConfigFromEnv();
@@ -31,7 +32,23 @@ function pruneNullish<T extends Record<string, unknown>>(value: T): T {
 
 export function updateUserConfig(patch: Partial<UserConfig>): UserConfig {
   const current = readUserConfig();
-  const llm = patch.llm ? pruneNullish({ ...current.llm, ...patch.llm }) : current.llm;
+  const normalizeModel = (previous: UserLLMConfig | undefined, incoming: UserLLMConfig): UserLLMConfig => {
+    const merged = pruneNullish({ ...previous, ...incoming });
+    const changed = previous?.model !== merged.model || previous?.provider !== merged.provider;
+    merged.supportsVision = incoming.supportsVision === true || (!changed && incoming.supportsVision === undefined && previous?.supportsVision === true);
+    return merged;
+  };
+  const providerKey = normalizeVisionProvider;
+  const llmProviders = { ...current.llmProviders };
+  for (const [provider, config] of Object.entries(patch.llmProviders ?? {})) {
+    const key = providerKey(provider);
+    const previous = current.llm?.provider && providerKey(current.llm.provider) === key ? current.llm : llmProviders[key];
+    llmProviders[key] = normalizeModel(previous, { ...config, provider: key });
+  }
+  const activeProvider = current.llm?.provider ? providerKey(current.llm.provider) : undefined;
+  const llm = patch.llm ? normalizeModel(current.llm, patch.llm)
+    : activeProvider && Object.keys(patch.llmProviders ?? {}).some(key => providerKey(key) === activeProvider) ? llmProviders[activeProvider] : current.llm;
+  if (patch.llm && llm?.provider) llmProviders[providerKey(llm.provider)] = llm;
   const preferences = patch.preferences
     ? pruneNullish({ ...current.preferences, ...patch.preferences })
     : current.preferences;
@@ -40,6 +57,7 @@ export function updateUserConfig(patch: Partial<UserConfig>): UserConfig {
     ...patch,
     llm,
     preferences,
+    ...(Object.keys(llmProviders).length ? { llmProviders } : {}),
   };
   writeUserConfig(updated);
   return updated;
@@ -55,6 +73,7 @@ export function runtimeLLMConfigToUserLLMConfig(config?: RuntimeLLMConfig | null
 
   return {
     enabled: normalized.enabled ?? true,
+    supportsVision: normalized.supportsVision === true,
     ...(provider ? { provider } : {}),
     anthropicAuthToken: isAnthropic ? normalized.anthropicAuthToken ?? normalized.authToken ?? null : null,
     anthropicApiKey: isAnthropic ? normalized.anthropicApiKey ?? normalized.apiKey ?? null : null,
@@ -86,6 +105,7 @@ export function userLLMConfigToRuntimeLLMConfig(config?: UserLLMConfig | null): 
     apiKey: config.apiKey ?? undefined,
     baseUrl: config.baseUrl ?? undefined,
     model: config.model,
+    supportsVision: config.supportsVision === true,
     maxTokens: config.maxTokens,
     thinkingLevel: config.thinkingLevel,
     mapping: config.mapping,

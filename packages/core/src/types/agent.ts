@@ -235,6 +235,7 @@ export interface AgentSessionConfig {
  * Agent session data
  */
 export interface AgentSession {
+  modelCapability?: import("./chat-image").ChatModelCapability;
   sessionId: string;
   createdAt: number;
   updatedAt: number;
@@ -256,6 +257,7 @@ export interface AgentSession {
     anthropicCredentialSource?: "anthropicAuthToken" | "anthropicApiKey" | "authToken" | "apiKey";
     authToken?: string;
     model?: string;
+    supportsVision?: boolean;
     maxTokens?: number;
   };
 }
@@ -290,6 +292,7 @@ export interface CreateSessionRequest {
     anthropicCredentialSource?: "anthropicAuthToken" | "anthropicApiKey" | "authToken" | "apiKey";
     authToken?: string;
     model?: string;
+    supportsVision?: boolean;
     maxTokens?: number;
   };
 }
@@ -307,6 +310,7 @@ export interface UpdateSessionRequest {
     baseUrl?: string;
     apiKey?: string;
     model?: string;
+    supportsVision?: boolean;
     maxTokens?: number;
   };
   taskRuntime?: import('../lib/integrations/pi-agent/task-runtime').AgentTaskRuntimePersistenceV1;

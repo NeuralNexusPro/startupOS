@@ -1,3 +1,5 @@
+import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
+import { prepareWorkerChatImages } from '@originos/core/modules/collaboration-runtime/facade';
 /**
  * API Route: Send Message to Project Agent
  * POST /api/agent/projects/{projectId}/messages
@@ -21,7 +23,6 @@ import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/
 import path from 'path';
 import fs from 'fs/promises';
 import { getDataRoot } from '@originos/core/lib/paths';
-import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
 
 // 运行时模式：通过环境变量控制
 const USE_RUNTIME_MODE = process.env['USE_COLLABORATION_RUNTIME'] === 'true';
@@ -98,7 +99,7 @@ export async function POST(
     const { projectId } = await params;
     const body = await request.json();
 
-    if (!body.content) {
+    if (!hasChatMessage(body.content, body.images)) {
       return NextResponse.json<ApiResponse<unknown>>(
         {
           success: false,
@@ -118,7 +119,6 @@ export async function POST(
       : body.content;
     const isSystemTriggered = body.content === SYSTEM_TRIGGER_GREETING;
     const llmConfig = body?.llmConfig as RuntimeLLMConfig | undefined;
-    persistRuntimeLLMConfig(llmConfig);
 
     console.log(`[API] POST /api/agent/projects/${projectId}/messages`, {
       isSystemTriggered,
@@ -132,7 +132,7 @@ export async function POST(
     const wantsStreaming = acceptHeader.includes('text/event-stream');
 
     if (USE_RUNTIME_MODE) {
-      return await sendRuntimeMessage(projectId, actualContent, body.sessionId, isSystemTriggered, wantsStreaming);
+      return await sendRuntimeMessage(projectId, actualContent, body.sessionId, isSystemTriggered, wantsStreaming, body.images);
     }
 
     // 获取运行中的 Agent（如果未启动则自动启动）
@@ -157,9 +157,10 @@ export async function POST(
       }
     }
 
+    const images = await agent.prepareChatImages(body.images);
     if (wantsStreaming) {
       // 返回 SSE 流
-      const stream = createEventStream(agent, actualContent, body.sessionId, isSystemTriggered);
+      const stream = createEventStream(agent, actualContent, body.sessionId, isSystemTriggered, images);
       return new Response(stream, {
         headers: {
           'Content-Type': 'text/event-stream',
@@ -170,7 +171,7 @@ export async function POST(
     }
 
     // 非流式响应
-    await agent.handleMessage(actualContent, body.sessionId);
+    await agent.handleMessage(actualContent, body.sessionId, images);
 
     return NextResponse.json<ApiResponse<{ message: string }>>(
       {
@@ -190,12 +191,12 @@ export async function POST(
       {
         success: false,
         error: {
-          code: 'MESSAGE_SEND_FAILED',
+          code: error instanceof ChatImageError ? error.code : 'MESSAGE_SEND_FAILED',
           message: error instanceof Error ? error.message : 'Unknown error',
         },
         timestamp: new Date().toISOString(),
       },
-      { status: 500 }
+      { status: error instanceof ChatImageError ? 422 : 500 }
     );
   }
 }
@@ -207,7 +208,8 @@ function createEventStream(
   agent: ReturnType<typeof persistentAgentManager.getAgent>,
   userContent: string,
   sessionId?: string,
-  isSystemTriggered?: boolean
+  isSystemTriggered?: boolean,
+  images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let assistantContent = '';
@@ -308,7 +310,7 @@ function createEventStream(
 
       try {
         console.log(`[Stream] sending message to agent, isSystemTriggered=${isSystemTriggered}`);
-        await agent?.handleMessage(userContent, sessionId);
+        await agent?.handleMessage(userContent, sessionId, images);
         console.log(`[Stream] Agent handleMessage completed`);
 
         const usage = summarizeSessionTokenUsage(assistantUsages.map((item) => ({ role: 'assistant', usage: item })));
@@ -338,7 +340,8 @@ async function sendRuntimeMessage(
   content: string,
   _sessionId: string,
   isSystemTriggered: boolean,
-  wantsStreaming: boolean
+  wantsStreaming: boolean,
+  images?: ChatImageReference[],
 ): Promise<NextResponse | Response> {
   // 从共享注册表获取 runtime agent
   let runtimeEntry = getRuntimeAgent(projectId);
@@ -362,21 +365,23 @@ async function sendRuntimeMessage(
     );
   }
 
+  await prepareWorkerChatImages(runtimeEntry.process, images);
+
   console.log(`[API] Runtime mode: Sending message to agent ${projectId}, streaming=${wantsStreaming}`);
 
   if (wantsStreaming) {
-    return createRuntimeEventStream(runtimeEntry, content, isSystemTriggered);
+    return createRuntimeEventStream(runtimeEntry, content, isSystemTriggered, images);
   }
 
   // 非流式：发送 prompt 并等待完成
   try {
-    await runtimeEntry.process.prompt(content);
+    await runtimeEntry.process.prompt(content, images);
   } catch (error) {
     return NextResponse.json<ApiResponse<unknown>>(
       {
         success: false,
         error: {
-          code: 'MESSAGE_SEND_FAILED',
+          code: error instanceof ChatImageError ? error.code : 'MESSAGE_SEND_FAILED',
           message: error instanceof Error ? error.message : 'Unknown error',
         },
         timestamp: new Date().toISOString(),
@@ -457,7 +462,8 @@ async function startProjectAgentViaRuntime(projectId: string, sessionId?: string
 function createRuntimeEventStream(
   runtimeEntry: ProjectRuntimeAgent,
   userContent: string,
-  isSystemTriggered: boolean
+  isSystemTriggered: boolean,
+  images?: ChatImageReference[],
 ): Response {
   const encoder = new TextEncoder();
   const assistantContent: string[] = [];
@@ -651,7 +657,7 @@ function createRuntimeEventStream(
           })();
 
           // Send the prompt — promptSent must flip to true IMMEDIATELY
-          const promptPromise = runtimeEntry.process.prompt(userContent);
+          const promptPromise = runtimeEntry.process.prompt(userContent, images);
           promptSent = true;
           await promptPromise;
 
@@ -730,7 +736,7 @@ export async function GET(
         },
         timestamp: new Date().toISOString(),
       },
-      { status: 500 }
+      { status: error instanceof ChatImageError ? 422 : 500 }
     );
   }
 }

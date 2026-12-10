@@ -25,6 +25,7 @@ export interface RuntimeLLMConfig {
   baseUrl?: string;
   apiKey?: string;
   model?: string;
+  supportsVision?: boolean;
   maxTokens?: number;
   thinkingLevel?: RuntimeThinkingLevel;
   mapping?: RuntimeLLMFieldMapping;
@@ -102,6 +103,7 @@ export function normalizeRuntimeLLMConfig(
         }
       : {}),
     ...(model ? { model } : {}),
+    supportsVision: config.supportsVision === true,
     ...(maxTokens ? { maxTokens } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(mapping ? { mapping } : {}),

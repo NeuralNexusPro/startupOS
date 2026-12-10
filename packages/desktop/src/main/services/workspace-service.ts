@@ -405,6 +405,7 @@ export class WorkspaceService {
               name: writtenFile.fileName,
               path: path.relative(resolvedBasePath, writtenFile.fullPath),
               size: buffer.length,
+              ...(file.mimeType ? { mimeType: file.mimeType } : {}),
             });
           }
 

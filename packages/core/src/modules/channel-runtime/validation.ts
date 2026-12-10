@@ -1,3 +1,4 @@
+import { parseChatImages } from '../../types/chat-image';
 import {
   CHANNEL_PROTOCOL_VERSION,
   type AgentOutputEvent,
@@ -28,7 +29,8 @@ export function validateChannelInboundMessage(message: ChannelInboundMessage): C
   if (message.occurredAt !== undefined && !Number.isFinite(Date.parse(message.occurredAt))) throw new Error('CHANNEL_OCCURRED_AT_INVALID');
   const text = message.content.text ?? '';
   const attachments = message.content.attachmentRefs ?? [];
-  if (!text.trim() && attachments.length === 0) throw new Error('CHANNEL_CONTENT_EMPTY');
+  const images = parseChatImages(message.content.images);
+  if (!text.trim() && attachments.length === 0 && images.length === 0) throw new Error('CHANNEL_CONTENT_EMPTY');
   if (text.length > MAX_TEXT_LENGTH) throw new Error('CHANNEL_TEXT_TOO_LONG');
   if (attachments.length > MAX_ATTACHMENTS || attachments.some((item) => !item || item.length > 2_048)) {
     throw new Error('CHANNEL_ATTACHMENTS_INVALID');
