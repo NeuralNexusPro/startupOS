@@ -4,7 +4,7 @@ import path from 'node:path';
 import { getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
-import { originOSStandaloneWorker, type StandaloneWorkerPort, type StandaloneWorkerResult } from './standalone-agent-worker';
+import { originOSStandaloneWorker, type StandaloneWorkerPort } from './standalone-agent-worker';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
 
@@ -69,19 +69,29 @@ async function runStandaloneWorkItem(
   });
   const active = claimed.workItems.find((candidate) => candidate.id === item.id)!;
   if (active.status !== 'running' || active.claimOperationId !== input.operationId) return claimed;
-  const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
-  const upstreamArtifacts = active.dependsOn.map((parent) => {
-    const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
-    if (!dependency || dependency.status !== 'completed') throw new Error('上游交付尚未验收通过');
-    const relative = dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
-    return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined };
-  });
-  let result: StandaloneWorkerResult;
   try {
-    result = await ports.worker.execute({
+    const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
+    const upstreamArtifacts = active.dependsOn.map((parent) => {
+      const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
+      if (!dependency || dependency.status !== 'completed') throw new Error('上游交付尚未验收通过');
+      const relative = dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
+      return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined };
+    });
+    const result = await ports.worker.execute({
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
       artifactRoot, upstreamArtifacts, identity,
+    });
+    const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
+    const currentItem = current.workItems.find((candidate) => candidate.id === item.id);
+    if (!currentItem || currentItem.claimOperationId !== input.operationId) {
+      throw new Error('Worker 结果晚于当前执行租约');
+    }
+    return await store.submitStandaloneDelivery({
+      ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
+      payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
+      evidenceText: result.evidenceText, workerSessionId: result.sessionId,
+      expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
     });
   } catch (error) {
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
@@ -96,15 +106,4 @@ async function runStandaloneWorkItem(
     }
     throw error;
   }
-  const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
-  const currentItem = current.workItems.find((candidate) => candidate.id === item.id);
-  if (!currentItem || currentItem.claimOperationId !== input.operationId) {
-    throw new Error('Worker 结果晚于当前执行租约');
-  }
-  return store.submitStandaloneDelivery({
-    ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
-    payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
-    evidenceText: result.evidenceText, workerSessionId: result.sessionId,
-    expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
-  });
 }

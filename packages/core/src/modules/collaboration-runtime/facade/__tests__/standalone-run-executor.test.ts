@@ -85,5 +85,24 @@ describe('standalone two-stage execution', () => {
       'artifacts', research.workItems[0]!.workerReceipt!.evidenceRef), '被篡改的证据');
     await expect(restarted.readStandaloneEvidence('collab-one', binding.runId, researchId))
       .rejects.toThrow('交付证据已变更');
+
+    const oversizedBinding = await prepareAgentCollaborationRun('collab-one', 1, root, agents);
+    const oversizedRun = await store.createStandaloneRunLedger('collab-one', oversizedBinding.runId);
+    const oversizedResearch = oversizedRun.workItems[0]!;
+    const oversizedPorts: StandaloneRunExecutionPorts = {
+      resolveIdentity: ports.resolveIdentity,
+      worker: { execute: async (request) => {
+        mkdirSync(request.artifactRoot, { recursive: true });
+        writeFileSync(path.join(request.artifactRoot, 'research.md'), '研究结论');
+        return { sessionId: 'oversized-session', evidenceText: '证'.repeat(100_001) };
+      } },
+    };
+    await expect(executeStandaloneWorkItem(store, {
+      definitionId: 'collab-one', runId: oversizedBinding.runId,
+      workItemId: oversizedResearch.id, operationId: 'oversized-research',
+    }, root, oversizedPorts)).rejects.toThrow('交付证据过长');
+    const afterSubmitFailure = await store.inspectStandaloneRun('collab-one', oversizedBinding.runId);
+    expect(afterSubmitFailure.workItems.map((entry) => entry.status)).toEqual(['revision', 'pending']);
+    expect(afterSubmitFailure.workItems[0]?.failureReason).toBe('交付证据过长');
   });
 });
