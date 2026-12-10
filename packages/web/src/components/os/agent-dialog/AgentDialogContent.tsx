@@ -17,7 +17,7 @@ import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-ag
 import { useAgentRegistryStore } from '@/store/agentRegistry';
 import { useSettingsStore } from '@/store/settingsStore';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
-import { deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { AgentStatus } from '@originos/core/types';
 import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
 import MessageList, { type Message } from './MessageList';
@@ -235,6 +235,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         entryId: agentId,
       });
       if (!restored || !transitionGuardRef.current.isCurrent(restoreToken)) return;
+      if (entryType === 'agent') {
+        const binding = await bindAgentWindowSession({ sessionId: selectedSessionId, projectId: agentId });
+        if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
+        if (!transitionGuardRef.current.isCurrent(restoreToken)) return;
+      }
       initializedSessionRef.current = selectedSessionId;
       setActiveSessionId(selectedSessionId);
       setShowHistory(false);
@@ -283,6 +288,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         const entryTypeMap: Record<string, EntryType> = {
           'role-agent': 'role-agent',
           'assistant': 'agent',
+          'agent': 'agent',
+          'unknown': 'agent',
           'project': 'project',
           'skill': 'skill',
         };
@@ -321,6 +328,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         );
         if (!transitionGuardRef.current.isCurrent(initializationToken)) {
           return;
+        }
+        if (entryType === 'agent') {
+          const binding = await bindAgentWindowSession({ sessionId, projectId: agentId });
+          if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
+          if (!transitionGuardRef.current.isCurrent(initializationToken)) return;
         }
         initializedSessionRef.current = sessionId;
         setActiveSessionId(sessionId);
@@ -503,7 +515,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         projectId: `agent-${agentId}`,
         projectName: displayName,
         basePath: `data/agents/${agentId}`,
-        entryType: resolvedAgentType as 'agent' | 'role-agent',
+        entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
         entryId: agentId,
       },
       {
@@ -565,7 +577,15 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       </div>
     ) : null;
 
-  if (resolvedAgentType !== 'role-agent' && !agent) {
+  const isLauncherBackedAgent =
+    resolvedAgentType === 'role-agent'
+    || resolvedAgentType === 'assistant'
+    || resolvedAgentType === 'agent'
+    || resolvedAgentType === 'unknown'
+    || resolvedAgentType === 'project'
+    || resolvedAgentType === 'skill';
+
+  if (!isLauncherBackedAgent && !agent) {
     return (
       <div className="flex items-center justify-center h-full text-gray-500">
         Agent not found
@@ -577,7 +597,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     <div className="flex flex-col h-full text-gray-800 dark:text-gray-200">
       <div className="native-drag-region p-4 border-b border-white/20 dark:border-white/10">
         <div className="flex items-center gap-3">
-          <span className="text-3xl">{agent?.icon || '🎭'}</span>
+          <span className="text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
           <div className="flex-1">
             <div className="flex items-center gap-2">
               <h2 className="font-semibold text-lg text-gray-900 dark:text-white">

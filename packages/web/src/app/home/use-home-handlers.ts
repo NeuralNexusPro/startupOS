@@ -287,6 +287,7 @@ export function useHomeHandlers(input: {
         const agentId = detail.agentId as string;
         const agentName = (detail.agentName as string) || agentId;
         const agentType = (detail.agentType as string) || 'role-agent';
+        const entryType = agentType === 'role-agent' ? 'role-agent' : 'agent';
         windowManager.openComponentWindow(
           `agent-dialog-${agentId}`,
           agentName,
@@ -295,7 +296,7 @@ export function useHomeHandlers(input: {
           {
             position: { width: 800, height: 600 },
             constraints: { minWidth: 500, minHeight: 400 },
-            metadata: { entryType: agentType, entryId: agentId, sessionId: agentId, projectId: agentId },
+            metadata: { entryType, entryId: agentId, sessionId: agentId, projectId: agentId },
           }
         );
         return;
@@ -750,7 +751,12 @@ export function useHomeHandlers(input: {
           { agentId: agent.id, agentName: agent.name, agentType: agent.agentType },
           {
             position: { width: 800, height: 600 },
-            metadata: { entryType: agent.agentType || 'agent', entryId: agent.id, sessionId: agent.id, projectId: agent.id },
+            metadata: {
+              entryType: agent.agentType === 'role-agent' ? 'role-agent' : 'agent',
+              entryId: agent.id,
+              sessionId: agent.id,
+              projectId: agent.id,
+            },
           }
         );
       },

@@ -225,10 +225,28 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 						assistantTurnFinalized = true;
 						void finishUpdate();
 					} else if (event.type === "tool_start") {
-						const toolName = (event.data as { toolName?: string })?.toolName;
-						if (toolName) setProgressMessage(`正在执行: ${toolName}`);
+						const data = event.data as { toolCallId?: string; toolName?: string; args?: unknown } | undefined;
+						if (data?.toolName) {
+							setProgressMessage(`正在执行: ${data.toolName}`);
+							emitEvent({
+								type: "tool_execution_start",
+								toolCallId: data.toolCallId,
+								toolName: data.toolName,
+								args: data.args,
+							});
+						}
 					} else if (event.type === "tool_end") {
+						const data = event.data as { toolCallId?: string; toolName?: string; result?: unknown; isError?: boolean } | undefined;
 						setProgressMessage(null);
+						if (data?.toolName) {
+							emitEvent({
+								type: "tool_execution_end",
+								toolCallId: data.toolCallId,
+								toolName: data.toolName,
+								result: data.result,
+								isError: data.isError,
+							});
+						}
 					} else if (event.type === "artifact_changed") {
 						setArtifactVersion(v => v + 1);
 					} else if (event.type === "error") {
@@ -433,9 +451,25 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 							const data = event.data as { toolCallId?: string; toolName?: string; args?: unknown };
 							if (data.toolName) {
 								setProgressMessage(`正在执行: ${data.toolName}`);
+								emitEvent({
+									type: "tool_execution_start",
+									toolCallId: data.toolCallId,
+									toolName: data.toolName,
+									args: data.args,
+								});
 							}
 						} else if (event.type === "tool_end") {
+							const data = event.data as { toolCallId?: string; toolName?: string; result?: unknown; isError?: boolean };
 							setProgressMessage(null);
+							if (data.toolName) {
+								emitEvent({
+									type: "tool_execution_end",
+									toolCallId: data.toolCallId,
+									toolName: data.toolName,
+									result: data.result,
+									isError: data.isError,
+								});
+							}
 						} else if (event.type === "artifact_changed") {
 							setArtifactVersion(v => v + 1);
 						} else if (event.type === "status") {

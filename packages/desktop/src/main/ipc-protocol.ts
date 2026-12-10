@@ -32,6 +32,7 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_UPDATE: 'agent:session:update',
   AGENT_SESSION_DELETE: 'agent:session:delete',
   AGENT_SESSION_DESTROY: 'agent:session:destroy',
+  AGENT_SESSION_BIND_WINDOW: 'agent:session:bind-window',
   AGENT_SESSION_STATISTICS: 'agent:session:statistics',
   AGENT_SESSION_SUMMARY: 'agent:session:summary',
   AGENT_SESSION_MESSAGE: 'agent:session:message',
