@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
+
+import { NextResponse } from 'next/server';
 
 import { prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '@originos/core/lib/features/solution';
@@ -19,10 +20,10 @@ export async function GET(request: Request): Promise<NextResponse> {
   const url = new URL(request.url);
   const definitionId = url.searchParams.get('definitionId') ?? '';
   const runId = url.searchParams.get('runId') ?? '';
-  if (!definitionId) return NextResponse.json({ error: '协作运行标识无效' }, { status: 400 });
+  if (!definitionId) {return NextResponse.json({ error: '协作运行标识无效' }, { status: 400 });}
   try {
     const execution = store();
-    if (!runId) return NextResponse.json({ data: await execution.listStandaloneRuns(definitionId) });
+    if (!runId) {return NextResponse.json({ data: await execution.listStandaloneRuns(definitionId) });}
     const workItemId = url.searchParams.get('evidenceFor');
     return NextResponse.json({ data: workItemId
       ? await execution.readStandaloneEvidence(definitionId, runId, workItemId)
@@ -67,7 +68,7 @@ export async function PATCH(request: Request): Promise<NextResponse> {
       const ledger = await execution.inspectStandaloneRun(body.definitionId, body.runId);
       const item = ledger.workItems.find((entry) => entry.id === body.workItemId);
       const reviewer = item?.approverName;
-      if (!reviewer) return NextResponse.json({ error: '交付任务缺少指定审批人' }, { status: 400 });
+      if (!reviewer) {return NextResponse.json({ error: '交付任务缺少指定审批人' }, { status: 400 });}
       const payloadHash = createHash('sha256').update(JSON.stringify({
         decision: body.decision, note: body.note, evidenceHash: item.workerReceipt?.evidenceHash,
       })).digest('hex');

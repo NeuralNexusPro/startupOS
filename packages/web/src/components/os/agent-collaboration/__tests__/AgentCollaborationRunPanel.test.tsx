@@ -1,9 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AgentCollaborationRunPanel } from '../AgentCollaborationRunPanel';
+
 import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import type { StandaloneRunLedger } from '@originos/core/modules/collaboration-runtime/facade';
-import { AgentCollaborationRunPanel } from '../AgentCollaborationRunPanel';
 
 const definition = {
   id: 'collab-one', version: 1, status: 'published', name: '写作协作', goal: '完成短文',
@@ -42,9 +43,9 @@ describe('AgentCollaborationRunPanel', () => {
     const calls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) as { action?: string; workItemId?: string; decision?: string } : undefined;
-      if (url.includes('definitionId=collab-one') && !url.includes('runId=')) return { ok: true, json: async () => ({ data: [] }) };
-      if (init?.method === 'POST') return { ok: true, json: async () => ({ data: ledger('pending', 'pending') }) };
-      if (url.includes('evidenceFor=')) return { ok: true, json: async () => ({ data: '提纲证据' }) };
+      if (url.includes('definitionId=collab-one') && !url.includes('runId=')) {return { ok: true, json: async () => ({ data: [] }) };}
+      if (init?.method === 'POST') {return { ok: true, json: async () => ({ data: ledger('pending', 'pending') }) };}
+      if (url.includes('evidenceFor=')) {return { ok: true, json: async () => ({ data: '提纲证据' }) };}
       if (body?.action === 'execute') {
         calls.push(body.workItemId ?? '');
         return { ok: true, json: async () => ({ data: body.workItemId?.endsWith('outline')

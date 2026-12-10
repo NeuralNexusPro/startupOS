@@ -12,7 +12,7 @@ const statusNames: Record<StandaloneWorkItemState['status'], string> = {
   waiting_hitl: '待人工验收', completed: '已完成', failed: '失败',
 };
 
-export function AgentCollaborationRunPanel({ definition }: { definition: AgentCollaborationDefinition }): React.JSX.Element {
+export const AgentCollaborationRunPanel = ({ definition }: { definition: AgentCollaborationDefinition }): React.JSX.Element => {
   const [run, setRun] = useState<StandaloneRunLedger | null>(null);
   const [runs, setRuns] = useState<StandaloneRunLedger[]>([]);
   const [busy, setBusy] = useState(false);
@@ -24,7 +24,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
     const query = new URLSearchParams({ definitionId: definition.id, runId });
     const response = await fetch(`/api/agent-collaborations/runs?${query}`);
     const result = await response.json() as { data?: StandaloneRunLedger; error?: string };
-    if (!response.ok || !result.data) throw new Error(result.error || '无法读取协作运行');
+    if (!response.ok || !result.data) {throw new Error(result.error || '无法读取协作运行');}
     setRun(result.data);
     setRuns((current) => [result.data!, ...current.filter((entry) => entry.runId !== runId)]);
     return result.data;
@@ -35,11 +35,11 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
       const query = new URLSearchParams({ definitionId: definition.id });
       const response = await fetch(`/api/agent-collaborations/runs?${query}`);
       const result = await response.json() as { data?: StandaloneRunLedger[]; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '无法恢复协作运行');
+      if (!response.ok || !result.data) {throw new Error(result.error || '无法恢复协作运行');}
       const matching = result.data.filter((entry) => entry.definitionVersion === definition.version);
       setRuns((current) => [...current, ...matching.filter((entry) => !current.some((saved) => saved.runId === entry.runId))]);
       const preferred = matching[0];
-      if (preferred) setRun((current) => current ?? preferred);
+      if (preferred) {setRun((current) => current ?? preferred);}
     })().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : '无法恢复协作运行'));
   }, [definition.id, definition.version]);
 
@@ -51,7 +51,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
         body: JSON.stringify({ definitionId: definition.id, version: definition.version }),
       });
       const result = await response.json() as { data?: StandaloneRunLedger; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '无法启动协作运行');
+      if (!response.ok || !result.data) {throw new Error(result.error || '无法启动协作运行');}
       setRun(result.data);
       setRuns((current) => [result.data!, ...current]);
     } catch (reason) { setError(reason instanceof Error ? reason.message : '无法启动协作运行'); }
@@ -59,7 +59,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
   };
 
   const execute = async (item: StandaloneWorkItemState, operationId = `execute-${crypto.randomUUID()}`): Promise<void> => {
-    if (!run) return;
+    if (!run) {return;}
     setBusy(true); setError(''); setEvidence(null);
     try {
       const response = await fetch('/api/agent-collaborations/runs', {
@@ -68,7 +68,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
           workItemId: item.id, operationId }),
       });
       const result = await response.json() as { data?: StandaloneRunLedger; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '交付执行失败');
+      if (!response.ok || !result.data) {throw new Error(result.error || '交付执行失败');}
       setRun(result.data);
       setRuns((current) => [result.data!, ...current.filter((entry) => entry.runId !== result.data!.runId)]);
     } catch (reason) {
@@ -78,23 +78,23 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
   };
 
   const showEvidence = async (item: StandaloneWorkItemState): Promise<void> => {
-    if (!run) return;
+    if (!run) {return;}
     setError('');
     try {
       const query = new URLSearchParams({ definitionId: definition.id, runId: run.runId, evidenceFor: item.id });
       const response = await fetch(`/api/agent-collaborations/runs?${query}`);
       const result = await response.json() as { data?: string; error?: string };
-      if (!response.ok || typeof result.data !== 'string') throw new Error(result.error || '无法读取交付证据');
+      if (!response.ok || typeof result.data !== 'string') {throw new Error(result.error || '无法读取交付证据');}
       setEvidence({ workItemId: item.id, content: result.data });
     } catch (reason) { setError(reason instanceof Error ? reason.message : '无法读取交付证据'); }
   };
 
   const decide = async (item: StandaloneWorkItemState, decision: Decision): Promise<void> => {
-    if (!run || !item.approverName) return;
+    if (!run || !item.approverName) {return;}
     setBusy(true); setError('');
     try {
       const note = reviewNote.trim();
-      if (decision !== 'approve' && !note) throw new Error('退回或要求修改时请填写原因');
+      if (decision !== 'approve' && !note) {throw new Error('退回或要求修改时请填写原因');}
       const response = await fetch('/api/agent-collaborations/runs', {
         method: 'PATCH', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'decide', definitionId: definition.id, runId: run.runId,
@@ -103,7 +103,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
           expectedRunRevision: run.revision, expectedWorkItemRevision: item.revision }),
       });
       const result = await response.json() as { data?: StandaloneRunLedger; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '验收操作失败');
+      if (!response.ok || !result.data) {throw new Error(result.error || '验收操作失败');}
       setRun(result.data); setReviewNote(''); setEvidence(null);
       setRuns((current) => [result.data!, ...current.filter((entry) => entry.runId !== result.data!.runId)]);
     } catch (reason) {
@@ -117,7 +117,7 @@ export function AgentCollaborationRunPanel({ definition }: { definition: AgentCo
       <div><h3 className="font-semibold">协作运行看板</h3><p className="text-xs text-muted-foreground">按已发布的 v{definition.version} 契约执行，交付验收后才开放下游任务。</p></div>
       <button type="button" onClick={() => void start()} disabled={busy} className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50">{run ? '开始新运行' : '启动协作'}</button>
     </div>
-    {runs.length > 1 && <label className="block space-y-1 text-xs text-muted-foreground">历史运行<select value={run?.runId ?? ''} onChange={(event) => { const selected = runs.find((entry) => entry.runId === event.target.value); if (selected) { setRun(selected); setEvidence(null); } }} className="block w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground">{runs.map((entry) => <option key={entry.runId} value={entry.runId}>{new Date(entry.createdAt).toLocaleString()} · {entry.status === 'completed' ? '已完成' : '进行中'}</option>)}</select></label>}
+    {runs.length > 1 && <label className="block space-y-1 text-xs text-muted-foreground">历史运行<select value={run?.runId ?? ''} disabled={busy} onChange={(event) => { const selected = runs.find((entry) => entry.runId === event.target.value); if (selected) { setRun(selected); setEvidence(null); } }} className="block w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground disabled:opacity-50">{runs.map((entry) => <option key={entry.runId} value={entry.runId}>{new Date(entry.createdAt).toLocaleString()} · {entry.status === 'completed' ? '已完成' : '进行中'}</option>)}</select></label>}
     {run && <>
       <p className="text-xs text-muted-foreground">运行 {run.runId} · {run.status === 'completed' ? '全部完成' : run.status === 'prepared' ? '待执行' : '进行中'} · 修订 {run.revision}</p>
       {run.workItems.map((item) => {
