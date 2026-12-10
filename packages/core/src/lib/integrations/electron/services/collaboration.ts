@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../../types/chat-image';
 import { getIpcRenderer, isElectron } from '../env';
 import { IPC_CHANNELS, type IpcResponse } from '../ipc-protocol';
 import { normalizeRuntimeLLMConfig } from '../../pi-agent/llm-config';
@@ -8,7 +9,7 @@ async function readJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message =
       payload && typeof payload === 'object' && 'error' in payload
-        ? JSON.stringify((payload as { error: unknown }).error)
+        ? (payload as { error?: { message?: string } }).error?.message || response.statusText
         : response.statusText;
     throw new Error(message);
   }
@@ -114,20 +115,21 @@ export async function sendCollaborationMessage(
   workerId?: string,
   llmConfig?: import('../../pi-agent/llm-config').RuntimeLLMConfig | null,
   intent: CollaborationMessageIntent = workerId ? 'hitl_response' : 'auto',
+  images?: ChatImageReference[],
 ): Promise<IpcResponse<unknown>> {
   const normalizedLlmConfig = normalizeRuntimeLLMConfig(llmConfig);
 
   if (isElectron()) {
     return getIpcRenderer().invoke<IpcResponse<unknown>>(
       IPC_CHANNELS.COLLAB_SESSION_MESSAGE_POST,
-      { sessionId, message, workerId, llmConfig: normalizedLlmConfig, intent }
+      { sessionId, message, workerId, llmConfig: normalizedLlmConfig, intent, images }
     );
   }
 
   const response = await fetch(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, to: 'supervisor', workerId, llmConfig: normalizedLlmConfig, intent }),
+    body: JSON.stringify({ message, to: 'supervisor', workerId, llmConfig: normalizedLlmConfig, intent, images }),
   });
   return readJsonResponse<IpcResponse<unknown>>(response);
 }

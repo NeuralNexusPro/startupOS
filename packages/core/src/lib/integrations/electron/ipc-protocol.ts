@@ -180,6 +180,7 @@ export interface IpcResponse<T = unknown> {
 }
 
 export interface WorkspaceUploadFileInput {
+  mimeType?: string;
   name: string;
   content: ArrayBuffer | string;
   encoding?: 'arrayBuffer' | 'base64';
@@ -191,6 +192,7 @@ export interface WorkspaceUploadRequest {
 }
 
 export interface WorkspaceUploadedFile {
+  mimeType?: string;
   name: string;
   path: string;
   size: number;
@@ -267,6 +269,7 @@ export interface AgentProjectStartResponse {
 }
 
 export interface AgentProjectMessageRequest {
+  images?: import("../../../types/chat-image").ChatImageReference[];
   projectId: string;
   content: string;
   sessionId?: string;

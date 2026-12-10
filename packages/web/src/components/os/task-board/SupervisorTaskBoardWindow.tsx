@@ -34,6 +34,7 @@ import { MultiAgentLauncher, type FormalHitlReplyRequest } from '@originos/core/
 import { MarkdownContent } from '@/components/ui/chat-message';
 import { AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } from '@/components/ui/chat-message';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import { ChatComposerLayout, ChatComposerSpacer } from '@/components/ui/chat-composer-layout';
 import { useFileUpload } from '@/lib/hooks/use-file-upload';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { CollaborationTopology, RuntimeEvent } from '@originos/core/modules/collaboration-runtime/session/types';
@@ -527,6 +528,8 @@ const CollaborationConversationPanel = ({ projectId, projectName, collapsed, onT
           uiDeps={{
             MarkdownContent,
             ChatInputBar,
+            ChatComposerLayout,
+            ChatComposerSpacer,
             AskUserQuestionComponent,
             parseAskUserQuestion,
             removeYamlBlock,

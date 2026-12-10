@@ -1,5 +1,6 @@
 import {
   createSessionTransitionGuard,
+  findReusableEmptySessionId,
   shouldAutoStartSession,
 } from '../session-transition-guard';
 
@@ -44,5 +45,36 @@ describe('Agent dialog session transition guard', () => {
       messageCount: 0,
       isThinking: false,
     })).toBe(true);
+  });
+
+  it('reuses greeting-only sessions but not sessions with a real user turn', () => {
+    expect(findReusableEmptySessionId([
+      { sessionId: 'welcome', messageCount: 2, userMessageCount: 0 },
+    ])).toBe('welcome');
+    expect(findReusableEmptySessionId([
+      { sessionId: 'started', messageCount: 3, userMessageCount: 1 },
+    ])).toBeNull();
+  });
+
+  it('reuses the latest session when it has zero messages', () => {
+    expect(findReusableEmptySessionId([
+      { sessionId: 'latest-empty', messageCount: 0 },
+      { sessionId: 'older-used', messageCount: 5 },
+    ])).toBe('latest-empty');
+  });
+
+  it('does not reuse an older empty session when the latest session already has messages', () => {
+    expect(findReusableEmptySessionId([
+      { sessionId: 'latest-used', messageCount: 3 },
+      { sessionId: 'older-empty', messageCount: 0 },
+    ])).toBeNull();
+    expect(findReusableEmptySessionId([])).toBeNull();
+  });
+
+  it('skips an excluded session when checking for a reusable empty session', () => {
+    expect(findReusableEmptySessionId([
+      { sessionId: 'deleted-empty', messageCount: 0 },
+      { sessionId: 'next-empty', messageCount: 0 },
+    ], 'deleted-empty')).toBe('next-empty');
   });
 });

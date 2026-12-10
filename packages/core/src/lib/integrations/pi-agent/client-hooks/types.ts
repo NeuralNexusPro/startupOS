@@ -4,9 +4,11 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference, ChatModelCapability } from '../../../../types/chat-image';
+
 import type { ProjectContext } from "../types";
 import type { RuntimeLLMConfig } from "../llm-config";
-import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../types/agent";
+import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 import type {
 	RestoreAgentSessionRequest,
 	RestoreAgentSessionResult,
@@ -32,6 +34,8 @@ export type ClientAgentEvent =
  */
 export interface UseClientPiAgentState {
 	// === State ===
+	modelCapability?: ChatModelCapability;
+	workingDirectory?: string;
 	isInitialized: boolean;
 	isRunning: boolean;
 	isThinking: boolean;
@@ -54,6 +58,7 @@ export interface UseClientPiAgentState {
 		id?: string;
 		role: "user" | "assistant" | "system" | "tool" | "toolResult";
 		content: string;
+		images?: ChatImageReference[];
 		timestamp?: number;
 		isStreaming?: boolean;
 		usage?: AgentTokenUsage;
@@ -72,8 +77,8 @@ export interface UseClientPiAgentState {
 		request: RestoreAgentSessionRequest
 	) => Promise<RestoreAgentSessionResult | null>;
 	destroy: () => void;
-	sendMessage: (message: string) => Promise<void>;
-	sendMessageStream: (message: string) => Promise<void>;
+	sendMessage: (message: string, images?: ChatImageReference[]) => Promise<void>;
+	sendMessageStream: (message: string, images?: ChatImageReference[]) => Promise<void>;
 	abort: () => void;
 	updateProjectContext: (context: Partial<ProjectContext>) => void;
 	setSystemPrompt: (prompt: string) => void;
@@ -89,6 +94,7 @@ export type ClientHookMessage = {
 	id?: string;
 	role: "user" | "assistant" | "system" | "tool" | "toolResult";
 	content: string;
+	images?: ChatImageReference[];
 	timestamp?: number;
 	isStreaming?: boolean;
 	usage?: AgentTokenUsage;

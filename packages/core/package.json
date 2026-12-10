@@ -16,6 +16,8 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./types/chat-image": "./src/types/chat-image.ts",
+    "./lib/integrations/pi-agent/chat-images": "./src/lib/integrations/pi-agent/chat-images.ts",
     "./lib/features/agent": "./src/lib/features/agent/index.ts",
     "./lib/features/agent/cognitive/pattern": "./src/lib/features/agent/cognitive/pattern/index.ts",
     "./lib/features/agent/defaults": "./src/lib/features/agent/defaults.ts",
@@ -72,6 +74,7 @@
     "./lib/features/user-config/types": "./src/lib/features/user-config/index.ts",
     "./lib/features/user-registry": "./src/lib/features/user-registry/index.ts",
     "./lib/features/user-registry/types": "./src/lib/features/user-registry/index.ts",
+    "./lib/hooks/use-file-upload": "./src/lib/hooks/use-file-upload.ts",
     "./lib/hooks/use-workspace": "./src/lib/hooks/use-workspace.ts",
     "./lib/integrations/electron": "./src/lib/integrations/electron/index.ts",
     "./lib/integrations/electron/env": "./src/lib/integrations/electron/env.ts",

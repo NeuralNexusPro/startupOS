@@ -1,4 +1,5 @@
 'use client';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
 
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { Loader2, Sparkles, Network, MessageSquare, FolderOpen } from 'lucide-react';
@@ -10,7 +11,7 @@ import { SolutionList } from './SolutionList';
 import { WorkspaceWindow } from '@/components/os/workspace';
 import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/client-hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { SolutionContractPublishingContainer } from './SolutionContractPublishingContainer';
 import { SolutionOutputAcceptancePanel } from './SolutionOutputAcceptancePanel';
@@ -18,6 +19,7 @@ import { SolutionOutputAcceptancePanel } from './SolutionOutputAcceptancePanel';
 import type { SolutionDesignStatus } from '@originos/core/lib/features/solution';
 
 interface Message {
+  images?: ChatImageReference[];
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
@@ -73,9 +75,12 @@ export function SolutionDesign({
     artifactVersion,
     initialize,
     sendMessageStream,
+    workingDirectory,
+    modelCapability,
     uiState,
     abort,
   } = usePiAgent();
+  const supportsVision = useSessionVision(modelCapability);
 
   // Convert piMessages to CUIDialogPanel format, filtering out historical
   // messages and the auto-start user message bubble
@@ -83,16 +88,17 @@ export function SolutionDesign({
     const autoContent = autoStartContentRef.current;
     const cutoff = displayFromRef.current;
     const mapped = (piMessages || [])
-      .filter((m: any) => {
+      .filter((m) => {
         // Skip messages from before this mount (historical)
         if (m.timestamp && m.timestamp < cutoff) return false;
         // Skip the auto-start user message
         if (m.role === 'user' && autoContent && m.content === autoContent) return false;
         return true;
       })
-      .map((m: any) => ({
+      .map((m) => ({
         role: m.role as 'user' | 'assistant',
         content: m.content,
+        images: m.images,
         timestamp: m.timestamp || Date.now(),
         isStreaming: m.isStreaming,
       }));
@@ -261,13 +267,14 @@ export function SolutionDesign({
     }
   };
 
-  const handleSendMessage = async (content: string) => {
+  const handleSendMessage = async (content: string, images?: ChatImageReference[]) => {
     try {
-      await sendMessageStream(content);
+      await sendMessageStream(content, images);
     } catch (error) {
       console.error('Failed to send message:', error);
       const message = error instanceof Error ? error.message : 'Unknown error';
       setLocalMessages(prev => [...prev, { role: 'assistant', content: `消息发送失败：${message}`, timestamp: Date.now() }]);
+      throw error;
     }
   };
 
@@ -435,7 +442,8 @@ export function SolutionDesign({
                   messages={messages}
                   isLoading={isThinking}
                   onSendMessage={handleSendMessage}
-                  uploadBasePath={`data/projects/${projectId}`}
+                  uploadBasePath={workingDirectory}
+                  supportsVision={supportsVision}
                   onStop={abort}
                   isGenerating={isRunning || isThinking}
                 />
@@ -495,7 +503,7 @@ export function SolutionDesign({
                     setActiveTab('chat');
                     void handleSendMessage(
                       `请基于方案 ${manifest.solutionVersion} 创建一个新版本。`
-                    );
+                    ).catch(console.error);
                   }}
                 />
               </div>
@@ -511,7 +519,7 @@ export function SolutionDesign({
                     setActiveTab('chat');
                     void handleSendMessage(
                       `请基于方案 ${manifest.solutionVersion} 创建一个新版本。`
-                    );
+                    ).catch(console.error);
                   }}
                 />
               </div>

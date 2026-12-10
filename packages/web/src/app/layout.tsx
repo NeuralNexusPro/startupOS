@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import "@/styles/globals.css";
 import "@xyflow/react/dist/style.css";
 import GlobalSpotlight from "@/components/os/GlobalSpotlight";
+import { ToastHost } from "@/components/ui/toast-host";
 
 export const metadata: Metadata = {
   title: "OriginOS",
@@ -18,6 +19,7 @@ export default function RootLayout({ children }: RootLayoutProps) {
       <body>
         {children}
         <GlobalSpotlight />
+        <ToastHost />
       </body>
     </html>
   );

@@ -33,6 +33,24 @@ function indexFilePath(dataRoot: string, projectId: string | null): string {
 }
 
 describe('AgentSessionService sessions index sidecar', () => {
+  it('tracks real user turns and rebuilds legacy indexes missing that count', async () => {
+    const service = new AgentSessionService();
+    await service.createSession({
+      sessionId: 'welcome-only', projectId: 'welcome-project', projectName: 'Expert', agentType: 'role-agent',
+      projectContext: { projectId: 'welcome-project', projectName: 'Expert' },
+    });
+    await service.addMessage('welcome-only', { role: 'user', content: '你好！请根据你的人设做一段简短有趣的自我介绍。' }, 'welcome-project');
+    await service.addMessage('welcome-only', { role: 'assistant', content: '你好，我是架构师。' }, 'welcome-project');
+    expect((await service.listSessions('welcome-project'))[0]).toMatchObject({ messageCount: 2, userMessageCount: 0 });
+    const indexPath = indexFilePath(directory, 'welcome-project');
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+    for (const entry of index.data.entries) delete entry.userMessageCount;
+    fs.writeFileSync(indexPath, JSON.stringify(index));
+    expect((await service.listSessions('welcome-project'))[0]).toMatchObject({ messageCount: 2, userMessageCount: 0 });
+    await service.addMessage('welcome-only', { role: 'user', content: '你好' }, 'welcome-project');
+    expect((await service.listSessions('welcome-project'))[0]).toMatchObject({ messageCount: 3, userMessageCount: 1 });
+  });
+
   it('rebuilds the index on first list, then serves subsequent lists without reading session files', async () => {
     const service = new AgentSessionService();
     const session = await service.createSession({
@@ -149,5 +167,26 @@ describe('AgentSessionService sessions index sidecar', () => {
     expect(first).toEqual(second);
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+  });
+
+  it('deletes a project-scoped session, updates the index, and returns false when missing', async () => {
+    const service = new AgentSessionService();
+    await service.createSession({
+      sessionId: 'to-delete', projectId: 'project-del', projectName: 'PDEL',
+      projectContext: { projectId: 'project-del', projectName: 'PDEL' },
+    });
+    await service.createSession({
+      sessionId: 'keep-me', projectId: 'project-del', projectName: 'PDEL',
+      projectContext: { projectId: 'project-del', projectName: 'PDEL' },
+    });
+
+    // Wrong/missing projectId must return false and leave the project session intact
+    expect(await service.deleteSession('to-delete')).toBe(false);
+    expect((await service.listSessions('project-del')).map((s) => s.sessionId).sort()).toEqual(['keep-me', 'to-delete']);
+
+    // Correct projectId deletes the file and updates the index immediately
+    expect(await service.deleteSession('to-delete', 'project-del')).toBe(true);
+    expect(await service.deleteSession('to-delete', 'project-del')).toBe(false);
+    expect((await service.listSessions('project-del')).map((s) => s.sessionId)).toEqual(['keep-me']);
   });
 });

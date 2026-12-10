@@ -5,6 +5,7 @@ import { Loader2, Wrench } from 'lucide-react';
 import type { AgentContextTokenEstimate, AgentTokenUsage } from '@originos/core/types';
 import { summarizeSessionTokenUsage } from '@originos/core/lib/integrations/pi-agent/token-usage';
 import { cn } from '@originos/core/lib/utils';
+import { ChatComposerSpacer } from '../chat-composer-layout';
 import { sanitizeAgentDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import ToolExecutionFrame, { type ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import { MarkdownContent, normalizeAskUserQuestion, parseAskUserQuestion, removeYamlBlock, AskUserQuestionComponent, type ChatMessageData } from '@/components/ui/chat-message';
@@ -336,6 +337,7 @@ export function ChatMessageList({
       )}
 
       {footerContent}
+      <ChatComposerSpacer scrollRef={listRef} />
       </div>
     </div>
   );

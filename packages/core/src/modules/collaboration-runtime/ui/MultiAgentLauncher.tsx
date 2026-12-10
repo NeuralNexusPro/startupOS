@@ -6,7 +6,8 @@ import { FolderKanban, Loader2, Network, X, ChevronRight } from "lucide-react";
 import { TopologyGraph } from "./TopologyGraph";
 import { useCollaborationUi, type AgentActivity, type ForegroundMessage, type CoordinationGroup } from "./store";
 import { useSSEConnection, preconnect } from "./use-sse";
-import type { CollaborationRuntimeUiDeps, UploadedFileDisplay, UploadedFile } from "./ui-deps";
+import { useChatAttachments } from "../../../lib/hooks/use-file-upload";
+import type { CollaborationRuntimeUiDeps } from "./ui-deps";
 import { getCollaborationTopology, createCollaborationSession, executeCollaborationSession, sendCollaborationMessage } from "../../../lib/integrations/electron/services/collaboration";
 import type { RuntimeLLMConfig } from "../../../lib/integrations/pi-agent/llm-config";
 
@@ -116,7 +117,7 @@ function formatWorkerEvents(agentId: string, events: RuntimeEvent[]) {
 interface HitlCardProps {
   req: { eventId: string; workerId: string; workerName: string; question: string; timestamp: string; formal?: { options: readonly string[] } };
   resolveAgentName: (id: string) => string;
-  onReply: (answer: string) => void;
+  onReply: (answer: string) => void | boolean | Promise<void | boolean>;
   disabled: boolean;
   uploading?: boolean;
   onUpload?: () => void;
@@ -130,13 +131,13 @@ function HitlCard({ req, resolveAgentName, onReply, disabled }: HitlCardProps) {
       {req.formal && (
         <div className="flex gap-2 px-3 pt-3">
           {req.formal.options.includes("approve") && (
-            <button type="button" disabled={disabled} onClick={() => onReply("approve")}
+            <button type="button" disabled={disabled} onClick={() => { void Promise.resolve(onReply("approve")).catch(() => {}); }}
               className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
               批准并继续
             </button>
           )}
           {req.formal.options.includes("reject") && (
-            <button type="button" disabled={disabled} onClick={() => onReply("reject")}
+            <button type="button" disabled={disabled} onClick={() => { void Promise.resolve(onReply("reject")).catch(() => {}); }}
               className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50">
               拒绝
             </button>
@@ -144,13 +145,14 @@ function HitlCard({ req, resolveAgentName, onReply, disabled }: HitlCardProps) {
         </div>
       )}
       <ChatInputBar
+        draftKey={req.eventId}
         onSubmit={onReply}
         disabled={disabled}
         placeholder={req.formal
           ? "填写修改意见或其他处理要求…"
           : displayName ? `回复 ${displayName} 的问题…` : "输入回复…"}
         lightBg
-        className="bg-yellow-50/80"
+        className="bg-transparent"
       />
     </div>
   );
@@ -322,16 +324,16 @@ export const MultiAgentLauncher: React.FC<MultiAgentLauncherProps> = ({
   onFormalHitlReply,
 }) => {
   const { useFileUpload } = uiDeps;
-  const { MarkdownContent, ChatInputBar, AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } = uiDeps;
+  const { MarkdownContent, ChatInputBar, ChatComposerLayout, ChatComposerSpacer, AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } = uiDeps;
   const [phase, setPhase] = useState<Phase>("idle");
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const currentSessionRef = useRef(sessionId);
+  currentSessionRef.current = sessionId;
   const [error, setError] = useState<string | null>(null);
   const [topology, setTopology] = useState<CollaborationTopology | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   // showTopology removed — topology is always shown in right panel when available
-  const [uploadedFiles, setUploadedFiles] = useState<UploadedFileDisplay[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+
   const autoStarted = useRef(false);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
@@ -551,46 +553,31 @@ export const MultiAgentLauncher: React.FC<MultiAgentLauncherProps> = ({
     [sessionId, projectId],
   );
 
-  const handleFileUploaded = useCallback((files: UploadedFile[]) => {
-    setUploadedFiles((prev) => [...prev, ...files.map((f) => ({ name: f.name, path: f.path, size: f.size }))]);
-  }, []);
+  const attachments = useChatAttachments(uploadBasePath, sessionId ?? projectId, useFileUpload);
+  const { handleUpload, uploadedFiles, uploading, uploadError } = attachments;
 
-  const handleUpload = useFileUpload({
-    basePath: uploadBasePath,
-    onUploaded: handleFileUploaded,
-    onError: (err) => setUploadError(err.message),
-    onStateChange: (state) => {
-      setUploading(state === "uploading");
-      if (state !== "error") setUploadError(null);
-    },
-  });
-
-  const submitReply = useCallback(async (message: string, workerId?: string) => {
-    if (!message.trim() || sessionId === null) return;
-
-    let fullMessage = message.trim();
-    if (uploadedFiles.length > 0) {
-      const fileRefs = uploadedFiles.map((f) => `[附件: ${f.name}${f.path ? ` (${f.path})` : ""}]`).join("\n");
-      fullMessage = `${fullMessage}\n\n${fileRefs}`;
-    }
-    setUploadedFiles([]);
-
-    setPendingUserMessage({
-      id: `pending-${Date.now()}`,
-      role: "user",
-      text: fullMessage,
-      timestamp: new Date().toISOString(),
-    });
-
-    const result = await sendCollaborationMessage(sessionId, fullMessage, workerId, llmConfig);
-
-    if (!result.success) {
-      setError(result.error?.message || "发送失败");
-      setPendingUserMessage(null);
-    } else {
-      setPhase("running");
-    }
-  }, [sessionId, phase, uploadedFiles, llmConfig]);
+  const submitReply = async (message: string, workerId?: string) => {
+    if (sessionId === null) return false;
+    const send = async (content: string, images: import("../../../types/chat-image").ChatImageReference[]) => {
+      setPendingUserMessage({ id: `pending-${Date.now()}`, role: "user",
+        text: [content, ...images.map(image => `[图片: ${image.name ?? image.path}]`)].filter(Boolean).join("\n"),
+        timestamp: new Date().toISOString(),
+      });
+      try {
+        const result = await sendCollaborationMessage(sessionId, content, workerId, llmConfig, undefined, images);
+        if (currentSessionRef.current !== sessionId) return false;
+        if (!result.success) throw new Error(result.error?.message || "发送失败");
+        setPhase("running");
+        return true;
+      } catch (error) {
+        if (currentSessionRef.current !== sessionId) throw error;
+        setPendingUserMessage(null);
+        setError(error instanceof Error ? error.message : "发送失败");
+        throw error;
+      }
+    };
+    return workerId ? send(message, []) : attachments.submit(message, send);
+  };
 
   const agentNames: Record<string, string> = topology !== null
     ? Object.fromEntries(Object.entries(topology.agents).map(([id, a]) => [id, (a as { name: string }).name]))
@@ -721,169 +708,13 @@ export const MultiAgentLauncher: React.FC<MultiAgentLauncherProps> = ({
       <div className="min-h-0 flex-1 overflow-hidden flex">
 
         {/* Left: Chat + Input */}
-        <div className="flex h-full flex-col overflow-hidden border-r border-gray-100 bg-gray-50/50" style={{ width: conversationOnly ? '100%' : topology !== null ? (selectedAgentId ? '35%' : '50%') : '100%', transition: 'width 0.2s' }}>
+        <div className="flex h-full min-w-0 flex-col overflow-hidden border-r border-gray-100 bg-gray-50/50" style={{ width: conversationOnly ? '100%' : topology !== null ? (selectedAgentId ? '35%' : '50%') : '100%', transition: 'width 0.2s' }}>
 
-          {/* Launching skeleton */}
-          {isLaunching && allDisplayMessages.length === 0 && (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 py-10">
-              <div className="flex items-center gap-2">
-                <Loader2 className="h-4 w-4 animate-spin text-primary" />
-                <span className="text-sm text-gray-500">
-                  {phase === "creating" ? "正在创建协作会话…" : "正在启动 Supervisor…"}
-                </span>
-              </div>
-              <p className="text-xs text-gray-400">Supervisor 就绪后将开始协调各 Agent</p>
-            </div>
-          )}
-
-          {/* Message thread */}
-          {(!isLaunching || allDisplayMessages.length > 0) && (
-            <div ref={chatScrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-              {allDisplayMessages.length === 0 ? (
-                <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-gray-200 bg-white/60 text-xs text-gray-400">
-                  等待 Supervisor 开始协调…
-                </div>
-              ) : (
-                allDisplayMessages.map((msg) => {
-                  // Coordination group — collapsible
-                  if (msg.role === "coordination-group") {
-                    const grp = msg as CoordinationGroup;
-                    const expanded = expandedGroups.has(grp.id);
-                    return (
-                      <div key={grp.id} className="pl-4">
-                        <button
-                          onClick={() => setExpandedGroups((prev) => {
-                            const next = new Set(prev);
-                            if (expanded) next.delete(grp.id); else next.add(grp.id);
-                            return next;
-                          })}
-                          className="flex items-center gap-1.5 text-xs text-gray-400 hover:text-gray-600"
-                        >
-                          <ChevronRight className={`h-3 w-3 flex-shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`} />
-                          <span>Supervisor 协调了 {grp.items.length} 个步骤</span>
-                        </button>
-                        {expanded && (
-                          <div className="mt-1.5 space-y-1 border-l border-gray-100 pl-4">
-                            {grp.items.map((item) => {
-                              const type = item.coordinationType ?? "general";
-                              return (
-                                <div key={item.id} className="flex items-center gap-1.5">
-                                  <ChevronRight className={`h-3 w-3 flex-shrink-0 ${COORDINATION_STYLE[type] ?? "text-gray-400"}`} />
-                                  <span className={`text-xs ${COORDINATION_STYLE[type] ?? "text-gray-400"}`}>{item.text}</span>
-                                  <span className="text-[10px] text-gray-300">{new Date(item.timestamp).toLocaleTimeString()}</span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }
-
-                  const m = msg as ForegroundMessage;
-
-                  // Coordination pill — inline
-                  if (m.isCoordination) {
-                    const type = m.coordinationType ?? "general";
-                    return (
-                      <div key={m.id} className="flex items-center gap-1.5 pl-6">
-                        <ChevronRight className={`h-3 w-3 flex-shrink-0 ${COORDINATION_STYLE[type] ?? "text-gray-400"}`} />
-                        <span className={`text-xs ${COORDINATION_STYLE[type] ?? "text-gray-400"}`}>{m.text}</span>
-                        <span className="text-[10px] text-gray-300">{new Date(m.timestamp).toLocaleTimeString()}</span>
-                      </div>
-                    );
-                  }
-
-                  // Chat bubble
-                  return (
-                    <div key={m.id} className={`flex items-start gap-2 ${m.role === "user" ? "justify-end" : "justify-start"}`}>
-                      {m.role === "supervisor" && (
-                        <div className="mt-2.5 h-2 w-2 flex-shrink-0 rounded-full bg-blue-500" />
-                      )}
-                      <div
-                        className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm ${
-                          m.role === "user"
-                            ? "rounded-tr-sm bg-primary text-white"
-                            : m.isHitl
-                              ? "rounded-tl-sm border border-yellow-200 bg-yellow-50 text-yellow-800"
-                              : "rounded-tl-sm bg-gray-100 text-gray-900"
-                        }`}
-                      >
-                        {m.isHitl && m.onBehalfOf && (
-                          <div className="mb-1.5 text-[11px] font-semibold text-yellow-600">
-                            代 {resolveAgentName(m.onBehalfOf)} 询问
-                          </div>
-                        )}
-                        {m.role === "user" ? (
-                          <div className="whitespace-pre-wrap break-words">{m.text}</div>
-                        ) : (() => {
-                          const parsedQuestion = parseAskUserQuestion(m.text);
-                          const displayContent = parsedQuestion ? removeYamlBlock(m.text) : m.text;
-                          return (
-                            <>
-                              {displayContent && (
-                                <div className="prose prose-sm max-w-none prose-p:leading-relaxed">
-                                  <MarkdownContent content={displayContent} />
-                                </div>
-                              )}
-                              {parsedQuestion && (
-                                <AskUserQuestionComponent
-                                  parsedQuestion={parsedQuestion}
-                                  onAnswer={(labels) => { void submitReply(labels.join(", "), m.workerId); }}
-                                  disabled={isLaunching}
-                                />
-                              )}
-                            </>
-                          );
-                        })()}
-                        <div className={`mt-1 text-right text-xs ${m.role === "user" ? "text-white/70" : "text-gray-500"}`}>
-                          {new Date(m.timestamp).toLocaleTimeString()}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-
-              {/* Thinking dots */}
-              {isRunning && !isAwaitingHitl && (
-                <div className="flex items-start gap-2 pl-4">
-                  <div className="mt-2.5 h-2 w-2 flex-shrink-0 rounded-full bg-blue-500" />
-                  <div className="rounded-2xl rounded-tl-sm bg-gray-100 px-4 py-3">
-                    <div className="flex items-center gap-1.5">
-                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "0ms" }} />
-                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "150ms" }} />
-                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "300ms" }} />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 多 HITL 并发卡片 */}
-          {pendingHitlRequests.map((req) => (
-            <HitlCard
-              key={req.eventId}
-              req={req}
-              resolveAgentName={resolveAgentName}
-              onReply={(answer) => {
-                if (req.formal && onFormalHitlReply) {
-                  void onFormalHitlReply({ eventId: req.eventId, ...req.formal }, answer);
-                  return;
-                }
-                void submitReply(answer, req.workerId);
-              }}
-              disabled={isLaunching}
-              uploading={uploading}
-              onUpload={sessionId ? handleUpload : undefined}
-            />
-          ))}
-
-          {/* Greeting / completed input area — hidden when HITL card is present */}
-          {(isGreeting || isRunning || phase === "completed" || phase === "error") && !isAwaitingHitl && (
+          <ChatComposerLayout composer={(isGreeting || isRunning || phase === "completed" || phase === "error") && !isAwaitingHitl && (
             <ChatInputBar
-              onSubmit={(msg) => { void submitReply(msg); }}
+              draftKey={sessionId ?? projectId}
+              onPasteFiles={handleUpload}
+              onSubmit={(msg) => submitReply(msg)}
               disabled={isLaunching || pendingUserMessage !== null}
               placeholder={
                 isGreeting ? "输入协作目标，按 Enter 发送…"
@@ -893,16 +724,171 @@ export const MultiAgentLauncher: React.FC<MultiAgentLauncherProps> = ({
               }
               onUpload={sessionId ? handleUpload : undefined}
               uploadedFiles={uploadedFiles}
-              onRemoveFile={(idx) => {
-                if (idx === -1) setUploadError(null);
-                else setUploadedFiles((prev) => prev.filter((_, i) => i !== idx));
-              }}
+              onRemoveFile={attachments.onRemoveFile}
               uploadError={uploadError}
               uploading={uploading}
               lightBg
-              className="border-t border-gray-100 bg-white"
             />
-          )}
+          )}>
+            {/* Launching skeleton */}
+            {isLaunching && allDisplayMessages.length === 0 && (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 py-10">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                  <span className="text-sm text-gray-500">
+                    {phase === "creating" ? "正在创建协作会话…" : "正在启动 Supervisor…"}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-400">Supervisor 就绪后将开始协调各 Agent</p>
+              </div>
+            )}
+
+            {/* Message thread */}
+            {(!isLaunching || allDisplayMessages.length > 0) && (
+              <div ref={chatScrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                {allDisplayMessages.length === 0 ? (
+                  <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-gray-200 bg-white/60 text-xs text-gray-400">
+                    等待 Supervisor 开始协调…
+                  </div>
+                ) : (
+                  allDisplayMessages.map((msg) => {
+                    // Coordination group — collapsible
+                    if (msg.role === "coordination-group") {
+                      const grp = msg as CoordinationGroup;
+                      const expanded = expandedGroups.has(grp.id);
+                      return (
+                        <div key={grp.id} className="pl-4">
+                          <button
+                            onClick={() => setExpandedGroups((prev) => {
+                              const next = new Set(prev);
+                              if (expanded) next.delete(grp.id); else next.add(grp.id);
+                              return next;
+                            })}
+                            className="flex items-center gap-1.5 text-xs text-gray-400 hover:text-gray-600"
+                          >
+                            <ChevronRight className={`h-3 w-3 flex-shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`} />
+                            <span>Supervisor 协调了 {grp.items.length} 个步骤</span>
+                          </button>
+                          {expanded && (
+                            <div className="mt-1.5 space-y-1 border-l border-gray-100 pl-4">
+                              {grp.items.map((item) => {
+                                const type = item.coordinationType ?? "general";
+                                return (
+                                  <div key={item.id} className="flex items-center gap-1.5">
+                                    <ChevronRight className={`h-3 w-3 flex-shrink-0 ${COORDINATION_STYLE[type] ?? "text-gray-400"}`} />
+                                    <span className={`text-xs ${COORDINATION_STYLE[type] ?? "text-gray-400"}`}>{item.text}</span>
+                                    <span className="text-[10px] text-gray-300">{new Date(item.timestamp).toLocaleTimeString()}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    const m = msg as ForegroundMessage;
+
+                    // Coordination pill — inline
+                    if (m.isCoordination) {
+                      const type = m.coordinationType ?? "general";
+                      return (
+                        <div key={m.id} className="flex items-center gap-1.5 pl-6">
+                          <ChevronRight className={`h-3 w-3 flex-shrink-0 ${COORDINATION_STYLE[type] ?? "text-gray-400"}`} />
+                          <span className={`text-xs ${COORDINATION_STYLE[type] ?? "text-gray-400"}`}>{m.text}</span>
+                          <span className="text-[10px] text-gray-300">{new Date(m.timestamp).toLocaleTimeString()}</span>
+                        </div>
+                      );
+                    }
+
+                    // Chat bubble
+                    return (
+                      <div key={m.id} className={`flex items-start gap-2 ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+                        {m.role === "supervisor" && (
+                          <div className="mt-2.5 h-2 w-2 flex-shrink-0 rounded-full bg-blue-500" />
+                        )}
+                        <div
+                          className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm ${
+                            m.role === "user"
+                              ? "rounded-tr-sm bg-primary text-white"
+                              : m.isHitl
+                                ? "rounded-tl-sm border border-yellow-200 bg-yellow-50 text-yellow-800"
+                                : "rounded-tl-sm bg-gray-100 text-gray-900"
+                          }`}
+                        >
+                          {m.isHitl && m.onBehalfOf && (
+                            <div className="mb-1.5 text-[11px] font-semibold text-yellow-600">
+                              代 {resolveAgentName(m.onBehalfOf)} 询问
+                            </div>
+                          )}
+                          {m.role === "user" ? (
+                            <div className="whitespace-pre-wrap break-words">{m.text}</div>
+                          ) : (() => {
+                            const parsedQuestion = parseAskUserQuestion(m.text);
+                            const displayContent = parsedQuestion ? removeYamlBlock(m.text) : m.text;
+                            return (
+                              <>
+                                {displayContent && (
+                                  <div className="prose prose-sm max-w-none prose-p:leading-relaxed">
+                                    <MarkdownContent content={displayContent} />
+                                  </div>
+                                )}
+                                {parsedQuestion && (
+                                  <AskUserQuestionComponent
+                                    parsedQuestion={parsedQuestion}
+                                    onAnswer={(labels) => { void submitReply(labels.join(", "), m.workerId).catch(() => {}); }}
+                                    disabled={isLaunching}
+                                  />
+                                )}
+                              </>
+                            );
+                          })()}
+                          <div className={`mt-1 text-right text-xs ${m.role === "user" ? "text-white/70" : "text-gray-500"}`}>
+                            {new Date(m.timestamp).toLocaleTimeString()}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+
+                {/* Thinking dots */}
+                {isRunning && !isAwaitingHitl && (
+                  <div className="flex items-start gap-2 pl-4">
+                    <div className="mt-2.5 h-2 w-2 flex-shrink-0 rounded-full bg-blue-500" />
+                    <div className="rounded-2xl rounded-tl-sm bg-gray-100 px-4 py-3">
+                      <div className="flex items-center gap-1.5">
+                        <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "0ms" }} />
+                        <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "150ms" }} />
+                        <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: "300ms" }} />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <ChatComposerSpacer scrollRef={chatScrollRef} />
+              </div>
+            )}
+
+          </ChatComposerLayout>
+
+          {/* 多 HITL 并发卡片 */}
+          {pendingHitlRequests.map((req) => (
+            <HitlCard
+              key={req.eventId}
+              req={req}
+              resolveAgentName={resolveAgentName}
+              onReply={(answer) => {
+                if (req.formal && onFormalHitlReply) {
+                  return onFormalHitlReply({ eventId: req.eventId, ...req.formal }, answer);
+                }
+                return submitReply(answer, req.workerId);
+              }}
+              disabled={isLaunching}
+              uploading={uploading}
+              onUpload={sessionId ? handleUpload : undefined}
+            />
+          ))}
+
         </div>
 
         {/* Worker detail drawer */}

@@ -24,7 +24,7 @@ async function readJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message =
       payload && typeof payload === 'object' && 'error' in payload
-        ? JSON.stringify((payload as { error: unknown }).error)
+        ? (payload as { error?: { message?: string } }).error?.message || response.statusText
         : response.statusText;
     throw new Error(message);
   }
@@ -53,9 +53,11 @@ async function readWebAgentProjectStream(
   projectId: string,
   handlers: AgentProjectStreamHandlers
 ): Promise<void> {
-  if (!response.ok || !response.body) {
-    throw new Error(response.statusText || 'Failed to start agent project stream');
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null;
+    throw new Error(payload?.error?.message || response.statusText || '发送失败');
   }
+  if (!response.body) throw new Error('响应流为空');
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -169,8 +171,9 @@ export async function sendProjectAgentMessage(
     // Subscribe to streaming events BEFORE invoking the message handler.
     // The IPC handler broadcasts events via AGENT_EVENT with projectId in payload.
     // We keep the listener active until done/error, then unsubscribe.
+    let unsubscribe: () => void = () => {};
     const streamPromise = new Promise<void>((resolve) => {
-      const unsubscribe = ipc.on(IPC_CHANNELS.AGENT_EVENT, (payload: unknown) => {
+      unsubscribe = ipc.on(IPC_CHANNELS.AGENT_EVENT, (payload: unknown) => {
         const raw = typeof payload === 'string' ? JSON.parse(payload) : payload;
         const event = parseAgentProjectStreamEvent(raw);
         if (!event || event.projectId !== request.projectId) {
@@ -197,24 +200,18 @@ export async function sendProjectAgentMessage(
       });
     });
 
-    // Start the message processing (fire-and-forget on main process side)
-    const response = await ipc.invoke<IpcResponse<AgentProjectMessageResponse>>(
-      IPC_CHANNELS.AGENT_PROJECT_MESSAGE,
-      request
-    );
-
-    if (!response.success) {
-      return response;
+    try {
+      const response = await ipc.invoke<IpcResponse<AgentProjectMessageResponse>>(
+        IPC_CHANNELS.AGENT_PROJECT_MESSAGE,
+        request
+      );
+      if (!response.success) return response;
+      await streamPromise;
+      return { success: true, data: { started: true }, timestamp: new Date().toISOString() };
+    } finally {
+      // Rejected image requests never emit done/error, so release this listener here too.
+      unsubscribe();
     }
-
-    // Wait for the stream to complete (done/error event)
-    await streamPromise;
-
-    return {
-      success: true,
-      data: { started: true },
-      timestamp: new Date().toISOString(),
-    };
   }
 
   const response = await fetch(`/api/agent/projects/${encodeURIComponent(request.projectId)}/messages`, {
@@ -225,6 +222,7 @@ export async function sendProjectAgentMessage(
     },
     body: JSON.stringify({
       content: request.content,
+      images: request.images,
       sessionId: request.sessionId,
       llmConfig: request.llmConfig,
     }),

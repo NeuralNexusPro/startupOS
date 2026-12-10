@@ -19,6 +19,7 @@
  * 环境变量: AGENT_PROJECT_ID, AGENT_ID, AGENT_WORKING_DIR
  */
 
+import type { ChatImageReference } from '../../../types/chat-image.js';
 import { existsSync } from 'node:fs';
 import process from "node:process";
 import path from 'node:path';
@@ -110,6 +111,7 @@ if (isPackaged) {
 
 /** Runtime → Worker 命令 */
 interface WorkerCommand {
+  images?: ChatImageReference[];
   type: "initialize" | "prompt" | "abort" | "shutdown" | "resume" | "tool_result";
   config?: {
     projectId: string;
@@ -137,6 +139,7 @@ interface WorkerMessage {
 }
 
 type WorkerModelConfig = {
+  supportsVision?: boolean;
   provider?: string;
   id?: string;
   model?: string;
@@ -204,6 +207,7 @@ async function createWorkerModel(modelConfig?: WorkerModelConfig): Promise<unkno
       authToken: modelConfig.authToken,
       model: modelConfig.model ?? modelConfig.id,
       maxTokens: modelConfig.maxTokens,
+      supportsVision: modelConfig.supportsVision,
       anthropicCredentialSource: modelConfig.anthropicCredentialSource,
       mapping: modelConfig.mapping,
     });
@@ -2000,7 +2004,7 @@ class AgentWorker {
   }
 
   /** 处理用户消息 */
-  async handleMessage(message: string): Promise<void> {
+  async handleMessage(message: string, images?: ChatImageReference[]): Promise<void> {
     if (!this.initialized) {
       sendError("Agent not initialized");
       return;
@@ -2043,10 +2047,11 @@ class AgentWorker {
         const msgs: unknown[] = agent?.agent?.state?.messages ?? [];
         console.error(`[AgentWorker] Message history count: ${msgs.length}`);
 
-        await agent.prompt(message);
+        agent.setChatImageRoot(this.workingDirectory);
+        await agent.prompt(message, images);
         console.error(`[AgentWorker] originOSAgent.prompt() resolved in ${Date.now() - t0}ms`);
       } else if (this.persistentAgent) {
-        await (this.persistentAgent as any).handleMessage(message);
+        await (this.persistentAgent as any).handleMessage(message, undefined, images);
         console.error(`[AgentWorker] persistentAgent.handleMessage() resolved in ${Date.now() - t0}ms`);
       } else {
         console.error(`[AgentWorker] ERROR: No agent instance available!`);
@@ -2492,7 +2497,7 @@ async function processCommand(commandStr: string): Promise<void> {
         messageChars: (command.message ?? "").length,
       });
       try {
-        await worker.handleMessage(command.message ?? "");
+        await worker.handleMessage(command.message ?? "", command.images);
         // Check if agent paused for human review
         if (worker.pausedForHumanReview) {
           logRuntime("worker.command.prompt.waiting", {

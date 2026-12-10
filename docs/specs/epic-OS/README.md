@@ -581,3 +581,7 @@ OS.12 (Office Reader) ← OS.7 + OS.10
 ---
 
 **等待批准后开始开发**
+
+## OS.24 多模态对话输入与识图配置
+
+[Story OS.24](story-OS.24/README.md)：已实现并集成，自动化验证通过，待实机视觉验收；Task OS.24-T1 对应 add-multimodal-chat-composer。

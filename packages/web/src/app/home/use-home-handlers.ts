@@ -294,7 +294,7 @@ export function useHomeHandlers(input: {
           AgentDialogContent,
           { agentId, agentName, agentType },
           {
-            position: { width: 800, height: 600 },
+            position: { width: 1200, height: 800 },
             constraints: { minWidth: 500, minHeight: 400 },
             metadata: { entryType, entryId: agentId, sessionId: agentId, projectId: agentId },
           }
@@ -467,7 +467,7 @@ export function useHomeHandlers(input: {
       AgentDialogContent,
       { agentId: target.entryId, agentName, agentType, initialMessage: target.initialMessage },
       {
-        position: { width: 800, height: 600 },
+        position: { width: 1200, height: 800 },
         metadata: { entryType: target.entryType, entryId: target.entryId, sessionId: target.entryId, projectId: target.entryId },
       }
     );
@@ -750,7 +750,7 @@ export function useHomeHandlers(input: {
           AgentDialogContent,
           { agentId: agent.id, agentName: agent.name, agentType: agent.agentType },
           {
-            position: { width: 800, height: 600 },
+            position: { width: 1200, height: 800 },
             metadata: {
               entryType: agent.agentType === 'role-agent' ? 'role-agent' : 'agent',
               entryId: agent.id,

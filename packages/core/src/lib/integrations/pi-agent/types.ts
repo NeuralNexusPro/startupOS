@@ -500,6 +500,7 @@ export interface SessionData {
 	 * 模型信息
 	 */
 	model: {
+		supportsVision?: boolean;
 		provider: string;
 		id: string;
 	};
