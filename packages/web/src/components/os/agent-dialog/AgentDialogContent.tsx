@@ -30,6 +30,7 @@ import { WorkspaceWindow } from '@/components/os/workspace';
 import { EntryExportButton } from '@/components/os/EntryExportButton';
 import {
   createSessionTransitionGuard,
+  findReusableEmptySessionId,
   shouldAutoStartSession,
 } from './session-transition-guard';
 import { AgentTaskDraftCard } from './AgentTaskDraftCard';
@@ -85,12 +86,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   const initializedSessionRef = useRef<string | null>(null);
   const isInitializingSessionRef = useRef<string | null>(null);
 
-  // Generate a stable sessionId (survives StrictMode double-mount)
-  const fallbackSessionIdRef = useRef<string | null>(null);
-  if (!fallbackSessionIdRef.current) {
-    fallbackSessionIdRef.current = `agent-${agentId}-${Date.now()}`;
-  }
-  const sessionId = activeSessionId || fallbackSessionIdRef.current;
+  // Resolved on mount: reuse the latest empty session if present, otherwise create a fresh one
+  const sessionId = activeSessionId;
   const taskRuntimeSupported = supportsAgentTaskRuntime(resolvedAgentType);
 
   const {
@@ -196,19 +193,39 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     setTaskDraft(null);
   }, [sessionId]);
 
-  // Create a new session: always start fresh
-  const createNewSession = useCallback(() => {
-    const newId = `agent-${agentId}-${Date.now()}`;
-    transitionGuardRef.current.invalidate();
-    pendingNewSessionRef.current = {
-      target: newId,
-      previous: activeSessionId ?? initializedSessionRef.current,
+  // Resolve initial session on mount: reuse latest empty session if available
+  useEffect(() => {
+    let cancelled = false;
+    setActiveSessionId(null);
+
+    const resolveInitialSession = async () => {
+      try {
+        const result = await listAgentSessions(agentId);
+        if (cancelled) return;
+        const sessions = result.success && Array.isArray((result.data as { sessions?: unknown[] })?.sessions)
+          ? (result.data as { sessions: SessionHistoryItem[] }).sessions.map((s) => ({
+            sessionId: s.sessionId,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            messageCount: s.messageCount,
+            summary: s.summary,
+          }))
+          : [];
+        setSessionHistory(sessions);
+        const reusableSessionId = findReusableEmptySessionId(sessions);
+        setActiveSessionId(reusableSessionId ?? `agent-${agentId}-${Date.now()}`);
+      } catch (error) {
+        if (cancelled) return;
+        console.error('[AgentDialogContent] Failed to resolve initial session:', error);
+        setActiveSessionId(`agent-${agentId}-${Date.now()}`);
+      }
     };
-    setSwitchingSessionId(newId);
-    setActiveSessionId(newId);
-    setShowHistory(false);
-    hasAutoStartedRef.current = false;
-  }, [activeSessionId, agentId]);
+
+    void resolveInitialSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId]);
 
   // Select an existing session
   const selectSession = useCallback(async (selectedSessionId: string) => {
@@ -252,17 +269,45 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     }
   }, [activeSessionId, agentId, loadSessionHistory, resolvedAgentType, restoreSession]);
 
+  // Create a new session, reusing an already-empty current or latest session unless forced
+  const createNewSession = useCallback((options?: { force?: boolean; excludeSessionId?: string }) => {
+    if (!options?.force && activeSessionId && messages.length === 0 && !isRunning && !isThinking) {
+      setShowHistory(false);
+      return;
+    }
+
+    const reusableSessionId = findReusableEmptySessionId(
+      sessionHistory,
+      options?.excludeSessionId ?? (options?.force ? activeSessionId : undefined),
+    );
+    if (reusableSessionId && reusableSessionId !== activeSessionId) {
+      void selectSession(reusableSessionId);
+      return;
+    }
+
+    const newId = `agent-${agentId}-${Date.now()}`;
+    transitionGuardRef.current.invalidate();
+    pendingNewSessionRef.current = {
+      target: newId,
+      previous: activeSessionId ?? initializedSessionRef.current,
+    };
+    setSwitchingSessionId(newId);
+    setActiveSessionId(newId);
+    setShowHistory(false);
+    hasAutoStartedRef.current = false;
+  }, [activeSessionId, agentId, isRunning, isThinking, messages.length, selectSession, sessionHistory]);
+
   // Delete a session
   const deleteSession = useCallback(async (e: React.MouseEvent, sessionIdToDelete: string) => {
     e.stopPropagation();
     try {
-      const response = await deleteAgentSession(sessionIdToDelete);
+      const response = await deleteAgentSession(sessionIdToDelete, agentId);
       if (response.success) {
         // Remove from history list
         setSessionHistory(prev => prev.filter(s => s.sessionId !== sessionIdToDelete));
-        // If the deleted session is currently active, start a new session
+        // If the deleted session is currently active, switch to another empty session or start a new one
         if (activeSessionId === sessionIdToDelete) {
-          createNewSession();
+          createNewSession({ force: true, excludeSessionId: sessionIdToDelete });
         }
       }
     } catch (error) {
@@ -639,7 +684,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
                     <div className="p-2">
                       {/* New session button */}
                       <button
-                        onClick={createNewSession}
+                        onClick={() => createNewSession()}
                         disabled={Boolean(switchingSessionId) || isRestoring}
                         className="w-full text-left px-3 py-2.5 rounded-lg bg-primary/5 hover:bg-primary/10 text-primary transition-colors border border-primary/20 mb-1"
                       >

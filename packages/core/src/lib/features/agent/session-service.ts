@@ -286,7 +286,17 @@ export class AgentSessionService {
    * Delete session
    */
   async deleteSession(sessionId: string, projectId?: string): Promise<boolean> {
-    return this.store.delete(this.getSessionPath(sessionId, projectId));
+    const sessionPath = this.getSessionPath(sessionId, projectId);
+    const existed = await this.store.exists(sessionPath);
+    if (!existed) {
+      return false;
+    }
+
+    const deleted = await this.store.delete(sessionPath);
+    if (deleted) {
+      await this.removeIndexEntry(sessionId, sessionPath);
+    }
+    return deleted;
   }
 
   /**
@@ -676,6 +686,30 @@ export class AgentSessionService {
     } catch (error) {
       // 索引维护失败不影响会话写入本身；下次 listSessions 会回退全量扫描重建
       console.warn('[AgentSessionService] Failed to update session index entry:', error);
+    }
+  }
+
+  private async removeIndexEntry(sessionId: string, sessionPath: string): Promise<void> {
+    try {
+      const sessionsDir = sessionPath.slice(0, sessionPath.lastIndexOf('/') + 1);
+      const indexPath = this.getIndexPath(sessionsDir);
+      const indexData = await this.store.read<SessionIndexFile>(indexPath);
+      if (indexData?.data?.version !== '1' || !Array.isArray(indexData.data.entries)) {
+        return;
+      }
+
+      const next = indexData.data.entries.filter((entry) => entry.sessionId !== sessionId);
+      if (next.length === indexData.data.entries.length) {
+        return;
+      }
+
+      await this.store.write(indexPath, {
+        version: '1' as const,
+        updatedAt: new Date().toISOString(),
+        entries: next,
+      });
+    } catch (error) {
+      console.warn('[AgentSessionService] Failed to remove session index entry:', error);
     }
   }
 

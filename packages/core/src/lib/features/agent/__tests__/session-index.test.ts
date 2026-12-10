@@ -150,4 +150,25 @@ describe('AgentSessionService sessions index sidecar', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
   });
+
+  it('deletes a project-scoped session, updates the index, and returns false when missing', async () => {
+    const service = new AgentSessionService();
+    await service.createSession({
+      sessionId: 'to-delete', projectId: 'project-del', projectName: 'PDEL',
+      projectContext: { projectId: 'project-del', projectName: 'PDEL' },
+    });
+    await service.createSession({
+      sessionId: 'keep-me', projectId: 'project-del', projectName: 'PDEL',
+      projectContext: { projectId: 'project-del', projectName: 'PDEL' },
+    });
+
+    // Wrong/missing projectId must return false and leave the project session intact
+    expect(await service.deleteSession('to-delete')).toBe(false);
+    expect((await service.listSessions('project-del')).map((s) => s.sessionId).sort()).toEqual(['keep-me', 'to-delete']);
+
+    // Correct projectId deletes the file and updates the index immediately
+    expect(await service.deleteSession('to-delete', 'project-del')).toBe(true);
+    expect(await service.deleteSession('to-delete', 'project-del')).toBe(false);
+    expect((await service.listSessions('project-del')).map((s) => s.sessionId)).toEqual(['keep-me']);
+  });
 });

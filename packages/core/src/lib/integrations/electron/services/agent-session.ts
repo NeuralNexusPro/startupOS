@@ -120,15 +120,16 @@ export async function updateAgentSession(sessionId: string, updates: Record<stri
 
 // ── Session Delete ────────────────────────────────────────────
 
-export async function deleteAgentSession(sessionId: string): Promise<IpcResponse<unknown>> {
+export async function deleteAgentSession(sessionId: string, projectId?: string): Promise<IpcResponse<unknown>> {
   if (isElectron()) {
     return getIpcRenderer().invoke<IpcResponse<unknown>>(
       IPC_CHANNELS.AGENT_SESSION_DELETE,
-      { sessionId }
+      { sessionId, projectId }
     );
   }
 
-  const response = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, {
+  const params = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+  const response = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}${params}`, {
     method: 'DELETE',
   });
   return readJsonResponse<IpcResponse<unknown>>(response);
