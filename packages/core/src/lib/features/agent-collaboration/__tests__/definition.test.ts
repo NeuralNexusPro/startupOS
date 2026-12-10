@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -109,6 +109,19 @@ describe('agent collaboration definition', () => {
     expect(existsSync(getAgentCollaborationRunDirectory('collab-one', binding.runId, dataRoot))).toBe(true);
     expect(await readAgentCollaborationRunBinding('collab-one', binding.runId, dataRoot)).toEqual(binding);
     expect(existsSync(path.join(dataRoot, 'projects'))).toBe(false);
+  });
+
+  it('rejects a frozen binding whose delivery owner was changed after preparation', async () => {
+    const dataRoot = root();
+    const agents = [{ id: 'agent-a', agentType: 'role-agent' as const }, { id: 'agent-b', agentType: 'assistant' as const }];
+    await saveAgentCollaboration(definition(), dataRoot);
+    await publishAgentCollaboration('collab-one', dataRoot, new Set(agents.map((agent) => agent.id)));
+    const binding = await prepareAgentCollaborationRun('collab-one', 1, dataRoot, agents);
+    const modified = { ...binding, plan: { ...binding.plan, levels: binding.plan.levels.map((level, index) =>
+      index === 0 ? level.map((step) => ({ ...step, agentId: 'agent-b' })) : level) } };
+    writeFileSync(path.join(getAgentCollaborationRunDirectory('collab-one', binding.runId, dataRoot), 'binding.json'), JSON.stringify(modified));
+    await expect(readAgentCollaborationRunBinding('collab-one', binding.runId, dataRoot))
+      .rejects.toThrow('与已发布契约不一致');
   });
 
   it('previews only a published version and keeps its order after a draft revision', async () => {

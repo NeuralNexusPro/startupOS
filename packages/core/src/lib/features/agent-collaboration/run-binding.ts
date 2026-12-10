@@ -67,5 +67,14 @@ export async function readAgentCollaborationRunBinding(
     || binding.plan.definitionVersion !== binding.definitionVersion || !Array.isArray(binding.plan.levels)) {
     throw new Error('协作运行绑定与作用域不匹配');
   }
+  const published = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion, root);
+  if (!published) throw new Error('协作运行绑定引用的已发布版本不存在');
+  const agents = binding.plan.levels.flat().map((step) => ({ id: step.agentId, agentType: step.agentType }));
+  let expected: AgentCollaborationExecutionPlan;
+  try { expected = buildAgentCollaborationExecutionPlan(published, agents); }
+  catch { throw new Error('协作运行绑定与已发布契约不一致'); }
+  if (JSON.stringify(binding.plan) !== JSON.stringify(expected)) {
+    throw new Error('协作运行绑定与已发布契约不一致');
+  }
   return binding;
 }
