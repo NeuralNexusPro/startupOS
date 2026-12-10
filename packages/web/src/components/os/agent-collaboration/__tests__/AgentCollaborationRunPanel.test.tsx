@@ -74,6 +74,7 @@ describe('AgentCollaborationRunPanel', () => {
     expect(screen.getByRole('button', { name: '等待上游验收' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '执行交付' }));
     await screen.findByText('待人工验收');
+    expect(screen.getByText('提纲清晰 · 人工判断')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '等待上游验收' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '通过' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '查看交付证据' }));

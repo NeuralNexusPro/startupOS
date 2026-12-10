@@ -132,8 +132,10 @@ export const AgentCollaborationRunPanel = ({ definition, reviewMode = false, pre
         return <div key={item.id} className="space-y-2 rounded-lg border border-border p-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{definition.deliveries.find((delivery) => delivery.id === item.deliveryId)?.title ?? item.deliveryId}</span><span className="text-muted-foreground">{statusNames[item.status]}</span></div>
           <p className="text-xs text-muted-foreground">负责助手：{item.assignedAgentId} · 交付：{item.outputArtifactRef}</p>
+          <div className="space-y-1 text-xs text-muted-foreground"><p>完成标准：</p><ul className="list-disc space-y-1 pl-5">{item.criteria.map((criterion) => <li key={criterion.id}>{criterion.description}{criterion.check === 'human' ? ' · 人工判断' : ' · 检查产物存在'}</li>)}</ul>{item.artifactPath && <p>产物路径：{item.artifactPath}</p>}</div>
           {item.machineReceipt?.reason && <p className="text-xs text-destructive">校验：{item.machineReceipt.reason}</p>}
           {item.failureReason && <p className="text-xs text-destructive">执行：{item.failureReason}</p>}
+          {item.approvalReceipt && <p className="text-xs text-muted-foreground">{item.approvalReceipt.approverName} · {{ approve: '已通过', reject: '已驳回', revise: '要求修改' }[item.approvalReceipt.decision]} · {new Date(item.approvalReceipt.decidedAt).toLocaleString()}{item.approvalReceipt.note ? ` · ${item.approvalReceipt.note}` : ''}</p>}
           {item.workerReceipt && <button type="button" onClick={() => void showEvidence(item)} className="text-sm font-medium text-primary">查看交付证据</button>}
           {evidence?.workItemId === item.id && <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-secondary p-3 text-xs">{evidence.content}</pre>}
           {(item.status === 'pending' || item.status === 'revision') && <button type="button" onClick={() => void execute(item)} disabled={busy || !ready} className="rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50">{ready ? '执行交付' : '等待上游验收'}</button>}
