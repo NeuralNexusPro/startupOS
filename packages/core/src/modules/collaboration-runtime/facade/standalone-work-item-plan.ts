@@ -44,11 +44,17 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
     readonly decidedAt: string;
     readonly note?: string;
   };
+  readonly workerReceipt?: {
+    readonly sessionId?: string;
+    readonly evidenceRef: string;
+    readonly evidenceHash: string;
+  };
+  readonly failureReason?: string;
 }
 
 export interface StandaloneRunOperation {
   readonly operationId: string;
-  readonly kind: 'claim' | 'submit' | 'decision';
+  readonly kind: 'claim' | 'submit' | 'decision' | 'failure';
   readonly workItemId: string;
   readonly payloadHash: string;
   readonly recordedAt: string;

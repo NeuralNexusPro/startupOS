@@ -52,7 +52,8 @@ describe('standalone run in collaboration execution store', () => {
     expect(retried.revision).toBe(2);
     const submitted = await store.submitStandaloneDelivery({ definitionId: 'collab-one', runId: binding.runId,
       workItemId: research.id, claimOperationId: 'claim-retry', operationId: 'submit-research',
-      payloadHash: 'sha256:research-output', expectedRunRevision: 2, expectedWorkItemRevision: 2 });
+      payloadHash: 'sha256:research-output', evidenceText: '研究结论与依据',
+      expectedRunRevision: 2, expectedWorkItemRevision: 2 });
     expect(submitted.workItems[0]?.status).toBe('waiting_hitl');
     await expect(store.claimStandaloneWorkItem({ ...claim, workItemId: plan.id, operationId: 'claim-plan',
       expectedRunRevision: 3 })).rejects.toThrow('上游交付尚未验收通过');
@@ -73,7 +74,8 @@ describe('standalone run in collaboration execution store', () => {
     expect(researchRetry.workItems[0]?.status).toBe('running');
     const resubmitted = await store.submitStandaloneDelivery({ definitionId: 'collab-one', runId: binding.runId,
       workItemId: research.id, claimOperationId: 'claim-after-reject', operationId: 'submit-after-reject',
-      payloadHash: 'sha256:revised-research', expectedRunRevision: 5, expectedWorkItemRevision: 5 });
+      payloadHash: 'sha256:revised-research', evidenceText: '补充了依据的研究结论',
+      expectedRunRevision: 5, expectedWorkItemRevision: 5 });
     expect(resubmitted.workItems[0]?.status).toBe('waiting_hitl');
     const approval = { definitionId: 'collab-one', runId: binding.runId,
       workItemId: research.id, operationId: 'approve-research', payloadHash: 'sha256:approval',
@@ -94,7 +96,7 @@ describe('standalone run in collaboration execution store', () => {
       operationId: 'claim-plan-retry', expectedRunRevision: 9, expectedWorkItemRevision: 2 });
     expect(planRetry.workItems[1]?.status).toBe('running');
     const artifactRoot = path.join(getAgentCollaborationRunDirectory('collab-one', binding.runId, root), 'artifacts');
-    mkdirSync(artifactRoot);
+    mkdirSync(artifactRoot, { recursive: true });
     writeFileSync(path.join(artifactRoot, 'plan.md'), '# 发布方案');
     const submitPlan = { definitionId: 'collab-one', runId: binding.runId,
       workItemId: plan.id, claimOperationId: 'claim-plan-retry', operationId: 'submit-plan',

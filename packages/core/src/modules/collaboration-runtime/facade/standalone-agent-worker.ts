@@ -1,0 +1,102 @@
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
+import type { StandaloneWorkItemState } from './standalone-work-item-plan';
+
+export interface StandaloneWorkerRequest {
+  readonly runId: string;
+  readonly operationId: string;
+  readonly goal: string;
+  readonly finalDeliverable: string;
+  readonly item: StandaloneWorkItemState;
+  readonly artifactRoot: string;
+  readonly upstreamArtifacts: readonly { name: string; path?: string }[];
+  readonly identity: StandaloneWorkerIdentity;
+}
+
+export interface StandaloneWorkerResult {
+  readonly sessionId: string;
+  readonly evidenceText: string;
+}
+
+export interface StandaloneWorkerPort {
+  execute(request: StandaloneWorkerRequest): Promise<StandaloneWorkerResult>;
+}
+
+export function standaloneWorkerSessionId(request: Pick<StandaloneWorkerRequest, 'runId' | 'item' | 'operationId'>): string {
+  const digest = createHash('sha256')
+    .update(`${request.runId}\0${request.item.id}\0${request.operationId}`)
+    .digest('hex').slice(0, 32);
+  return `acb-${digest}`;
+}
+
+export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest): string {
+  const output = request.item.artifactPath
+    ? path.join(request.artifactRoot, request.item.artifactPath)
+    : '在回复中提供可审阅的交付证据';
+  return [
+    `协作目标：${request.goal}`,
+    `最终交付物：${request.finalDeliverable}`,
+    `本轮交付任务：${request.item.deliveryId}`,
+    `执行操作：${request.operationId}`,
+    `交付物：${request.item.outputArtifactRef}`,
+    `交付位置：${output}`,
+    `外部输入：${request.item.externalInputs.join('；') || '无'}`,
+    `已验收上游交付：${request.upstreamArtifacts.map((artifact) =>
+      artifact.path ? `${artifact.name}（${artifact.path}）` : artifact.name).join('；') || '无'}`,
+    `完成标准：${request.item.criteria.map((criterion) => criterion.description).join('；')}`,
+    '请完成本轮任务并给出真实的产物和证据。若信息不足，说明缺口，不要声称已完成。',
+  ].join('\n');
+}
+
+function messageText(message: unknown): string {
+  if (!message || typeof message !== 'object') return '';
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((block) => block && typeof block === 'object'
+    && (block as { type?: unknown }).type === 'text'
+    && typeof (block as { text?: unknown }).text === 'string'
+      ? (block as { text: string }).text : '').join('');
+}
+
+/** Existing Assistant/RoleAgent launchers supply identity, tools and memory scope. */
+export const originOSStandaloneWorker: StandaloneWorkerPort = {
+  async execute(request): Promise<StandaloneWorkerResult> {
+    await fs.mkdir(request.artifactRoot, { recursive: true });
+    const sessionId = standaloneWorkerSessionId(request);
+    const { launch } = await import('../../../lib/features/services/launcher');
+    const { agentManager } = await import('../../../lib/features/agent/server');
+    const launched = await launch({
+      entryId: request.identity.entryId,
+      entryType: request.identity.entryType,
+      sessionId,
+      isWindowBound: false,
+    });
+    if (!launched.success || launched.sessionId !== sessionId) {
+      throw new Error(launched.error || '独立协作 Worker 启动失败');
+    }
+    const agent = agentManager.getAgent(sessionId);
+    if (!agent) throw new Error('独立协作 Worker 会话不存在');
+    const prompt = buildStandaloneWorkerPrompt(request);
+    const prior = (await agent.getSessionState()).messages;
+    const priorPromptIndex = prior.findIndex((message) => message && typeof message === 'object'
+      && 'role' in message && message.role === 'user' && messageText(message) === prompt);
+    if (priorPromptIndex >= 0) {
+      const recovered = prior.slice(priorPromptIndex + 1).find((message) => message && typeof message === 'object'
+        && 'role' in message && message.role === 'assistant' && messageText(message).trim());
+      if (recovered) return { sessionId, evidenceText: messageText(recovered).trim() };
+      throw new Error('Worker 上一轮执行尚无可恢复结果，请检查会话后重试');
+    }
+    const before = prior.length;
+    await agent.prompt(prompt);
+    const messages = (await agent.getSessionState()).messages.slice(before);
+    const evidenceText = [...messages].reverse()
+      .filter((message) => message && typeof message === 'object' && 'role' in message && message.role === 'assistant')
+      .map(messageText).find((text) => text.trim())?.trim() ?? '';
+    if (!evidenceText) throw new Error('Worker 未产生可审阅的交付证据');
+    return { sessionId, evidenceText };
+  },
+};
