@@ -136,7 +136,6 @@ jobs:
           fi
           test -s "$package_dir/bin/wecom-cli"
 
-
       - name: Verify controlled Pi Task Runtime development contract
         run: |
           pnpm --filter @originos/pi-agent-adapter build
