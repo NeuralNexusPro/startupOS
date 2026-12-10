@@ -18,12 +18,31 @@ const defaultPorts: StandaloneRunExecutionPorts = {
   resolveIdentity: (item) => resolveStandaloneWorkerIdentity(item),
 };
 
+const activeExecutions = new Map<string, Promise<StandaloneRunLedger>>();
+
 /** Execute one ready delivery. The ledger, never the Worker reply, decides acceptance. */
-export async function executeStandaloneWorkItem(
+export function executeStandaloneWorkItem(
   store: CollaborationExecutionStore,
   input: { definitionId: string; runId: string; workItemId: string; operationId: string },
   root = getDataRoot(),
   ports: StandaloneRunExecutionPorts = defaultPorts,
+): Promise<StandaloneRunLedger> {
+  const key = `${root}\0${input.definitionId}\0${input.runId}\0${input.workItemId}\0${input.operationId}`;
+  const active = activeExecutions.get(key);
+  if (active) return active;
+  const execution = runStandaloneWorkItem(store, input, root, ports);
+  activeExecutions.set(key, execution);
+  void execution.finally(() => {
+    if (activeExecutions.get(key) === execution) activeExecutions.delete(key);
+  }).catch(() => undefined);
+  return execution;
+}
+
+async function runStandaloneWorkItem(
+  store: CollaborationExecutionStore,
+  input: { definitionId: string; runId: string; workItemId: string; operationId: string },
+  root: string,
+  ports: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
   const binding = await readAgentCollaborationRunBinding(input.definitionId, input.runId, root);
   if (!binding) throw new Error('协作运行绑定不存在');
@@ -33,6 +52,10 @@ export async function executeStandaloneWorkItem(
   const priorClaim = before.operations.find((operation) => operation.operationId === input.operationId);
   if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status !== 'running') {
     return before;
+  }
+  if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status === 'running'
+    && (!item.leaseExpiresAt || Date.parse(item.leaseExpiresAt) > Date.now())) {
+    throw new Error('交付工作项仍由有效租约执行');
   }
   const step = binding.plan.levels.flat().find((candidate) => candidate.deliveryId === item.deliveryId);
   if (!step) throw new Error('交付工作项不在冻结计划中');

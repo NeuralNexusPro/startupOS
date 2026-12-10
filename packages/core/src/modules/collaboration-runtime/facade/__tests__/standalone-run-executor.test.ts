@@ -67,8 +67,13 @@ describe('standalone two-stage execution', () => {
       workItemId: researchId, operationId: 'approve-research', payloadHash: 'approval',
       approverName: '用户', decision: 'approve', expectedRunRevision: research.revision,
       expectedWorkItemRevision: research.workItems[0]!.revision });
-    const done = await executeStandaloneWorkItem(store, { definitionId: 'collab-one', runId: binding.runId,
-      workItemId: planId, operationId: 'execute-plan' }, root, ports);
+    const executePlan = { definitionId: 'collab-one', runId: binding.runId,
+      workItemId: planId, operationId: 'execute-plan' };
+    const [done, duplicate] = await Promise.all([
+      executeStandaloneWorkItem(store, executePlan, root, ports),
+      executeStandaloneWorkItem(store, executePlan, root, ports),
+    ]);
+    expect(duplicate).toEqual(done);
     expect(done.status).toBe('completed');
     expect(executed).toEqual(['research', 'research', 'plan']);
     expect(planInputPath).toBe(path.join(root, 'agent-collaborations', 'collab-one', 'runs', binding.runId, 'artifacts', 'research.md'));
