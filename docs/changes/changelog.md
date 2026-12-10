@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-10 — release：v0.5.6 桌面助手修复
+
+**类型**：release
+**影响模块**：桌面助手窗口、Pi Agent 会话、工具执行进度
+**摘要**：合入 [PR #11](https://github.com/NeuralNexusPro/startupOS/pull/11)，修复助手入口路由、工具进度显示、提问后等待用户回答和关闭窗口时的精确会话清理。版本说明见 [v0.5.6](releases/v0.5.6/changelog.md)。
+
 ## 2026-12-09 — fix：防止运行中任务被空闲清理中断
 
 **类型**：fix
