@@ -134,15 +134,30 @@ export function runPath(
   projectId: string,
   runId: string,
 ): string {
-  identifier(projectId, 'projectId');
+  return resolveCollaborationRunLedgerPath(ctx.dataRoot, { kind: 'project', projectId }, runId);
+}
+
+export type CollaborationRunScope =
+  | { readonly kind: 'project'; readonly projectId: string }
+  | { readonly kind: 'agent-collaboration'; readonly definitionId: string };
+
+const STANDALONE_IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+
+/** Explicit storage boundary for project and standalone collaboration runs. */
+export function resolveCollaborationRunLedgerPath(
+  dataRoot: string,
+  scope: CollaborationRunScope,
+  runId: string,
+): string {
   identifier(runId, 'runId');
-  return path.join(
-    ctx.dataRoot,
-    'projects',
-    projectId,
-    'collaboration-runs',
-    `${runId}.json`,
-  );
+  if (scope.kind === 'project') {
+    identifier(scope.projectId, 'projectId');
+    return path.join(dataRoot, 'projects', scope.projectId, 'collaboration-runs', `${runId}.json`);
+  }
+  if (!STANDALONE_IDENTIFIER.test(scope.definitionId) || !STANDALONE_IDENTIFIER.test(runId)) {
+    throw new TypeError('Invalid standalone collaboration scope');
+  }
+  return path.join(dataRoot, 'agent-collaborations', scope.definitionId, 'runs', runId, 'ledger.json');
 }
 
 export async function runClaimAttempt(

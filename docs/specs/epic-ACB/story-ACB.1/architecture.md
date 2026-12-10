@@ -6,6 +6,7 @@
 
 发布时写入 `agent-collaborations/{id}/versions/v{version}.json` 快照。执行计划从该快照推导交付顺序，检查外部输入、产物相对路径与 Agent 类型；草稿不会进入执行计划。
 准备运行时将作用域、版本和执行计划冻结到 `agent-collaborations/{id}/runs/{runId}/binding.json`；该步骤不创建项目目录，也不代表任务已开始。后续运行态必须消费此绑定并把执行状态写入正式运行账本。
+正式账本的路径边界已提供显式作用域解析：项目协作沿用 `projects/{projectId}/collaboration-runs/{runId}.json`，独立协作预留 `agent-collaborations/{id}/runs/{runId}/ledger.json`。当前 `CollaborationExecutionStore.start()` 仍只接收项目方案合同，尚不能据此启动独立协作。
 
 ## 运行时现状
 
