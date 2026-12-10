@@ -36,7 +36,7 @@ export interface ChatInputBarProps {
   onSubmit: (message: string) => void | boolean | Promise<void | boolean>;
   disabled?: boolean;
   placeholder?: string;
-  onUpload?: () => void;
+  onUpload?: () => void | Promise<void>;
   /** Upload ownership and late-result isolation remain the caller's responsibility. */
   onPasteFiles?: (files: File[]) => void | Promise<void>;
   className?: string;
@@ -355,7 +355,16 @@ const ChatInputDraft = ({
             {onUpload && (
               <button
                 type="button"
-                onClick={onUpload}
+                onClick={async () => {
+                  setError(null);
+                  try {
+                    await onUpload();
+                  } catch (cause) {
+                    if (mounted.current) {
+                      setError(cause instanceof Error ? cause.message : '添加附件失败，请重试');
+                    }
+                  }
+                }}
                 disabled={busyUploading}
                 className={toolClass}
                 title="上传文件"

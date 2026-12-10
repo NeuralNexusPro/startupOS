@@ -8,6 +8,8 @@ import {
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
+import { useChatAttachments } from '@/lib/hooks/use-file-upload';
+
 import { ChatInputBar } from '../chat-input-bar';
 
 const image = { name: 'screenshot.png', size: 123, mimeType: 'image/png' };
@@ -69,6 +71,29 @@ describe('ChatInputBar', () => {
     expect(
       screen.queryByRole('button', { name: '发送消息' })
     ).not.toBeInTheDocument();
+  });
+
+  it('opens the native file picker from the shared attachment button', () => {
+    function Composer() {
+      const attachments = useChatAttachments('/work', 'session');
+      return <ChatInputBar onSubmit={vi.fn()} onUpload={attachments.handleUpload} />;
+    }
+    const click = vi.spyOn(HTMLInputElement.prototype, 'click');
+    try {
+      render(<Composer />);
+      fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(click.mock.instances[0]).toBe(document.querySelector('input[type="file"][multiple]'));
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it('shows the reason when the file picker cannot open', async () => {
+    const onUpload = vi.fn().mockRejectedValue(new Error('会话工作目录尚未就绪'));
+    render(<ChatInputBar onSubmit={vi.fn()} onUpload={onUpload} />);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    expect(await screen.findByText('会话工作目录尚未就绪')).toBeInTheDocument();
   });
 
   it('disables upload and send while an external upload is in progress', () => {
