@@ -113,28 +113,28 @@ describe('ChatInputBar', () => {
   });
 
   it.each([false, true])(
-    'uses a bounded three-line editor and theme-aware glass card (light=%s)',
+    'uses a bounded two-line editor and theme-aware glass card (light=%s)',
     (lightBg) => {
       const { container } = render(
         <ChatInputBar onSubmit={vi.fn()} lightBg={lightBg} />
       );
-      expect(textbox()).toHaveAttribute('rows', '3');
+      expect(textbox()).toHaveAttribute('rows', '2');
       expect(textbox()).toHaveFocus();
       expect(textbox()).toHaveClass('max-h-60', 'overflow-y-auto', 'min-w-0');
       expect(textbox()).toHaveClass(
         lightBg ? 'text-foreground' : 'text-text-primary'
       );
-      expect(container.querySelector('.backdrop-blur-xl')).toHaveClass(
+      expect(container.querySelector('.backdrop-blur-3xl')).toHaveClass(
         'rounded-3xl',
         'border',
         'shadow-lg',
-        lightBg ? 'supports-[backdrop-filter:blur(0)]:bg-card/55' : 'supports-[backdrop-filter:blur(0)]:bg-inputDark/55'
+        lightBg ? 'supports-[backdrop-filter:blur(0)]:bg-card/85' : 'supports-[backdrop-filter:blur(0)]:bg-inputDark/85'
       );
       expect(container.querySelector('[style]')).toBeNull();
     }
   );
 
-  it('grows for wrapped content and caps native rows', () => {
+  it('grows for wrapped content, caps native rows and shrinks back to two lines', () => {
     render(<ChatInputBar onSubmit={vi.fn()} />);
     const element = textbox();
     Object.defineProperty(element, 'scrollHeight', {
@@ -149,6 +149,12 @@ describe('ChatInputBar', () => {
     });
     typeDraft('long wrapped content');
     expect(element).toHaveAttribute('rows', '10');
+    Object.defineProperty(element, 'scrollHeight', {
+      configurable: true,
+      get: () => element.rows * 24,
+    });
+    typeDraft('');
+    expect(element).toHaveAttribute('rows', '2');
   });
 
   it('inserts Shift+Enter and sends raw Markdown including indentation and trailing whitespace', async () => {

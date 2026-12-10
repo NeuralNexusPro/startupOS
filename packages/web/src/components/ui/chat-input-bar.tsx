@@ -122,7 +122,7 @@ const ChatInputDraft = ({
       return;
     }
     const resize = (): void => {
-      element.rows = 3;
+      element.rows = 2;
       const style = getComputedStyle(element);
       const lineHeight = parseFloat(style.lineHeight) || 24;
       const padding =
@@ -130,7 +130,7 @@ const ChatInputDraft = ({
         (parseFloat(style.paddingBottom) || 0);
       element.rows = Math.min(
         10,
-        Math.max(3, Math.ceil((element.scrollHeight - padding) / lineHeight))
+        Math.max(2, Math.ceil((element.scrollHeight - padding) / lineHeight))
       );
     };
     resize();
@@ -260,10 +260,10 @@ const ChatInputDraft = ({
     <div className={cn('pointer-events-none flex min-h-0 min-w-0 flex-col bg-transparent px-4 py-3', className)}>
       <div
         className={cn(
-          'pointer-events-auto min-h-0 min-w-0 overflow-y-auto rounded-3xl border shadow-lg backdrop-blur-xl transition-colors focus-within:ring-1 focus-within:ring-blue-500/40',
+          'pointer-events-auto min-h-0 min-w-0 overflow-y-auto rounded-3xl border shadow-lg backdrop-blur-3xl transition-colors focus-within:ring-1 focus-within:ring-blue-500/40',
           lightBg
-            ? 'border-border/40 bg-card/95 text-foreground shadow-slate-900/5 supports-[backdrop-filter:blur(0)]:bg-card/55'
-            : 'border-border/40 bg-inputDark/95 text-text-primary shadow-black/10 supports-[backdrop-filter:blur(0)]:bg-inputDark/55'
+            ? 'border-border/40 bg-card/95 text-foreground shadow-slate-900/5 supports-[backdrop-filter:blur(0)]:bg-card/85'
+            : 'border-border/40 bg-inputDark/95 text-text-primary shadow-black/10 supports-[backdrop-filter:blur(0)]:bg-inputDark/85'
         )}
       >
         {uploadedFiles.length > 0 && (
@@ -308,7 +308,7 @@ const ChatInputDraft = ({
         ) : (
           <textarea
             ref={textarea}
-            rows={3}
+            rows={2}
             autoFocus
             value={input}
             onChange={(event) => updateDraft(event.target.value)}

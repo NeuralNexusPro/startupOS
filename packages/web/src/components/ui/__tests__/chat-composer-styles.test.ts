@@ -26,8 +26,11 @@ it('emits overlay, hit-testing, bounded-height and theme-token glass rules from 
   expect(declarations('.overflow-y-auto')['overflow-y']).toBe('auto');
   expect(declarations('.bg-transparent')['background-color']).toBe('transparent');
   expect(declarations('.bg-card\\/95')['background-color']).toBe('hsl(var(--card) / 0.95)');
+  expect(declarations('.bg-inputDark\\/95')['background-color']).toBe('hsl(var(--input-bg) / 0.95)');
   expect(declarations('.text-foreground')['color']).toBe('hsl(var(--foreground))');
-  expect(declarations('.backdrop-blur-xl')['backdrop-filter']).toContain('var(--tw-backdrop-blur)');
+  expect(declarations('.backdrop-blur-3xl')['--tw-backdrop-blur']).toBe('blur(64px)');
+  expect(declarations('.backdrop-blur-3xl')['backdrop-filter']).toContain('var(--tw-backdrop-blur)');
+  expect(declarations('.backdrop-blur-3xl')['-webkit-backdrop-filter']).toContain('var(--tw-backdrop-blur)');
 
   const supportedBackgrounds: string[] = [];
   result.root.walkAtRules('supports', rule => {
@@ -35,6 +38,6 @@ it('emits overlay, hit-testing, bounded-height and theme-token glass rules from 
       rule.walkDecls('background-color', decl => { supportedBackgrounds.push(decl.value); });
     }
   });
-  expect(supportedBackgrounds).toContain('hsl(var(--card) / 0.55)');
-  expect(supportedBackgrounds).toContain('hsl(var(--input-bg) / 0.55)');
+  expect(supportedBackgrounds).toContain('hsl(var(--card) / 0.85)');
+  expect(supportedBackgrounds).toContain('hsl(var(--input-bg) / 0.85)');
 });
