@@ -351,6 +351,8 @@ export interface CollaborationTopology {
 export type SessionStatus = "created" | "greeting" | "running" | "completed" | "aborted" | "terminated";
 
 export interface CollaborationSession {
+  inputImages?: import('../../../types/chat-image').ChatImageReference[];
+  pendingInputImages?: import('../../../types/chat-image').ChatImageReference[];
   id: string;
   projectId: string;
   globalGoal?: string;

@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../types/chat-image';
 /**
  * Agent Spawner — Runtime 侧：通过 `npx tsx` 启动 Agent Worker 子进程。
  *
@@ -201,7 +202,7 @@ export class AgentProcess {
   private status: "starting" | "running" | "stopping" | "stopped" | "error" = "stopped";
   private eventHandler?: (event: RuntimeEvent) => void;
   private pendingCommand: PendingCommand | null = null;
-  private promptQueue: Array<{ message: string; resolve: (s: AgentCommandState) => void; reject: (e: Error) => void }> = [];
+  private promptQueue: Array<{ message: string; images?: ChatImageReference[]; resolve: (s: AgentCommandState) => void; reject: (e: Error) => void }> = [];
   private buffer = "";
   private stderrTail = "";
   private config: AgentProcessConfig;
@@ -394,8 +395,10 @@ export class AgentProcess {
     });
   }
 
+  getChatImageContext() { return { workingDirectory: this.config.workingDirectory, model: this.config.model }; }
+
   /** 发送 prompt 给 Agent Worker — 串行队列，确保不并发 */
-  async prompt(message: string): Promise<AgentCommandState> {
+  async prompt(message: string, images?: ChatImageReference[]): Promise<AgentCommandState> {
     if (this.status !== "running") {
       throw new Error(`Agent ${this.id} is not running (status: ${this.status})`);
     }
@@ -407,21 +410,21 @@ export class AgentProcess {
     // If a prompt is already in-flight, queue this one instead of clobbering
     if (this.pendingCommand) {
       return new Promise<AgentCommandState>((resolve, reject) => {
-        this.promptQueue.push({ message, resolve, reject });
+        this.promptQueue.push({ message, images, resolve, reject });
       });
     }
 
-    return this._sendPrompt(message);
+    return this._sendPrompt(message, images);
   }
 
-  private _sendPrompt(message: string): Promise<AgentCommandState> {
+  private _sendPrompt(message: string, images?: ChatImageReference[]): Promise<AgentCommandState> {
     const promptAt = Date.now();
     logRuntime("process.prompt.send", {
       projectId: this.config.projectId,
       agentId: this.config.agentId,
       messageChars: message.length,
     });
-    this.child!.stdin!.write(JSON.stringify({ type: "prompt", message }) + "\n");
+    this.child!.stdin!.write(JSON.stringify({ type: "prompt", message, images }) + "\n");
 
     return new Promise<AgentCommandState>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -467,7 +470,7 @@ export class AgentProcess {
       this._drainPromptQueue();
       return;
     }
-    this._sendPrompt(next.message).then(next.resolve, next.reject);
+    this._sendPrompt(next.message, next.images).then(next.resolve, next.reject);
   }
 
   /** 中断当前操作 */

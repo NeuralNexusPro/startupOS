@@ -1,3 +1,4 @@
+import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
 import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
@@ -231,7 +232,7 @@ export class AgentSessionService {
           await this.taskRuntimeIpc.restoreForSession(session, event.sender);
           return {
             success: true,
-            data: session,
+            data: { ...session, modelCapability: agentManager.getAgent(request.sessionId)?.getChatModelCapability() },
             timestamp: new Date().toISOString(),
           };
         } catch (error) {
@@ -466,13 +467,14 @@ export class AgentSessionService {
       async (event, request: {
         sessionId: string;
         content: string;
+        images?: ChatImageReference[];
         role?: string;
         projectId?: string;
         entryType?: RestoreAgentEntryType;
         entryId?: string;
       }): Promise<IpcResponse<unknown>> => {
         try {
-          if (!request.sessionId || !request.content) {
+          if (!request.sessionId || !hasChatMessage(request.content, request.images)) {
             return {
               success: false,
               error: { code: 'INVALID_REQUEST', message: 'sessionId and content are required' },
@@ -493,10 +495,12 @@ export class AgentSessionService {
           assertSessionMessageOwnership(session, request);
 
           const agent = await agentManager.getOrRestoreAgentRuntime(session);
+          const images = await agent.prepareChatImages(request.images);
 
           const updatedSession = await agentSessionService.addMessage(request.sessionId, {
             role: (request.role || 'user') as 'user' | 'assistant' | 'system' | 'tool' | 'toolResult',
             content: request.content,
+            ...(images.length ? { metadata: { images } } : {}),
           }, request.projectId);
 
           if (!updatedSession) {
@@ -607,10 +611,11 @@ export class AgentSessionService {
               session,
               sender: event.sender,
               content: request.content,
+              images,
               promptChat: async () => {
                 this.taskRuntimeIpc.setUserMessagePending(request.sessionId, true);
                 try {
-                  await agent.prompt(request.content);
+                  await agent.prompt(request.content, images);
                 } finally {
                   this.taskRuntimeIpc.setUserMessagePending(request.sessionId, false);
                 }
@@ -682,6 +687,7 @@ export class AgentSessionService {
       async (event, request: {
         sessionId: string;
         content: string;
+        images?: ChatImageReference[];
         role?: string;
         projectId?: string;
         entryType?: RestoreAgentEntryType;
@@ -695,7 +701,7 @@ export class AgentSessionService {
           projectId: request.projectId,
         });
         try {
-          if (!request.sessionId || !request.content) {
+          if (!request.sessionId || !hasChatMessage(request.content, request.images)) {
             return {
               success: false,
               error: { code: 'INVALID_REQUEST', message: 'sessionId and content are required' },
@@ -716,6 +722,8 @@ export class AgentSessionService {
           assertSessionMessageOwnership(session, request);
 
           if (this.channelIngress) {
+            const runtime = await agentManager.getOrRestoreAgentRuntime(session);
+            const images = await runtime.prepareChatImages(request.images);
             const sender = event.sender;
             const send = (payload: Record<string, unknown>): void => {
               if (!sender.isDestroyed()) sender.send(IPC_CHANNELS.AGENT_EVENT, payload);
@@ -726,6 +734,7 @@ export class AgentSessionService {
               ingress: this.channelIngress,
               session,
               content: request.content,
+              images,
               streamId: request.streamId,
               send,
             }).finally(() => {
@@ -740,10 +749,12 @@ export class AgentSessionService {
           }
 
           const agent = await agentManager.getOrRestoreAgentRuntime(session);
+          const images = await agent.prepareChatImages(request.images);
 
           await agentSessionService.addMessage(request.sessionId, {
             role: (request.role || 'user') as 'user' | 'assistant' | 'system' | 'tool' | 'toolResult',
             content: request.content,
+            ...(images.length ? { metadata: { images } } : {}),
           }, request.projectId);
 
           const sender = event.sender;
@@ -950,10 +961,11 @@ export class AgentSessionService {
             session,
             sender: event.sender,
             content: request.content,
+            images,
             promptChat: async () => {
               this.taskRuntimeIpc.setUserMessagePending(request.sessionId, true);
               try {
-                await agent.prompt(request.content);
+                await agent.prompt(request.content, images);
               } finally {
                 this.taskRuntimeIpc.setUserMessagePending(request.sessionId, false);
               }
@@ -1125,7 +1137,7 @@ export class AgentSessionService {
     return {
       success: false,
       error: {
-        code: 'INTERNAL_ERROR',
+        code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
         message: error instanceof Error ? error.message : 'Unknown error',
       },
       timestamp: new Date().toISOString(),

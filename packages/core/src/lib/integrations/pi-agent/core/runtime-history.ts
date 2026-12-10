@@ -73,6 +73,7 @@ export function mapPersistedMessagesForRuntime(
         content: source
           ? encodeCommunicationUserMessage(message.content, source, attachmentRefs(message.metadata))
           : message.content,
+        ...(message.metadata ? { metadata: message.metadata } : {}),
         timestamp: message.timestamp,
       }];
     }

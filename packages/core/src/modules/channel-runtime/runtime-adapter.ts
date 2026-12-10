@@ -1,3 +1,4 @@
+import { ChatImageError, type ChatImageReference } from '../../types/chat-image';
 import { randomUUID } from 'node:crypto';
 import { BoundedFlowPort, FlowPortClosedError } from './flow-port';
 import type { AgentOutputEvent, ChannelFlowRuntimePort, ChannelInvocation, FlowPacket } from './types';
@@ -31,7 +32,7 @@ export interface ChannelSessionResolverPort {
 }
 
 export interface ChannelSessionMessageStorePort {
-  appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata): Promise<void>;
+  appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata, images?: ChatImageReference[]): Promise<void>;
   appendAssistantMessage(sessionId: string, content: string, usage?: AgentTokenUsage): Promise<void>;
 }
 
@@ -57,7 +58,7 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
     catch (error) {
       const diagnosticId = randomUUID();
       try { input.onDiagnostic?.({ stage: 'resolve', safeCode: 'CHANNEL_RUNTIME_FAILED', diagnosticId, eventId: input.message.id, sessionId: input.sessionId, error }); } catch { /* isolated */ }
-      yield { protocolVersion: '1.0', flowId: input.message.id, packetId: diagnosticId, sequence: 0, port: 'runtime.output', kind: 'error', emittedAt: new Date().toISOString(), payload: { type: 'failed', safeCode: 'CHANNEL_RUNTIME_FAILED', ...(input.onDiagnostic ? { diagnosticId } : {}) } };
+      yield { protocolVersion: '1.0', flowId: input.message.id, packetId: diagnosticId, sequence: 0, port: 'runtime.output', kind: 'error', emittedAt: new Date().toISOString(), payload: { type: 'failed', safeCode: error instanceof ChatImageError ? error.code : 'CHANNEL_RUNTIME_FAILED', ...(error instanceof ChatImageError ? { message: error.message } : {}), ...(input.onDiagnostic ? { diagnosticId } : {}) } };
       return;
     }
     let unsubscribe: (() => void) | undefined;
@@ -75,7 +76,7 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
       const diagnosticId = randomUUID();
       try { input.onDiagnostic?.({ stage: failureStage, safeCode: 'CHANNEL_RUNTIME_FAILED', diagnosticId,
         eventId: input.message.id, sessionId: session?.sessionId ?? input.sessionId, error }); } catch { /* diagnostic isolation */ }
-      try { await output.fail({ type: 'failed', safeCode: 'CHANNEL_RUNTIME_FAILED', ...(input.onDiagnostic ? { diagnosticId } : {}) }); }
+      try { await output.fail({ type: 'failed', safeCode: error instanceof ChatImageError ? error.code : 'CHANNEL_RUNTIME_FAILED', ...(error instanceof ChatImageError ? { message: error.message } : {}), ...(input.onDiagnostic ? { diagnosticId } : {}) }); }
       catch { /* Consumer may already have closed the stream. */ }
     };
     let reachedTerminal = false;
@@ -88,7 +89,7 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
         stage = 'persist.user';
         const { id, origin, connectorId, actorId, actorDisplayName, conversationId, conversationKind, occurredAt, receivedAt } = input.message;
         const channel = isImChannel(origin) ? { id, origin, connectorId, actorId, actorDisplayName, conversationId, conversationKind, occurredAt, receivedAt } : undefined;
-        await this.messages.appendUserMessage(session.sessionId, input.message.content.text ?? '', input.message.content.attachmentRefs ?? [], channel);
+        await this.messages.appendUserMessage(session.sessionId, input.message.content.text ?? '', input.message.content.attachmentRefs ?? [], channel, ...(input.message.content.images?.length ? [input.message.content.images] : []));
         let pendingWrites = Promise.resolve();
         if (disposed) return;
         stage = 'subscribe';

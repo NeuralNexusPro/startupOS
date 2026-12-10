@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../types/chat-image';
 import { withChannelFileWorkingDirectory } from '../../lib/integrations/pi-agent/channel-file-reply';
 import { withChannelMessageSource } from '../../lib/integrations/pi-agent/channel-message-source';
 import path from 'node:path';
@@ -10,7 +11,8 @@ import { isImChannel } from './types';
 import type { ChannelSessionProvisionerPort } from './binding-ingress';
 
 interface AgentRuntimeLike {
-  prompt(message: string): Promise<void>;
+  prompt(message: string, images?: ChatImageReference[]): Promise<void>;
+  prepareChatImages?(images: unknown): Promise<ChatImageReference[]>;
   subscribe(listener: (event: unknown) => void): () => void;
   abort(): void;
 }
@@ -28,6 +30,7 @@ export interface PiAgentChannelGatewayDependencies {
     session: AgentSession,
     content: string,
     promptChat: () => Promise<void>,
+    images?: ChatImageReference[],
   ): Promise<void>;
 }
 
@@ -54,6 +57,10 @@ export class PiAgentChannelSessionGateway implements ChannelSessionProvisionerPo
     if (!session) throw new Error('CHANNEL_SESSION_NOT_FOUND');
     this.sessionProjects.set(input.sessionId, session.projectContext.projectId);
     const runtime = await this.dependencies.getOrRestoreRuntime(session);
+    if (input.message.content.images?.length) {
+      if (!runtime.prepareChatImages) throw new Error("IMAGE_RUNTIME_UNAVAILABLE");
+      await runtime.prepareChatImages(input.message.content.images);
+    }
     return {
       sessionId: session.sessionId,
       resultRef: `session://${session.sessionId}`,
@@ -69,12 +76,13 @@ export class PiAgentChannelSessionGateway implements ChannelSessionProvisionerPo
           messageId: input.message.id,
           observedAt: input.message.occurredAt ?? input.message.receivedAt,
         }, () => withChannelFileWorkingDirectory(session.projectContext.currentPath, async () => {
-          const promptChat = () => runtime.prompt(message);
+          const promptChat = () => input.message.content.images?.length ? runtime.prompt(message, input.message.content.images) : runtime.prompt(message);
           if (this.dependencies.executeMessage) {
             await this.dependencies.executeMessage(
               session,
               isImChannel(input.message.origin) ? message : input.message.content.text ?? '',
               promptChat,
+              ...(input.message.content.images?.length ? [input.message.content.images] : []),
             );
           } else {
             await promptChat();
@@ -86,13 +94,14 @@ export class PiAgentChannelSessionGateway implements ChannelSessionProvisionerPo
     };
   }
 
-  async appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata): Promise<void> {
+  async appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata, images?: ChatImageReference[]): Promise<void> {
     const projectId = this.requiredProjectId(sessionId);
     const saved = await this.dependencies.addMessage(sessionId, {
       role: 'user',
       content,
-      ...(attachmentRefs.length > 0 || channel ? { metadata: {
+      ...(attachmentRefs.length > 0 || channel || images?.length ? { metadata: {
         ...(attachmentRefs.length > 0 ? { attachmentRefs: [...attachmentRefs] } : {}),
+        ...(images?.length ? { images } : {}),
         ...(channel ? { channel: { ...channel } } : {}),
       } } : {}),
     }, projectId);

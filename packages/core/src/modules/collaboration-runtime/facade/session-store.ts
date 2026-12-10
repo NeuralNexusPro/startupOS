@@ -101,7 +101,7 @@ export function updateFormalObjective(
   session: CollaborationSession,
   objective: string,
 ): void {
-  const requestId = formalExecutionRequestId(session.id, objective);
+  const requestId = formalExecutionRequestId(session.id, session.inputImages?.length ? `${objective}\n${JSON.stringify(session.inputImages)}` : objective);
   if (session.executionRequestId !== requestId) {
     session.executionRequestId = requestId;
     session.formalExecution = undefined;

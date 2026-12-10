@@ -16,6 +16,8 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./types/chat-image": "./src/types/chat-image.ts",
+    "./lib/integrations/pi-agent/chat-images": "./src/lib/integrations/pi-agent/chat-images.ts",
     "./lib/features/agent": "./src/lib/features/agent/index.ts",
     "./lib/features/agent/cognitive/pattern": "./src/lib/features/agent/cognitive/pattern/index.ts",
     "./lib/features/agent/defaults": "./src/lib/features/agent/defaults.ts",

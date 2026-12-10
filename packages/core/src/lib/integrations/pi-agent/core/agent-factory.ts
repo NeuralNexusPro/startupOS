@@ -40,6 +40,7 @@ export interface SessionData {
 	model: {
 		provider: string;
 		id: string;
+		supportsVision?: boolean;
 	};
 	createdAt: number;
 	updatedAt: number;

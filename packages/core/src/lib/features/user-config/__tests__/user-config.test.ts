@@ -47,6 +47,7 @@ describe('user-config LLM backfill', () => {
     process.env['LLM_PROVIDER'] = 'anthropic';
 
     expect(readUserConfigWithProductDefaults().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicAuthToken: 'tp-product-token',
@@ -70,6 +71,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfigWithProductDefaults().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicApiKey: 'sk-user',
@@ -90,6 +92,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfig().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicAuthToken: 'tp-test-token',
@@ -142,6 +145,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfig().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'openai-compatible',
       apiKey: 'sk-openai',

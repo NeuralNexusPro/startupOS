@@ -407,6 +407,8 @@ export class AgentManager {
       agentType: options?.agentType,
     });
 
+    agent.setChatImageRoot(options?.agentBaseDir);
+
     // Register built-in tools on the agent, filtered by agent type scopes
     const scopeTools = getAgentToolsForScope(options?.agentType);
     const tools = bindToolsToSession(

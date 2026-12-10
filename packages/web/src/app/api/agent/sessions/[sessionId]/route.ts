@@ -69,7 +69,7 @@ export async function GET(
     return NextResponse.json<ApiResponse>(
       {
         success: true,
-        data: session,
+        data: { ...session, modelCapability: agentManager.getAgent(sessionId)?.getChatModelCapability() },
         timestamp: new Date().toISOString(),
       },
     );

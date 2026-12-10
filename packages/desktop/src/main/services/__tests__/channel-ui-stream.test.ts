@@ -123,3 +123,14 @@ it.each([
   expect(invoke).not.toHaveBeenCalled();
   expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', data: { message: 'CHANNEL_RUNTIME_FAILED' } }));
 });
+
+it('preserves structured image refusal and Chinese message through the Channel stream', async () => {
+  const ingress = new DefaultChannelMessageIngress({
+    invoke: async function* () {
+      yield { type: 'failed' as const, safeCode: 'VISION_NOT_SUPPORTED', message: '当前模型不支持图片识别' };
+    },
+  });
+  const send = vi.fn();
+  await runUiChannelStream({ ingress, session, content: '图片', send });
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', data: { code: 'VISION_NOT_SUPPORTED', message: '当前模型不支持图片识别' } }));
+});

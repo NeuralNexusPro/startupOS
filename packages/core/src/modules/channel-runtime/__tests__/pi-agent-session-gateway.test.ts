@@ -113,3 +113,20 @@ it.each([false, true])('binds saved cwd for complete gateway execution (task=%s)
  await withChannelFileReply(async () => undefined, () => resolved.runtime.prompt('x'));
  expect(checked).toHaveBeenCalledOnce();
 });
+
+
+it('preflights and forwards UI image-only input through the channel gateway', async () => {
+  const images = [{ path: 'shot.png', mimeType: 'image/png' as const }];
+  const runtime = { prepareChatImages: vi.fn(async () => images), prompt: vi.fn(async () => undefined), subscribe: vi.fn(() => vi.fn()), abort: vi.fn() };
+  const session = { sessionId: 'session-1', projectContext: { projectId: 'agent-1', projectName: 'agent' } };
+  const addMessage = vi.fn(async () => session);
+  const gateway = new PiAgentChannelSessionGateway({ launch: vi.fn(), getSession: async () => session, addMessage, getOrRestoreRuntime: async () => runtime });
+  const input = invocation({ kind: 'agent', id: 'agent-1' }, 'session-1');
+  input.message.origin = 'originos-ui'; input.message.content = { text: '', images };
+  const resolved = await gateway.resolve(input);
+  expect(runtime.prepareChatImages).toHaveBeenCalledWith(images);
+  await resolved.runtime.prompt('');
+  expect(runtime.prompt).toHaveBeenCalledWith('', images);
+  await gateway.appendUserMessage('session-1', '', [], undefined, images);
+  expect(addMessage).toHaveBeenCalledWith('session-1', { role: 'user', content: '', metadata: { images } }, 'agent-1');
+});

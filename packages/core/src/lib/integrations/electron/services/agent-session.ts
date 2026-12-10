@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../../types/chat-image';
 import { getIpcRenderer, isElectron } from '../env';
 import { IPC_CHANNELS, type IpcResponse } from '../ipc-protocol';
 import type { AgentSession } from '../../../../types/agent';
@@ -212,6 +213,7 @@ export async function consolidateMemory(entryType: string, entryId: string): Pro
 export async function sendAgentMessage(request: {
   sessionId: string;
   content: string;
+  images?: ChatImageReference[];
   role?: string;
   projectId?: string;
   entryType?: RestoreAgentEntryType;
@@ -229,6 +231,7 @@ export async function sendAgentMessage(request: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       content: request.content,
+      images: request.images,
       role: request.role,
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.entryType ? { entryType: request.entryType } : {}),
@@ -243,6 +246,7 @@ export async function sendAgentMessage(request: {
 export async function sendAgentMessageStream(request: {
   sessionId: string;
   content: string;
+  images?: ChatImageReference[];
   role?: string;
   projectId?: string;
   entryType?: RestoreAgentEntryType;
@@ -261,6 +265,7 @@ export async function sendAgentMessageStream(request: {
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify({
       content: request.content,
+      images: request.images,
       role: request.role,
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.entryType ? { entryType: request.entryType } : {}),
