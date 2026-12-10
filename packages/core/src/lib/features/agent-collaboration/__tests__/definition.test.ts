@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
-import { buildAgentCollaborationExecutionPlan } from '../execution-plan';
+import { buildAgentCollaborationExecutionPlan, getPublishedAgentCollaborationExecutionPlan } from '../execution-plan';
 import { getAgentCollaborationRunDirectory, prepareAgentCollaborationRun, readAgentCollaborationRunBinding } from '../run-binding';
 import type { AgentCollaborationDefinition } from '../types';
 
@@ -96,6 +96,21 @@ describe('agent collaboration definition', () => {
     expect(binding.plan.levels[1]?.[0]?.deliveryId).toBe('plan');
     expect(existsSync(getAgentCollaborationRunDirectory('collab-one', binding.runId, dataRoot))).toBe(true);
     expect(await readAgentCollaborationRunBinding('collab-one', binding.runId, dataRoot)).toEqual(binding);
+    expect(existsSync(path.join(dataRoot, 'projects'))).toBe(false);
+  });
+
+  it('previews only a published version and keeps its order after a draft revision', async () => {
+    const dataRoot = root();
+    const agents = [{ id: 'agent-a', agentType: 'role-agent' as const }, { id: 'agent-b', agentType: 'assistant' as const }];
+    await saveAgentCollaboration(definition(), dataRoot);
+    await expect(getPublishedAgentCollaborationExecutionPlan('collab-one', 1, dataRoot, agents))
+      .rejects.toThrow('已发布的协作版本不存在');
+    await publishAgentCollaboration('collab-one', dataRoot, new Set(agents.map((agent) => agent.id)));
+    const revised = await reviseAgentCollaboration('collab-one', dataRoot);
+    await saveAgentCollaboration({ ...revised, finalDeliverable: '修改后的目标' }, dataRoot);
+    const plan = await getPublishedAgentCollaborationExecutionPlan('collab-one', 1, dataRoot, agents);
+    expect(plan.finalDeliverable).toBe('发布方案');
+    expect(plan.levels.map((level) => level.map((step) => step.deliveryId))).toEqual([['research'], ['plan']]);
     expect(existsSync(path.join(dataRoot, 'projects'))).toBe(false);
   });
 });

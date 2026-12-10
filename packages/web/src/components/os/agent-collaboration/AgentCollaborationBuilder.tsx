@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, Check, Plus, Trash2 } from 'lucide-react';
 
-import type { AgentCollaborationDefinition, CollaborationDelivery, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
+import type { AgentCollaborationDefinition, AgentCollaborationExecutionPlan, CollaborationDelivery, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
 
 interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
 interface Props { agents: AvailableAgent[]; onOpenTaskBoard: () => void }
@@ -27,6 +27,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [plan, setPlan] = useState<AgentCollaborationExecutionPlan | null>(null);
   const selected = saved.find((item) => item.id === id);
 
   const load = useCallback(async (): Promise<void> => {
@@ -49,11 +50,11 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   const select = (item: AgentCollaborationDefinition): void => {
     setId(item.id); setName(item.name); setGoal(item.goal);
     setFinalDeliverable(item.finalDeliverable); setDeliveries(item.deliveries);
-    setNotice(''); setError('');
+    setNotice(''); setError(''); setPlan(null);
   };
   const startNew = (): void => {
     setId(undefined); setName(''); setGoal(''); setFinalDeliverable('');
-    setDeliveries([]); setNotice(''); setError('');
+    setDeliveries([]); setNotice(''); setError(''); setPlan(null);
   };
   const save = async (): Promise<void> => {
     setBusy(true); setError(''); setNotice('');
@@ -92,6 +93,18 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
     } catch (reason) { setError(reason instanceof Error ? reason.message : '操作失败'); }
     finally { setBusy(false); }
   };
+  const previewPlan = async (): Promise<void> => {
+    if (!selected || selected.status !== 'published') return;
+    setBusy(true); setError(''); setPlan(null);
+    try {
+      const query = new URLSearchParams({ view: 'plan', id: selected.id, version: String(selected.version) });
+      const response = await fetch(`/api/agent-collaborations?${query}`);
+      const result = await response.json() as { data?: AgentCollaborationExecutionPlan; error?: string };
+      if (!response.ok || !result.data) throw new Error(result.error || '无法生成执行计划');
+      setPlan(result.data);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法生成执行计划'); }
+    finally { setBusy(false); }
+  };
 
   return <section aria-label="构建 Agent 协作" className="grid min-h-[34rem] gap-6 xl:grid-cols-[15rem_minmax(0,1fr)]">
     <aside className="space-y-3 border-b border-border pb-5 xl:border-b-0 xl:border-r xl:pr-5">
@@ -109,7 +122,8 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
         <div><h2 className="text-xl font-semibold text-foreground">定义协作交付</h2><p className="mt-1 text-sm text-muted-foreground">逐项写清谁交付什么、怎样算完成，以及是否需要你确认。</p></div>
         <button type="button" onClick={onOpenTaskBoard} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
       </header>
-      {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div>}
+      {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><div className="flex gap-4"><button type="button" onClick={() => void previewPlan()} disabled={busy} className="font-medium text-primary disabled:opacity-50">预览执行顺序</button><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div></div>}
+      {plan && <section aria-label="执行计划预览" className="space-y-3 rounded-xl border border-border bg-card p-4"><h3 className="font-semibold">v{plan.definitionVersion} 执行顺序</h3><p className="text-sm text-muted-foreground">仅预览已发布契约；尚未启动协作。</p>{plan.levels.map((level, index) => <div key={index} className="space-y-1 border-t border-border pt-3"><h4 className="text-sm font-medium">第 {index + 1} 阶段</h4>{level.map((step) => <p key={step.deliveryId} className="text-sm text-muted-foreground">{step.title} → {step.artifactName}{step.requiresHitl ? ' · 需人工验收' : ''}</p>)}</div>)}</section>}
       <fieldset disabled={selected?.status === 'published'} className="space-y-6 disabled:opacity-70">
       <div className="grid gap-4 md:grid-cols-2">
         <label className="space-y-1 text-sm font-medium">协作名称<input value={name} onChange={(event) => setName(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：产品发布准备" /></label>

@@ -1,6 +1,9 @@
 import type { UserAgent } from '../user-registry';
 import type { AgentCollaborationDefinition, CollaborationDelivery } from './types';
 import { validateAgentCollaboration } from './definition';
+import { getPublishedAgentCollaboration } from './definition';
+import { getDataRoot } from '../../paths';
+import { listUserAgents } from '../user-registry';
 
 export interface CollaborationPlanStep {
   readonly deliveryId: string;
@@ -23,6 +26,18 @@ export interface AgentCollaborationExecutionPlan {
   readonly goal: string;
   readonly finalDeliverable: string;
   readonly levels: readonly (readonly CollaborationPlanStep[])[];
+}
+
+/** Preview the locked contract; drafts cannot be used as a run plan. */
+export async function getPublishedAgentCollaborationExecutionPlan(
+  definitionId: string,
+  version: number,
+  root = getDataRoot(),
+  availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[] = listUserAgents(),
+): Promise<AgentCollaborationExecutionPlan> {
+  const definition = await getPublishedAgentCollaboration(definitionId, version, root);
+  if (!definition) throw new Error('已发布的协作版本不存在');
+  return buildAgentCollaborationExecutionPlan(definition, availableAgents);
 }
 
 /** Resolve a published delivery contract without creating a project or starting agents. */

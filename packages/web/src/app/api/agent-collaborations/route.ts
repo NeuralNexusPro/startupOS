@@ -1,11 +1,23 @@
 import { NextResponse } from 'next/server';
 
-import { listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import { getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(): Promise<NextResponse> {
-  try { return NextResponse.json({ data: await listAgentCollaborations() }); }
+export async function GET(request: Request): Promise<NextResponse> {
+  try {
+    const url = new URL(request.url);
+    if (url.searchParams.get('view') === 'plan') {
+      const id = url.searchParams.get('id') ?? '';
+      const version = Number(url.searchParams.get('version'));
+      if (!id.trim()) return NextResponse.json({ error: '协作 ID 无效' }, { status: 400 });
+      if (!Number.isSafeInteger(version) || version < 1) {
+        return NextResponse.json({ error: '协作版本无效' }, { status: 400 });
+      }
+      return NextResponse.json({ data: await getPublishedAgentCollaborationExecutionPlan(id, version) });
+    }
+    return NextResponse.json({ data: await listAgentCollaborations() });
+  }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '无法读取协作' }, { status: 500 }); }
 }
 
