@@ -1,3 +1,4 @@
+import type { ChatModelCapability } from '@originos/core/types/chat-image';
 import { create } from 'zustand';
 import { getUserConfig, setUserConfig } from '@originos/core/lib/integrations/electron/services/misc';
 import type { AnthropicCredentialSource } from '@originos/core/lib/integrations/pi-agent/client';
@@ -13,6 +14,7 @@ export interface ProviderConfig {
   apiKey: string;
   anthropicCredentialSource?: AnthropicCredentialSource;
   model: string;
+  supportsVision: boolean;
   maxTokens: number;
   thinkingLevel: RuntimeThinkingLevel;
   mapping: Record<string, string>;
@@ -43,7 +45,7 @@ interface SettingsState {
   setProvider: (provider: LLMProviderType) => void;
   updateConfig: (provider: LLMProviderType, config: Partial<ProviderConfig>) => void;
   setLanguage: (language: UserLanguagePreference) => void;
-  saveLLMSettings: (settings: LLMSettings) => void;
+  saveLLMSettings: (settings: LLMSettings) => Promise<void>;
   savePreferences: (preferences: UserPreferences) => void;
   getEffectiveConfig: () => ProviderConfig & { provider: LLMProviderType };
   loadFromServer: () => Promise<void>;
@@ -67,8 +69,8 @@ function loadFromStorage(): LLMSettings {
 function getDefaultSettings(): LLMSettings {
   return {
     provider: 'anthropic',
-    anthropic: { enabled: false, baseUrl: '', authToken: '', apiKey: '', model: '', maxTokens: 16384, thinkingLevel: 'low', mapping: {} },
-    openai: { enabled: false, baseUrl: '', authToken: '', apiKey: '', model: '', maxTokens: 16384, thinkingLevel: 'low', mapping: {} },
+    anthropic: { enabled: false, baseUrl: '', authToken: '', apiKey: '', model: '', supportsVision: false, maxTokens: 16384, thinkingLevel: 'low', mapping: {} },
+    openai: { enabled: false, baseUrl: '', authToken: '', apiKey: '', model: '', supportsVision: false, maxTokens: 16384, thinkingLevel: 'low', mapping: {} },
   };
 }
 
@@ -100,6 +102,7 @@ function normalizeSettings(settings?: Partial<LLMSettings>): LLMSettings {
 function normalizeProviderConfig(config: ProviderConfig): ProviderConfig {
   return {
     ...config,
+    supportsVision: config.supportsVision === true,
     authToken: normalizeCredentialString(config.authToken) ?? '',
     apiKey: normalizeCredentialString(config.apiKey) ?? '',
     thinkingLevel: normalizeRuntimeThinkingLevel(config.thinkingLevel) ?? 'low',
@@ -188,26 +191,29 @@ function getEffectiveProvider(settings: LLMSettings): LLMProviderType {
   return settings.provider;
 }
 
-function persistToServer(settings: LLMSettings): void {
-  const provider = getEffectiveProvider(settings);
-  const effective = settings[provider];
-  setUserConfig({
-    llm: {
-      enabled: effective.enabled,
-      provider: toServerProvider(provider),
-      anthropicAuthToken: provider === 'anthropic' ? effective.authToken || null : null,
-      anthropicApiKey: provider === 'anthropic' ? effective.apiKey || null : null,
-      anthropicBaseUrl: provider === 'anthropic' ? effective.baseUrl || null : null,
-      anthropicCredentialSource: provider === 'anthropic' ? getAnthropicCredentialSource(effective) ?? null : null,
-      authToken: provider === 'anthropic' ? effective.authToken || null : null,
-      apiKey: provider === 'openai' ? effective.apiKey || null : null,
-      baseUrl: provider === 'openai' ? effective.baseUrl || null : null,
-      model: effective.model || undefined,
-      maxTokens: effective.maxTokens || undefined,
-      thinkingLevel: normalizeRuntimeThinkingLevel(effective.thinkingLevel),
-      mapping: Object.keys(effective.mapping).length > 0 ? effective.mapping : undefined,
+function serializeProvider(settings: LLMSettings, provider: LLMProviderType) {
+  const config = settings[provider];
+  return {
+    enabled: config.enabled, provider: toServerProvider(provider), model: config.model,
+    supportsVision: config.supportsVision === true,
+    authToken: config.authToken || null, apiKey: config.apiKey || null, baseUrl: config.baseUrl || null,
+    ...(provider === 'anthropic' ? {
+      anthropicAuthToken: config.authToken || null, anthropicApiKey: config.apiKey || null,
+      anthropicBaseUrl: config.baseUrl || null, anthropicCredentialSource: getAnthropicCredentialSource(config) ?? null,
+    } : {}),
+    maxTokens: config.maxTokens, thinkingLevel: normalizeRuntimeThinkingLevel(config.thinkingLevel), mapping: config.mapping,
+  };
+}
+
+async function persistToServer(settings: LLMSettings): Promise<void> {
+  const response = await setUserConfig({
+    llm: serializeProvider(settings, getEffectiveProvider(settings)),
+    llmProviders: {
+      anthropic: serializeProvider(settings, 'anthropic'),
+      'openai-compatible': serializeProvider(settings, 'openai'),
     },
-  }).catch(() => {});
+  });
+  if (!response.success) throw new Error(response.error?.message || '保存模型设置失败');
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
@@ -218,15 +224,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set((state) => {
       const newLlm = { ...state.llm, provider };
       saveToStorage(newLlm);
-      persistToServer(newLlm);
+      void persistToServer(newLlm).catch(() => {});
       return { llm: newLlm };
     });
   },
 
-  saveLLMSettings: (settings) => {
+  saveLLMSettings: async (settings) => {
     const newLlm = normalizeSettings(settings);
+    await persistToServer(newLlm);
     saveToStorage(newLlm);
-    persistToServer(newLlm);
     set({ llm: newLlm });
   },
 
@@ -245,13 +251,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   updateConfig: (provider, config) => {
     set((state) => {
-      const providerConfig = { ...state.llm[provider], ...config };
+      const providerConfig = { ...state.llm[provider], ...config,
+        ...(config.model !== undefined && config.model !== state.llm[provider].model ? { supportsVision: false } : {}),
+      };
       const newLlm = {
         ...state.llm,
         [provider]: providerConfig,
       };
       saveToStorage(newLlm);
-      persistToServer(newLlm);
+      void persistToServer(newLlm).catch(() => {});
       return { llm: newLlm };
     });
   },
@@ -280,6 +288,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         const provider = fromServerProvider(llm.provider) ?? state.llm.provider;
         const newLlm: LLMSettings = {
           ...state.llm,
+          anthropic: { ...state.llm.anthropic, supportsVision: false },
+          openai: { ...state.llm.openai, supportsVision: false },
           provider,
           [provider]: {
             ...state.llm[provider],
@@ -292,12 +302,27 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
             ...(provider === 'anthropic' && fromServerCredentialSource(llm.anthropicCredentialSource) ? { anthropicCredentialSource: fromServerCredentialSource(llm.anthropicCredentialSource) } : {}),
             ...(provider === 'openai' && typeof llm.apiKey === 'string' ? { apiKey: normalizeCredentialString(llm.apiKey) ?? '' } : {}),
             ...(provider === 'openai' && typeof llm.baseUrl === 'string' ? { baseUrl: llm.baseUrl } : {}),
+            supportsVision: llm.supportsVision === true,
             ...(llm.model ? { model: llm.model } : {}),
             ...(llm.maxTokens ? { maxTokens: llm.maxTokens } : {}),
             ...(llm.thinkingLevel ? { thinkingLevel: llm.thinkingLevel } : {}),
             ...(llm.mapping && typeof llm.mapping === 'object' ? { mapping: llm.mapping } : {}),
           },
         };
+        for (const key of ['anthropic', 'openai'] as const) {
+          const config = res.data?.llmProviders?.[toServerProvider(key)] ?? res.data?.llmProviders?.[key];
+          if (!config) continue;
+          newLlm[key] = normalizeProviderConfig({
+            ...getDefaultSettings()[key],
+            enabled: config.enabled === true,
+            anthropicCredentialSource: fromServerCredentialSource(config.anthropicCredentialSource),
+            model: config.model ?? '', supportsVision: config.supportsVision === true,
+            authToken: config.anthropicAuthToken ?? config.authToken ?? '',
+            apiKey: config.anthropicApiKey ?? config.apiKey ?? '',
+            baseUrl: config.anthropicBaseUrl ?? config.baseUrl ?? '',
+            maxTokens: config.maxTokens ?? 16384, thinkingLevel: config.thinkingLevel ?? 'low', mapping: config.mapping ?? {},
+          });
+        }
         const normalized = normalizeSettings(newLlm);
         saveToStorage(normalized);
         return {
@@ -311,3 +336,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     } catch {}
   },
 }));
+
+export function useSessionVision(capability?: ChatModelCapability): boolean | undefined {
+  return useSettingsStore(state => {
+    if (!capability) return undefined; // server still gates sessions whose identity is not yet known
+    const provider = fromServerProvider(capability.provider);
+    if (!provider) return false;
+    const config = state.llm[provider];
+    return config.enabled && config.model.trim() === capability.model && config.supportsVision === true;
+  });
+}

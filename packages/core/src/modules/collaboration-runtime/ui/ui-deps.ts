@@ -16,16 +16,21 @@ export interface UploadedFileDisplay {
   name: string;
   path: string;
   size: number;
+  mimeType?: string;
 }
 
 export interface UploadedFile {
   name: string;
   path: string;
   size: number;
+  mimeType?: string;
 }
 
 export interface ChatInputBarProps {
-  onSubmit: (message: string) => void;
+  onSubmit: (message: string) => void | boolean | Promise<void | boolean>;
+  draftKey?: string | number;
+  supportsVision?: boolean;
+  onPasteFiles?: (files: File[]) => void | Promise<void>;
   disabled?: boolean;
   placeholder?: string;
   onUpload?: () => void;
@@ -57,6 +62,7 @@ export interface AskUserQuestionComponentProps {
 }
 
 export interface UseFileUploadOptions {
+  draftKey?: string;
   basePath: (() => string | null) | string;
   onUploaded?: (files: UploadedFile[]) => void;
   onError?: (err: Error) => void;
@@ -64,7 +70,7 @@ export interface UseFileUploadOptions {
 }
 
 /** useFileUpload returns a callback that opens the file picker and uploads */
-export type UseFileUploadResult = () => Promise<void>;
+export type UseFileUploadResult = (files?: File[]) => Promise<void>;
 
 export interface CollaborationRuntimeUiDeps {
   MarkdownContent: React.ComponentType<MarkdownContentProps>;

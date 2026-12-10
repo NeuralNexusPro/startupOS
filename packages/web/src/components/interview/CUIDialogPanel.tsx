@@ -1,16 +1,18 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { ArrowRight, CheckCircle2 } from 'lucide-react';
 import { ChatMessageList } from '@/components/ui/chat';
-import { ChatInputBar, type UploadedFileDisplay } from '@/components/ui/chat-input-bar';
-import { useFileUpload, type UploadedFile } from '@/lib/hooks/use-file-upload';
+import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
+import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import type { AgentContextTokenEstimate, AgentTokenUsage } from '@originos/core/types';
 
 interface Message {
   role: 'user' | 'assistant';
   content: string;
+  images?: ChatImageReference[];
   timestamp: number;
   isStreaming?: boolean;
   usage?: AgentTokenUsage;
@@ -25,7 +27,8 @@ interface CUIDialogPanelProps {
   totalSteps?: number;
   canGoBack?: boolean;
   toolExecutions?: ToolExecution[];
-  onSendMessage: (content: string) => void;
+  onSendMessage: (content: string, images?: ChatImageReference[]) => void | boolean | Promise<void | boolean>;
+  supportsVision?: boolean;
   onGoBack?: () => void;
   /** Base path for file upload (optional — when provided, upload button appears) */
   uploadBasePath?: string;
@@ -43,7 +46,8 @@ interface CUIDialogPanelProps {
  * CUIDialogPanel - 对话界面组件
  */
 export function CUIDialogPanel({
-  sessionId: _sessionId,
+  sessionId,
+  supportsVision,
   messages,
   isLoading,
   currentStep: _currentStep,
@@ -60,50 +64,8 @@ export function CUIDialogPanel({
 }: CUIDialogPanelProps) {
   const [answeredQuestions, setAnsweredQuestions] = useState<Set<number>>(new Set());
   const [visibleToolIds, setVisibleToolIds] = useState<Set<string>>(new Set());
-  const [uploadedFiles, setUploadedFiles] = useState<UploadedFileDisplay[]>([]);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
-
-  const handleFileUploaded = useCallback((files: UploadedFile[]) => {
-    setUploadedFiles(prev => [...prev, ...files.map(f => ({ name: f.name, size: f.size }))]);
-    setUploadError(null);
-  }, []);
-
-  const handleFileError = useCallback((error: Error) => {
-    setUploadError(error.message);
-    setTimeout(() => setUploadError(null), 5000);
-  }, []);
-
-  const handleUploadStateChange = useCallback((state: 'idle' | 'uploading' | 'done' | 'error') => {
-    setUploading(state === 'uploading');
-  }, []);
-
-  const handleUpload = useFileUpload({
-    basePath: uploadBasePath ?? '',
-    onUploaded: handleFileUploaded,
-    onError: handleFileError,
-    onStateChange: handleUploadStateChange,
-  });
-
-  const handleRemoveFile = useCallback((index: number) => {
-    if (index === -1) {
-      setUploadError(null);
-      return;
-    }
-    setUploadedFiles(prev => prev.filter((_, i) => i !== index));
-  }, []);
-
-  // Wrap onSendMessage to include attachment info when sending, then clear chips
-  const wrappedSendMessage = useCallback((content: string) => {
-    if (uploadedFiles.length > 0) {
-      const fileNames = uploadedFiles.map(f => f.name).join('、');
-      const fileHint = `[附件: ${fileNames}]\n${content}`;
-      setUploadedFiles([]);
-      onSendMessage(fileHint);
-    } else {
-      onSendMessage(content);
-    }
-  }, [uploadedFiles, onSendMessage]);
+  const attachments = useChatAttachments(uploadBasePath ?? '', sessionId ?? uploadBasePath ?? 'interview');
+  const wrappedSendMessage = (content: string) => attachments.submit(content, onSendMessage);
 
   // 同步 toolExecutions，新增工具时加入可见集合
   useEffect(() => {
@@ -156,21 +118,21 @@ export function CUIDialogPanel({
 
   const handleQuestionAnswer = (messageIndex: number, selectedLabels: string[]) => {
     setAnsweredQuestions(prev => new Set(prev).add(messageIndex));
-    onSendMessage(selectedLabels.join(', '));
+    void Promise.resolve(onSendMessage(selectedLabels.join(', '))).catch(console.error);
   };
 
   return (
     <div className="flex min-h-0 flex-col h-full bg-background text-foreground">
       {/* Message list */}
       <ChatMessageList
-        messages={messages}
+        messages={messages.map(message => ({ ...message, content: [message.content, ...(message.images ?? []).map(image => `[图片: ${image.name ?? image.path}]`)].filter(Boolean).join('\n') }))}
         isLoading={isLoading}
         isThinking={isGenerating || isLoading}
         toolExecutions={visibleToolExecutions}
         onQuestionAnswer={handleQuestionAnswer as any}
         answeredQuestions={answeredQuestions}
         showTimestamps
-        scrollToBottomKey={!isLoading && messages.length > 0 ? _sessionId ?? 'interview-ready' : undefined}
+        scrollToBottomKey={!isLoading && messages.length > 0 ? sessionId ?? 'interview-ready' : undefined}
         emptyState={
           <div className="flex items-center justify-center h-full">
             <p className="text-sm text-muted-foreground">等待 Oracle 开始访谈...</p>
@@ -204,17 +166,20 @@ export function CUIDialogPanel({
       )}
 
       <ChatInputBar
+        draftKey={sessionId ?? uploadBasePath}
+        supportsVision={supportsVision}
+        onPasteFiles={uploadBasePath ? attachments.handleUpload : undefined}
         onSubmit={wrappedSendMessage}
         lightBg
         disabled={isLoading}
         placeholder="输入你的回答..."
-        onUpload={uploadBasePath ? handleUpload : undefined}
+        onUpload={uploadBasePath ? attachments.handleUpload : undefined}
         onStop={onStop}
         isGenerating={isGenerating}
-        uploadedFiles={uploadedFiles}
-        onRemoveFile={handleRemoveFile}
-        uploadError={uploadError}
-        uploading={uploading}
+        uploadedFiles={attachments.uploadedFiles}
+        onRemoveFile={attachments.onRemoveFile}
+        uploadError={attachments.uploadError}
+        uploading={attachments.uploading}
       />
     </div>
   );

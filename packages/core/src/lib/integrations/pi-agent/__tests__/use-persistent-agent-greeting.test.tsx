@@ -83,3 +83,23 @@ describe('usePersistentAgent greeting queue', () => {
     vi.useRealTimers();
   });
 });
+
+it('forwards pure images and rejects failed project sends instead of acknowledging the draft', async () => {
+  mockedInitialize.mockResolvedValue({ success: true, data: { projectId: 'images', files: [] } });
+  mockedStart.mockResolvedValue({ success: true, data: { status: { modelCapability: { provider: 'openai-compatible', model: 'vision', supportsVision: true } }, messages: [] } });
+  mockedSend.mockResolvedValue({ success: false, error: { code: 'VISION_NOT_SUPPORTED', message: '当前模型不支持图片识别' } });
+  const { result } = renderHook(() => usePersistentAgent('images'));
+  await waitFor(() => expect(result.current.isReady).toBe(true));
+  const images = [{ path: 'a.png', mimeType: 'image/png' as const }];
+  await act(async () => { await expect(result.current.sendMessage('', images)).rejects.toThrow('当前模型不支持图片识别'); });
+  expect(mockedSend).toHaveBeenCalledWith(expect.objectContaining({ content: '', images }), expect.any(Object));
+  expect(result.current.modelCapability?.model).toBe('vision');
+});
+
+it('restores project image references from persisted message metadata', async () => {
+  mockedInitialize.mockResolvedValue({ success: true, data: { projectId: 'history-images', files: [] } });
+  mockedStart.mockResolvedValue({ success: true, data: { status: {}, messages: [{ id: 'm', role: 'user', content: '', timestamp: 1, metadata: { images: [{ path: 'a.png', mimeType: 'image/png' }] } }] } });
+  const { result } = renderHook(() => usePersistentAgent('history-images'));
+  await waitFor(() => expect(result.current.isReady).toBe(true));
+  expect(result.current.messages[0]?.images).toEqual([{ path: 'a.png', mimeType: 'image/png' }]);
+});

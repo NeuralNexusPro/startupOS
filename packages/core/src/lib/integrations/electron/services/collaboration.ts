@@ -9,7 +9,7 @@ async function readJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message =
       payload && typeof payload === 'object' && 'error' in payload
-        ? JSON.stringify((payload as { error: unknown }).error)
+        ? (payload as { error?: { message?: string } }).error?.message || response.statusText
         : response.statusText;
     throw new Error(message);
   }

@@ -15,15 +15,16 @@ import { Loader2, Clock, Plus, ChevronDown, Trash2, FolderOpen } from 'lucide-re
 import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { useAgentRegistryStore } from '@/store/agentRegistry';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
 import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { AgentStatus } from '@originos/core/types';
 import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
 import MessageList, { type Message } from './MessageList';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
-import { ChatInputBar, type UploadedFileDisplay } from '@/components/ui/chat-input-bar';
-import { useFileUpload, type UploadedFile } from '@/lib/hooks/use-file-upload';
+import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
+import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import StatusIndicator from './StatusIndicator';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { WorkspaceWindow } from '@/components/os/workspace';
@@ -92,6 +93,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const {
     initialize,
+    workingDirectory,
+    modelCapability,
     sendMessageStream,
     isInitialized,
     isRunning,
@@ -104,6 +107,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     restoreSession,
   } = usePiAgent();
 
+  const supportsVision = useSessionVision(modelCapability);
   const getEffectiveConfig = useSettingsStore((s) => s.getEffectiveConfig);
   const taskRuntime = useAgentTaskRuntime({
     sessionId: sessionId || '',
@@ -118,7 +122,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   const toolCallIdRef = useRef(0);
 
   useEffect(() => {
-    const unsubscribe = subscribe?.((event: any) => {
+    const unsubscribe = subscribe?.((event) => {
       if (event.type === 'tool_execution_start') {
         const id = event.toolCallId || `tool-${Date.now()}-${++toolCallIdRef.current}`;
         setToolExecutions(prev => [...prev, {
@@ -146,17 +150,17 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   }, [subscribe]);
 
   const messages: Message[] = agentMessages
-    ?.map((msg: any, idx: number) => ({
+    ?.map((msg, idx: number) => ({
         id: msg.id || `msg-${idx}`,
         role: msg.role as Message['role'],
-        content: msg.content,
+        content: [msg.content, ...(msg.images ?? []).map((image: ChatImageReference) => `[图片: ${image.name ?? image.path}]`)].filter(Boolean).join("\n"),
         timestamp: msg.timestamp,
         isStreaming: msg.isStreaming,
         usage: msg.usage,
         contextTokenEstimate: msg.contextTokenEstimate,
       }))
     // Hide only the user-side system trigger message
-    .filter((msg: any) => {
+    .filter((msg) => {
       if (msg.role === 'user' && msg.content.startsWith('你好！请根据你的人设')) {
         return false;
       }
@@ -480,75 +484,23 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     switchingSessionId,
   ]);
 
-  const handleSendMessage = useCallback(
-    async (content: string) => {
-      setToolExecutions([]);
-      if (!isInitialized || switchingSessionId || isRestoring || !content.trim()) return;
-      try {
-        await sendMessageStream(content);
-      } catch (error) {
-        console.error('[AgentDialogContent] Failed to send message:', error);
-      }
-    },
-    [isInitialized, isRestoring, sendMessageStream, switchingSessionId]
-  );
+  const handleSendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
+    if (!isInitialized || switchingSessionId || isRestoring || (!content.trim() && !images?.length)) return false;
+    setToolExecutions([]);
+    await sendMessageStream(content, images);
+    return true;
+  }, [isInitialized, isRestoring, sendMessageStream, switchingSessionId]);
 
-  const [agentUploadedFiles, setAgentUploadedFiles] = useState<UploadedFileDisplay[]>([]);
-  const [agentUploadError, setAgentUploadError] = useState<string | null>(null);
-  const [agentUploading, setAgentUploading] = useState(false);
-
-  const handleAgentFileUploaded = useCallback((files: UploadedFile[]) => {
-    setAgentUploadedFiles(prev => [...prev, ...files.map(f => ({ name: f.name, path: f.path, size: f.size }))]);
-    setAgentUploadError(null);
-  }, []);
-
-  const handleAgentFileError = useCallback((error: Error) => {
-    setAgentUploadError(error.message);
-    setTimeout(() => setAgentUploadError(null), 5000);
-  }, []);
-
-  const handleAgentUploadStateChange = useCallback((state: 'idle' | 'uploading' | 'done' | 'error') => {
-    setAgentUploading(state === 'uploading');
-  }, []);
-
-  const handleAgentRemoveFile = useCallback((index: number) => {
-    if (index === -1) {
-      setAgentUploadError(null);
-      return;
-    }
-    setAgentUploadedFiles(prev => prev.filter((_, i) => i !== index));
-  }, []);
+  const attachments = useChatAttachments(workingDirectory ?? '', sessionId ?? agentId);
 
   const [answeredQuestions, setAnsweredQuestions] = useState<Set<number | string>>(new Set());
 
   const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
     setAnsweredQuestions(prev => new Set([...prev, messageIndex]));
-    handleSendMessage(selectedLabels.join('、'));
+    void handleSendMessage(selectedLabels.join('、')).catch(console.error);
   }, [handleSendMessage]);
 
-  // Wrap sendMessage to include attachment info when sending, then clear chips
-  const wrappedSendMessage = useCallback((content: string) => {
-    if (agentUploadedFiles.length > 0) {
-      const fileInfos = agentUploadedFiles.map(f => {
-        if (f.path) {
-          return `文件名: ${f.name}, 路径: ${f.path}`;
-        }
-        return f.name;
-      }).join('\n');
-      const fileHint = `我上传了以下文件：\n${fileInfos}\n\n请读取文件内容后，${content}`;
-      setAgentUploadedFiles([]);
-      handleSendMessage(fileHint);
-    } else {
-      handleSendMessage(content);
-    }
-  }, [agentUploadedFiles, handleSendMessage]);
-
-  const handleUpload = useFileUpload({
-    basePath: `data/agents/${agentId}`,
-    onUploaded: handleAgentFileUploaded,
-    onError: handleAgentFileError,
-    onStateChange: handleAgentUploadStateChange,
-  });
+  const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
   const handleOpenDirectory = () => {
     const windowManager = AppWindowManager.getInstance();
@@ -778,17 +730,20 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       </div>
 
       <ChatInputBar
+        draftKey={sessionId ?? agentId}
+        supportsVision={supportsVision}
+        onPasteFiles={attachments.handleUpload}
         onSubmit={wrappedSendMessage}
         lightBg
         disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
         placeholder={`向 ${displayName} 发送消息...`}
-        onUpload={handleUpload}
+        onUpload={attachments.handleUpload}
         onStop={taskRuntime.blocksChat ? undefined : abort}
         isGenerating={isThinking}
-        uploadedFiles={agentUploadedFiles}
-        onRemoveFile={handleAgentRemoveFile}
-        uploadError={agentUploadError}
-        uploading={agentUploading}
+        uploadedFiles={attachments.uploadedFiles}
+        onRemoveFile={attachments.onRemoveFile}
+        uploadError={attachments.uploadError}
+        uploading={attachments.uploading}
         onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
         createTaskDisabled={
           taskRuntime.loading

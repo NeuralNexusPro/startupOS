@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Loader2, Info, Play, X, Clock, Plus, FolderOpen } from 'lucide-react';
 import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { ChatMessageList } from '@/components/ui/chat';
 import { v4 as uuidv4 } from 'uuid';
 import { AppWindowManager } from '@/services/AppWindowManager';
@@ -17,7 +17,8 @@ import {
   createSessionTransitionGuard,
   shouldAutoStartSession,
 } from '@/components/os/agent-dialog/session-transition-guard';
-import { useFileUpload, type UploadedFile } from '@/lib/hooks/use-file-upload';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
+import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
 import {
   getAvailableSkillContent,
@@ -298,6 +299,8 @@ export function SkillDialog({
     isRestoring,
     uiState,
     sessionId: runtimeSessionId,
+    workingDirectory,
+    modelCapability,
     messages: piMessages,
     initialize,
     restoreSession,
@@ -307,6 +310,7 @@ export function SkillDialog({
 
   const taskRuntime = useAgentTaskRuntime({ sessionId: runtimeSessionId || '', enabled: isInitialized && !isRestoring && !switchingSessionId });
 
+  const supportsVision = useSessionVision(modelCapability);
   const getEffectiveConfig = useSettingsStore((s) => s.getEffectiveConfig);
 
   // 懒加载技能列表（仅在打开下拉菜单时加载）
@@ -580,9 +584,9 @@ export function SkillDialog({
 
   // 转换 Pi Agent 消息为 SkillMessage 格式
   const skillMessages = useMemo<SkillMessage[]>(() => {
-    return (piMessages ?? []).map((msg: { role: string; content: string; timestamp?: number; usage?: AgentTokenUsage; contextTokenEstimate?: AgentContextTokenEstimate }) => ({
+    return (piMessages ?? []).map((msg) => ({
       role: (msg.role === 'tool' || msg.role === 'toolResult') ? 'system' : msg.role as 'user' | 'assistant' | 'system',
-      content: msg.content || '',
+      content: [msg.content, ...(msg.images ?? []).map(image => `[图片: ${image.name ?? image.path}]`)].filter(Boolean).join('\n'),
       timestamp: msg.timestamp || Date.now(),
       isStreaming: (msg as { isStreaming?: boolean }).isStreaming,
       usage: msg.usage,
@@ -602,22 +606,24 @@ export function SkillDialog({
   }, [skillMessages, initialMessage]);
 
   // 发送消息
-  const handleSendMessage = useCallback(async (content: string) => {
-    if (!content.trim() || isThinking || isRestoring || switchingSessionId || !isInitialized) return;
+  const handleSendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
+    if ((!content.trim() && !images?.length) || isThinking || isRestoring || switchingSessionId || !isInitialized) return false;
 
     const startTime = Date.now();
 
     // 调用外部处理器（如果提供）
     if (onMessage) {
+      if (images?.length) throw new Error('当前入口不支持图片');
       await onMessage(content);
     } else {
       // 使用 Pi Agent 流式发送
       let success = true;
       try {
-        await sendMessageStream(content);
+        await sendMessageStream(content, images);
       } catch (error) {
         success = false;
         console.error('Failed to send message:', error);
+        throw error;
       }
 
       // Fire-and-forget: 记录执行信号，检查是否触发进化
@@ -637,6 +643,7 @@ export function SkillDialog({
         }).catch(() => {}); // fire-and-forget
       }
     }
+    return true;
   }, [isThinking, isRestoring, switchingSessionId, isInitialized, onMessage, sendMessageStream, currentSkill, activeSessionId, piMessages]);
 
   // 停止生成
@@ -646,7 +653,7 @@ export function SkillDialog({
 
   const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
     setAnsweredQuestions(prev => new Set(prev).add(messageIndex));
-    handleSendMessage(selectedLabels.join(', '));
+    void handleSendMessage(selectedLabels.join(', ')).catch(console.error);
   }, [handleSendMessage]);
 
   const handleSkillSelect = (skillName: string) => {
@@ -706,56 +713,8 @@ export function SkillDialog({
     );
   }, [currentSkill, displaySkillName]);
 
-  // Upload file state
-  const [skillUploadedFiles, setSkillUploadedFiles] = useState<Array<{ name: string; size: number }>>([]);
-  const [skillUploadError, setSkillUploadError] = useState<string | null>(null);
-  const [skillUploading, setSkillUploading] = useState(false);
-
-  const handleSkillFileUploaded = useCallback((files: UploadedFile[]) => {
-    setSkillUploadedFiles(prev => [...prev, ...files.map(f => ({ name: f.name, size: f.size }))]);
-    setSkillUploadError(null);
-  }, []);
-
-  const handleSkillFileError = useCallback((error: Error) => {
-    setSkillUploadError(error.message);
-    setTimeout(() => setSkillUploadError(null), 5000);
-  }, []);
-
-  const handleSkillUploadStateChange = useCallback((state: 'idle' | 'uploading' | 'done' | 'error') => {
-    setSkillUploading(state === 'uploading');
-  }, []);
-
-  const handleSkillRemoveFile = useCallback((index: number) => {
-    if (index === -1) {
-      setSkillUploadError(null);
-      return;
-    }
-    setSkillUploadedFiles(prev => prev.filter((_, i) => i !== index));
-  }, []);
-
-  // Wrap sendMessage to include attachment info when sending, then clear chips
-  const wrappedSendMessage = useCallback((content: string) => {
-    if (skillUploadedFiles.length > 0) {
-      const fileNames = skillUploadedFiles.map(f => f.name).join('、');
-      const fileHint = `[附件: ${fileNames}]\n${content}`;
-      setSkillUploadedFiles([]);
-      handleSendMessage(fileHint);
-    } else {
-      handleSendMessage(content);
-    }
-  }, [skillUploadedFiles, handleSendMessage]);
-
-  // 上传文件到技能目录（使用共享 hook）
-  const handleUpload = useFileUpload({
-    basePath: () => {
-      if (!currentSkill) return null;
-      const skillData = skillContentCacheRef.current.get(currentSkill);
-      return skillData?.outputDir ?? skillData?.workingDir ?? currentSkillDirRef.current ?? skillData?.baseDir ?? null;
-    },
-    onUploaded: handleSkillFileUploaded,
-    onError: handleSkillFileError,
-    onStateChange: handleSkillUploadStateChange,
-  });
+  const attachments = useChatAttachments(workingDirectory ?? '', runtimeSessionId ?? currentSkill ?? 'skill');
+  const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
   return (
     <div className="flex flex-col h-full bg-transparent">
@@ -964,18 +923,21 @@ export function SkillDialog({
 
       {/* Input Area */}
       <ChatInputBar
+        draftKey={runtimeSessionId ?? currentSkill}
+        supportsVision={supportsVision}
+        onPasteFiles={attachments.handleUpload}
         onSubmit={wrappedSendMessage}
         disabled={!isInitialized || isThinking || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
         placeholder="输入你的指令..."
-        onUpload={handleUpload}
+        onUpload={attachments.handleUpload}
         onStop={isThinking && !taskRuntime.blocksChat ? handleStop : undefined}
         isGenerating={isThinking}
         lightBg
         className="bg-transparent"
-        uploadedFiles={skillUploadedFiles}
-        onRemoveFile={handleSkillRemoveFile}
-        uploadError={skillUploadError}
-        uploading={skillUploading}
+        uploadedFiles={attachments.uploadedFiles}
+        onRemoveFile={attachments.onRemoveFile}
+        uploadError={attachments.uploadError}
+        uploading={attachments.uploading}
       />
       {taskRuntime.error && <div role="alert" className="px-4 py-2 text-sm text-red-600">任务功能暂不可用：{taskRuntime.error}</div>}
       {uiState.errorMessage && (

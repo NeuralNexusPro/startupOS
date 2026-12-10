@@ -33,6 +33,7 @@ vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({
   normalizeRuntimeLLMConfig: () => ({}),
 }));
 vi.mock('@/store/settingsStore', () => ({
+  useSessionVision: () => undefined,
   useSettingsStore: () => mocks.settings,
 }));
 vi.mock('@/components/interview/CUIDialogPanel', () => ({

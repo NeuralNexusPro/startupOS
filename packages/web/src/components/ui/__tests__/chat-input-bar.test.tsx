@@ -283,7 +283,7 @@ describe('ChatInputBar', () => {
       fireEvent.click(send());
       await waitFor(() => expect(send()).toBeEnabled());
       expect(textbox()).toHaveValue('preserve me');
-      expect(screen.getByText(/请重试/)).toBeInTheDocument();
+      expect(screen.getByText(failure === 'false' ? /请重试/ : 'failure')).toBeInTheDocument();
     }
   );
 

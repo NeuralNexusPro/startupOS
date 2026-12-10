@@ -115,6 +115,13 @@ export function userLLMConfigToRuntimeLLMConfig(config?: UserLLMConfig | null): 
 export function persistRuntimeLLMConfig(config?: RuntimeLLMConfig | null): UserConfig | undefined {
   const llm = runtimeLLMConfigToUserLLMConfig(config);
   if (!llm) return undefined;
+  const current = readUserConfig();
+  const provider = normalizeVisionProvider(llm.provider ?? 'anthropic');
+  const saved = normalizeVisionProvider(current.llm?.provider ?? '') === provider
+    ? current.llm : current.llmProviders?.[provider];
+  // Runtime snapshots carry credentials/model selection, never authority to change
+  // an existing capability preference. Only updateUserConfig does that.
+  if (saved) llm.supportsVision = saved.model === llm.model && saved.supportsVision === true;
   return updateUserConfig({ llm });
 }
 
