@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import { AgentCollaborationValidationError, getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,6 +29,9 @@ export async function PATCH(request: Request): Promise<NextResponse> {
     if (body.action === 'revise') return NextResponse.json({ data: await reviseAgentCollaboration(body.id) });
     return NextResponse.json({ error: '操作无效' }, { status: 400 });
   } catch (error) {
+    if (error instanceof AgentCollaborationValidationError) {
+      return NextResponse.json({ error: '交付契约校验未通过', issues: error.issues }, { status: 400 });
+    }
     return NextResponse.json({ error: error instanceof Error ? error.message : '协作操作失败' }, { status: 400 });
   }
 }

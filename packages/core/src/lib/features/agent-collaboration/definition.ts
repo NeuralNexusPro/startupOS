@@ -95,6 +95,13 @@ export function validateAgentCollaboration(
   return issues;
 }
 
+export class AgentCollaborationValidationError extends Error {
+  constructor(readonly issues: readonly CollaborationValidationIssue[]) {
+    super(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
+    this.name = 'AgentCollaborationValidationError';
+  }
+}
+
 function directory(root: string): string { return path.join(root, 'agent-collaborations'); }
 function filePath(root: string, id: string): string {
   if (!ID.test(id)) throw new Error('协作 ID 无效');
@@ -162,7 +169,7 @@ export async function publishAgentCollaboration(
   const draft = await getAgentCollaboration(id, root);
   if (!draft || draft.status !== 'draft') throw new Error('没有可发布的协作草稿');
   const issues = validateAgentCollaboration(draft, availableAgentIds);
-  if (issues.length) throw new Error(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
+  if (issues.length) throw new AgentCollaborationValidationError(issues);
   const published: AgentCollaborationDefinition = { ...draft, status: 'published', updatedAt: new Date().toISOString() };
   const snapshot = versionPath(root, id, published.version);
   await fs.mkdir(path.dirname(snapshot), { recursive: true });

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, Check, Plus, Trash2 } from 'lucide-react';
 
-import type { AgentCollaborationDefinition, AgentCollaborationExecutionPlan, CollaborationDelivery, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
+import type { AgentCollaborationDefinition, AgentCollaborationExecutionPlan, CollaborationDelivery, CollaborationValidationIssue, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
 
 interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
 interface Props { agents: AvailableAgent[]; onOpenTaskBoard: () => void }
@@ -17,6 +17,14 @@ function emptyDelivery(agentId = ''): CollaborationDelivery {
   };
 }
 
+function issueLabel(issue: CollaborationValidationIssue): string {
+  const match = /^deliveries\[(\d+)\](?:\.(.*))?$/.exec(issue.path);
+  if (!match) return ({ name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物', deliveries: '交付任务' } as Record<string, string>)[issue.path] ?? issue.path;
+  const field = match[2] ?? '';
+  const label = ({ agentId: '负责助手', title: '任务名称', artifactName: '交付物名称', artifactPath: '产物相对路径', externalInputs: '外部输入', criteria: '完成标准', requiresHitl: '人工确认', approverName: '审批人', dependsOn: '上游交付' } as Record<string, string>)[field.split('[')[0] ?? ''] ?? field;
+  return `交付任务 ${Number(match[1]) + 1}${label ? ` · ${label}` : ''}`;
+}
+
 export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): React.JSX.Element {
   const [saved, setSaved] = useState<AgentCollaborationDefinition[]>([]);
   const [id, setId] = useState<string>();
@@ -26,6 +34,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   const [deliveries, setDeliveries] = useState<CollaborationDelivery[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [issues, setIssues] = useState<CollaborationValidationIssue[]>([]);
   const [notice, setNotice] = useState('');
   const [plan, setPlan] = useState<AgentCollaborationExecutionPlan | null>(null);
   const selected = saved.find((item) => item.id === id);
@@ -50,14 +59,14 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   const select = (item: AgentCollaborationDefinition): void => {
     setId(item.id); setName(item.name); setGoal(item.goal);
     setFinalDeliverable(item.finalDeliverable); setDeliveries(item.deliveries);
-    setNotice(''); setError(''); setPlan(null);
+    setNotice(''); setError(''); setIssues([]); setPlan(null);
   };
   const startNew = (): void => {
     setId(undefined); setName(''); setGoal(''); setFinalDeliverable('');
-    setDeliveries([]); setNotice(''); setError(''); setPlan(null);
+    setDeliveries([]); setNotice(''); setError(''); setIssues([]); setPlan(null);
   };
   const save = async (): Promise<void> => {
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError(''); setIssues([]); setNotice('');
     try {
       const response = await fetch('/api/agent-collaborations', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -72,7 +81,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
   };
   const changeVersion = async (action: 'publish' | 'revise'): Promise<void> => {
     if (!id) return;
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError(''); setIssues([]); setNotice('');
     try {
       if (action === 'publish') {
         const saveResponse = await fetch('/api/agent-collaborations', {
@@ -85,8 +94,11 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
       const response = await fetch('/api/agent-collaborations', {
         method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, action }),
       });
-      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '操作失败');
+      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string; issues?: CollaborationValidationIssue[] };
+      if (!response.ok || !result.data) {
+        setIssues(result.issues ?? []);
+        throw new Error(result.error || '操作失败');
+      }
       select(result.data);
       setNotice(action === 'publish' ? `协作契约 v${result.data.version} 已发布` : `已创建 v${result.data.version} 草稿`);
       await load();
@@ -123,6 +135,7 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
         <button type="button" onClick={onOpenTaskBoard} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
       </header>
       {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><div className="flex gap-4"><button type="button" onClick={() => void previewPlan()} disabled={busy} className="font-medium text-primary disabled:opacity-50">预览执行顺序</button><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div></div>}
+      {issues.length > 0 && <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"><p className="font-medium">请修正以下交付契约内容：</p><ul className="mt-2 list-disc space-y-1 pl-5">{issues.map((issue, index) => <li key={`${issue.path}-${index}`}>{issueLabel(issue)}：{issue.message}</li>)}</ul></div>}
       {plan && <section aria-label="执行计划预览" className="space-y-3 rounded-xl border border-border bg-card p-4"><h3 className="font-semibold">v{plan.definitionVersion} 执行顺序</h3><p className="text-sm text-muted-foreground">仅预览已发布契约；尚未启动协作。</p>{plan.levels.map((level, index) => <div key={index} className="space-y-1 border-t border-border pt-3"><h4 className="text-sm font-medium">第 {index + 1} 阶段</h4>{level.map((step) => <p key={step.deliveryId} className="text-sm text-muted-foreground">{step.title} → {step.artifactName}{step.requiresHitl ? ' · 需人工验收' : ''}</p>)}</div>)}</section>}
       <fieldset disabled={selected?.status === 'published'} className="space-y-6 disabled:opacity-70">
       <div className="grid gap-4 md:grid-cols-2">

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
+import { AgentCollaborationValidationError, getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
 import { buildAgentCollaborationExecutionPlan, getPublishedAgentCollaborationExecutionPlan } from '../execution-plan';
 import { getAgentCollaborationRunDirectory, prepareAgentCollaborationRun, readAgentCollaborationRunBinding } from '../run-binding';
 import type { AgentCollaborationDefinition } from '../types';
@@ -59,6 +59,18 @@ describe('agent collaboration definition', () => {
     value.deliveries = [];
     const saved = await saveAgentCollaboration(value, dataRoot);
     expect((await getAgentCollaboration(saved.id, dataRoot))?.deliveries).toEqual([]);
+  });
+
+  it('returns field paths when an incomplete draft cannot be published', async () => {
+    const dataRoot = root();
+    const value = definition();
+    value.deliveries[0]!.approverName = '';
+    await saveAgentCollaboration(value, dataRoot);
+    await expect(publishAgentCollaboration('collab-one', dataRoot, new Set(['agent-a', 'agent-b'])))
+      .rejects.toMatchObject<AgentCollaborationValidationError>({
+        name: 'AgentCollaborationValidationError',
+        issues: [{ path: 'deliveries[0].approverName', message: '请指定审批人' }],
+      });
   });
 
   it('locks a published version while a revised draft remains editable', async () => {
