@@ -39,11 +39,23 @@ function ledger(first: 'pending' | 'waiting_hitl' | 'completed', second: 'pendin
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('AgentCollaborationRunPanel', () => {
+  it('routes approval to the task board instead of approving in the builder', async () => {
+    const onOpenTaskBoard = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, json: async () => ({ data: [ledger('waiting_hitl', 'pending')] }),
+    })));
+    render(<AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={onOpenTaskBoard} />);
+    await screen.findByRole('button', { name: '去任务看板验收' });
+    expect(screen.queryByRole('button', { name: '通过' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '去任务看板验收' }));
+    expect(onOpenTaskBoard).toHaveBeenCalledWith('run-one');
+  });
+
   it('waits for evidence review and HITL before exposing the downstream execution', async () => {
     const calls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) as { action?: string; workItemId?: string; decision?: string } : undefined;
-      if (url.includes('definitionId=collab-one') && !url.includes('runId=')) {return { ok: true, json: async () => ({ data: [] }) };}
+      if (url.includes('definitionId=collab-one') && !url.includes('runId=')) {return { ok: true, json: async () => ({ data: [ledger('pending', 'pending')] }) };}
       if (init?.method === 'POST') {return { ok: true, json: async () => ({ data: ledger('pending', 'pending') }) };}
       if (url.includes('evidenceFor=')) {return { ok: true, json: async () => ({ data: '提纲证据' }) };}
       if (body?.action === 'execute') {
@@ -57,8 +69,7 @@ describe('AgentCollaborationRunPanel', () => {
       }
       return { ok: false, json: async () => ({ error: 'unexpected request' }) };
     }));
-    render(<AgentCollaborationRunPanel definition={definition} />);
-    fireEvent.click(screen.getByRole('button', { name: '启动协作' }));
+    render(<AgentCollaborationRunPanel definition={definition} reviewMode />);
     await screen.findByText('写提纲');
     expect(screen.getByRole('button', { name: '等待上游验收' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '执行交付' }));

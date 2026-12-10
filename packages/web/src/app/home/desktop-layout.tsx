@@ -54,6 +54,8 @@ import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
 import { AgentCollaborationBuilder } from '@/components/os/agent-collaboration/AgentCollaborationBuilder';
+import { AgentCollaborationRunPanel } from '@/components/os/agent-collaboration/AgentCollaborationRunPanel';
+import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import { usePerceptionStore } from '@/store/perceptionStore';
 import { useThemeStore } from '@/store/themeStore';
 
@@ -335,6 +337,9 @@ export function DesktopLayout(input: {
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<HomeSection>('projects');
+  const [standaloneReview, setStandaloneReview] = React.useState<{
+    definition: AgentCollaborationDefinition; runId: string;
+  } | null>(null);
 
   const navigateToSection = React.useCallback((section: HomeSection) => {
     setActiveSection(section);
@@ -664,13 +669,19 @@ export function DesktopLayout(input: {
 
             {activeSection === 'agent-collaboration' && (
               <section className="workspace-panel workspace-system-surface">
-                <AgentCollaborationBuilder agents={userAgents} onOpenTaskBoard={() => setActiveSection('task-board')} />
+                <AgentCollaborationBuilder agents={userAgents} onOpenTaskBoard={(selection) => {
+                  setStandaloneReview(selection ?? null);
+                  setActiveSection('task-board');
+                }} />
               </section>
             )}
 
             {activeSection === 'task-board' && (
               <section className="workspace-panel workspace-system-surface">
-                <SupervisorTaskBoardWindow />
+                {standaloneReview ? <div className="space-y-4">
+                  <button type="button" onClick={() => setStandaloneReview(null)} className="text-sm font-medium text-primary">查看项目任务看板</button>
+                  <AgentCollaborationRunPanel key={`${standaloneReview.definition.id}:${standaloneReview.runId}`} definition={standaloneReview.definition} preferredRunId={standaloneReview.runId} reviewMode />
+                </div> : <SupervisorTaskBoardWindow />}
               </section>
             )}
 

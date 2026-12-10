@@ -7,7 +7,10 @@ import type { AgentCollaborationDefinition, AgentCollaborationExecutionPlan, Col
 import { AgentCollaborationRunPanel } from './AgentCollaborationRunPanel';
 
 interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
-interface Props { agents: AvailableAgent[]; onOpenTaskBoard: () => void }
+interface Props {
+  agents: AvailableAgent[];
+  onOpenTaskBoard: (selection?: { definition: AgentCollaborationDefinition; runId: string }) => void;
+}
 
 function emptyDelivery(agentId = ''): CollaborationDelivery {
   return {
@@ -133,12 +136,12 @@ export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): R
     <div className="min-w-0 space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div><h2 className="text-xl font-semibold text-foreground">定义协作交付</h2><p className="mt-1 text-sm text-muted-foreground">逐项写清谁交付什么、怎样算完成，以及是否需要你确认。</p></div>
-        <button type="button" onClick={onOpenTaskBoard} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
+        <button type="button" onClick={() => onOpenTaskBoard()} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
       </header>
       {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><div className="flex gap-4"><button type="button" onClick={() => void previewPlan()} disabled={busy} className="font-medium text-primary disabled:opacity-50">预览执行顺序</button><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div></div>}
       {issues.length > 0 && <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"><p className="font-medium">请修正以下交付契约内容：</p><ul className="mt-2 list-disc space-y-1 pl-5">{issues.map((issue, index) => <li key={`${issue.path}-${index}`}>{issueLabel(issue)}：{issue.message}</li>)}</ul></div>}
       {plan && <section aria-label="执行计划预览" className="space-y-3 rounded-xl border border-border bg-card p-4"><h3 className="font-semibold">v{plan.definitionVersion} 执行顺序</h3><p className="text-sm text-muted-foreground">仅预览已发布契约；尚未启动协作。</p>{plan.levels.map((level, index) => <div key={index} className="space-y-1 border-t border-border pt-3"><h4 className="text-sm font-medium">第 {index + 1} 阶段</h4>{level.map((step) => <p key={step.deliveryId} className="text-sm text-muted-foreground">{step.title} → {step.artifactName}{step.requiresHitl ? ' · 需人工验收' : ''}</p>)}</div>)}</section>}
-      {selected?.status === 'published' && <AgentCollaborationRunPanel key={`${selected.id}:${selected.version}`} definition={selected} />}
+      {selected?.status === 'published' && <AgentCollaborationRunPanel key={`${selected.id}:${selected.version}`} definition={selected} onOpenTaskBoard={(runId) => onOpenTaskBoard({ definition: selected, runId })} />}
       <fieldset disabled={selected?.status === 'published'} className="space-y-6 disabled:opacity-70">
       <div className="grid gap-4 md:grid-cols-2">
         <label className="space-y-1 text-sm font-medium">协作名称<input value={name} onChange={(event) => setName(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：产品发布准备" /></label>
