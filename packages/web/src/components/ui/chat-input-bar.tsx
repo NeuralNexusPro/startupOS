@@ -184,9 +184,9 @@ const ChatInputDraft = ({
         updateDraft('');
         setPreview(false);
       }
-    } catch {
+    } catch (error) {
       if (mounted.current) {
-        setError('发送失败，草稿已保留，请重试');
+        setError(error instanceof Error ? error.message : '发送失败，草稿已保留，请重试');
       }
     } finally {
       submitLock.current = false;
@@ -236,7 +236,7 @@ const ChatInputDraft = ({
     void (async () => {
       try {
         await onPasteFiles(files);
-      } catch {
+      } catch (error) {
         if (mounted.current) {
           setError('图片上传失败，请重试');
         }

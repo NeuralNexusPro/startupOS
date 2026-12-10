@@ -4,8 +4,10 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference } from '../../../../types/chat-image';
+
 import type { ProjectContext } from "../types";
-import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../types/agent";
+import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 
 /**
  * 全局会话状态存储
@@ -21,6 +23,7 @@ export interface SessionState {
 		id?: string;
 		role: "user" | "assistant" | "system" | "tool" | "toolResult";
 		content: string;
+		images?: ChatImageReference[];
 		timestamp?: number;
 		usage?: AgentTokenUsage;
 		contextTokenEstimate?: AgentContextTokenEstimate;

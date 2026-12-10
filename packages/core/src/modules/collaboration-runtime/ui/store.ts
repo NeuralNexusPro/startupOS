@@ -211,8 +211,8 @@ export function formatRuntimeFailure(payload: Record<string, unknown> | undefine
       .map((gap) => {
         if (typeof gap !== "object" || gap === null) return "";
         const item = gap as Record<string, unknown>;
-        const message = typeof item.message === "string" ? item.message.trim() : "";
-        const remediation = typeof item.remediation === "string" ? item.remediation.trim() : "";
+        const message = typeof item["message"] === "string" ? item["message"].trim() : "";
+        const remediation = typeof item["remediation"] === "string" ? item["remediation"].trim() : "";
         return [message, remediation].filter(Boolean).join("：");
       })
       .filter(Boolean);
@@ -255,7 +255,13 @@ function replaceTrailingStreamMessage(
 export function mapEventToForegroundMessages(event: RuntimeEvent): ForegroundMessage[] {
   if (event.source === "user") {
     if (event.type === "USER_INPUT" || event.type === "USER_REPLY_TO_SUPERVISOR") {
-      const text = String(event.payload?.["message"] ?? "").trim();
+      const images = event.payload?.["images"];
+      const labels = Array.isArray(images) ? images.flatMap((image: unknown) => {
+        if (!image || typeof image !== "object") return [];
+        const ref = image as { name?: string; path?: string };
+        return [`[图片: ${ref.name ?? ref.path ?? "图片"}]`];
+      }) : [];
+      const text = [String(event.payload?.["message"] ?? ""), ...labels].filter(Boolean).join("\n");
       return text ? [{ id: event.id, role: "user", text, timestamp: event.timestamp }] : [];
     }
     if (event.type === "HUMAN_REVIEW_RESPONSE") {

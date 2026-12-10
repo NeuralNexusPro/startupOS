@@ -4,13 +4,15 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference, ChatModelCapability } from '../../../../types/chat-image';
+
 import {
 	createAgentSession,
 	sendAgentMessage,
 } from "../../electron/services/agent-session";
 import type { ProjectContext } from "../types";
 import type { RuntimeLLMConfig } from "../llm-config";
-import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../types/agent";
+import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 
 const API_BASE = "/api/agent/sessions";
 
@@ -56,7 +58,7 @@ export async function initializeSession(
 	projectContext: ProjectContext,
 	variables?: Record<string, string>,
 	llmConfig?: RuntimeLLMConfig
-): Promise<{ sessionId: string; projectContext: ProjectContext }> {
+): Promise<{ sessionId: string; projectContext: ProjectContext; modelCapability?: ChatModelCapability; workingDirectory?: string }> {
 	const agentType = variables?.['agentType'];
 	const entryType = projectContext.entryType
 		?? (agentType === 'skill'
@@ -89,9 +91,12 @@ export async function initializeSession(
 		throw new Error(response.error?.message || 'Failed to initialize session');
 	}
 
+  const detail = response.data;
 	return {
 		sessionId: (response.data as { sessionId: string }).sessionId,
 		projectContext: scopedProjectContext,
+		modelCapability: detail?.modelCapability,
+		workingDirectory: detail?.projectContext?.currentPath ?? variables?.['agentBaseDir'] ?? projectContext.currentPath,
 	};
 }
 
@@ -103,10 +108,12 @@ export async function sendMessageToAgent(
 	sessionId: string,
 	message: string,
 	projectContext?: ProjectContext,
+	images?: ChatImageReference[],
 ): Promise<{ userMessage: { id: string; role: string; content: string; timestamp?: number }; assistantMessage?: { id: string; role: string; content: string; timestamp?: number; usage?: AgentTokenUsage; contextTokenEstimate?: AgentContextTokenEstimate } }> {
 	const response = await sendAgentMessage({
 		sessionId,
 		content: message,
+		images,
 		role: "user",
 		projectId: projectContext?.projectId,
 		entryType: projectContext?.entryType,

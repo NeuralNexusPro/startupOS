@@ -175,3 +175,9 @@ describe('shared user config storage', () => {
     expect(JSON.parse(readFileSync(path.join(dataRoot, 'user-config.json'), 'utf-8'))).toEqual(config);
   });
 });
+
+it.each([true, false])('runtime snapshots cannot overwrite the latest supportsVision=%s', supportsVision => {
+  writeUserConfig({ llm: { provider: 'openai-compatible', model: 'vision', enabled: true, supportsVision } });
+  persistRuntimeLLMConfig({ provider: 'openai', model: 'vision', apiKey: 'test', supportsVision: !supportsVision });
+  expect(readUserConfig().llm?.supportsVision).toBe(supportsVision);
+});

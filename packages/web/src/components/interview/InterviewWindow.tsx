@@ -1,4 +1,5 @@
 'use client';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
 
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { X, FolderOpen, LayoutDashboard } from 'lucide-react';
@@ -10,7 +11,7 @@ import {
   normalizeRuntimeLLMConfig,
   usePersistentAgent,
 } from '@originos/core/lib/integrations/pi-agent/client';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { ProjectWorkspace, WorkspaceWindow } from '@/components/os/workspace';
 import { SolutionDesign } from '@/components/solution/SolutionDesign';
@@ -380,9 +381,11 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
     toolExecutions,
     artifactVersion,
     sendMessage: sendMessageStream,
+    modelCapability,
     triggerGreeting,
     abort,
   } = usePersistentAgent(resolvedProjectId, llmConfig);
+  const supportsVision = useSessionVision(modelCapability);
 
   // Sync displayMode ref for reliable access in closures
   useEffect(() => {
@@ -573,11 +576,11 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
       }));
   }, [piMessages]);
 
-  const handleSendMessage = (content: string) => {
+  const handleSendMessage = async (content: string, images?: ChatImageReference[]) => {
     if (displayMode === 'empty' || displayMode === 'collecting') {
       setDisplayMode('collecting');
     }
-    sendMessageStream(content).catch(console.error);
+    await sendMessageStream(content, images);
   };
 
   const handleEntityClick = (entityName: string) => {
@@ -640,6 +643,7 @@ export function InterviewWindow({ projectId, sessionId, projectName, ontologyId,
               toolExecutions={toolExecutions}
               onSendMessage={handleSendMessage}
               uploadBasePath={projectUploadBase}
+              supportsVision={supportsVision}
               onStop={abort}
               isGenerating={isThinking}
               interviewComplete={interviewComplete}

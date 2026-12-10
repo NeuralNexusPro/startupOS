@@ -103,12 +103,17 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
     }
     setMappingError(null);
     if (await jevSectionRef.current?.save() === false) return;
-    saveLLMSettings({
-      ...draft,
-      provider: activeTab,
-      anthropic: { ...draft.anthropic, mapping: anthropicMapping.value },
-      openai: { ...draft.openai, mapping: openaiMapping.value },
-    });
+    try {
+      await saveLLMSettings({
+        ...draft,
+        provider: activeTab,
+        anthropic: { ...draft.anthropic, mapping: anthropicMapping.value },
+        openai: { ...draft.openai, mapping: openaiMapping.value },
+      });
+    } catch (error) {
+      setMappingError(error instanceof Error ? error.message : '保存模型设置失败');
+      return;
+    }
     savePreferences({ language });
     setDockSide(dockSideDraft);
     onClose();
@@ -117,7 +122,9 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   function updateDraft(provider: LLMProviderType, field: keyof ProviderConfig, value: string | number | boolean) {
     setDraft((prev) => ({
       ...prev,
-      [provider]: { ...prev[provider], [field]: value } as ProviderConfig,
+      [provider]: { ...prev[provider], [field]: value,
+        ...(field === 'model' && value !== prev[provider].model ? { supportsVision: false } : {}),
+      } as ProviderConfig,
     }));
   }
 
@@ -270,6 +277,12 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             value={providerDraft.model}
             onChange={(v) => updateDraft(activeTab, 'model', v)}
           />
+          <label className="flex items-center gap-2 text-xs text-foreground">
+            <input type="checkbox" checked={providerDraft.supportsVision === true}
+              onChange={(event) => updateDraft(activeTab, 'supportsVision', event.target.checked)}
+              className="h-4 w-4 accent-primary" />
+            支持图片识别
+          </label>
           <div className="flex flex-col gap-1.5">
             <label className="text-xs text-foreground/75">Max Tokens</label>
             <input

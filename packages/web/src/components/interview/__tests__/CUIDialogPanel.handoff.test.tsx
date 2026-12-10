@@ -9,7 +9,8 @@ vi.mock('@/components/ui/chat', () => ({
 vi.mock('@/components/ui/chat-input-bar', () => ({
   ChatInputBar: () => <div data-testid="chat-input">输入区</div>,
 }));
-vi.mock('@/lib/hooks/use-file-upload', () => ({
+vi.mock('@/lib/hooks/use-file-upload', async () => ({
+  ...await vi.importActual<typeof import('@/lib/hooks/use-file-upload')>('@/lib/hooks/use-file-upload'),
   useFileUpload: () => vi.fn(),
 }));
 

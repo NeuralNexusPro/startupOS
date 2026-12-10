@@ -10,6 +10,7 @@ vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({
   usePersistentAgent: vi.fn(),
 }));
 vi.mock('@/store/settingsStore', () => ({
+  useSessionVision: () => undefined,
   useSettingsStore: (selector: (store: { getEffectiveConfig: () => object }) => unknown) =>
     selector({ getEffectiveConfig: () => ({}) }),
 }));
