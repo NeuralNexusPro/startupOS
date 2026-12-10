@@ -252,18 +252,18 @@ const ChatInputDraft = ({
   const toolClass = cn(
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-40',
     lightBg
-      ? 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-900'
+      ? 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
       : 'text-text-secondary hover:bg-muted/70 hover:text-text-primary'
   );
 
   return (
-    <div className={cn('min-w-0 px-4 py-3', className)}>
+    <div className={cn('pointer-events-none flex min-h-0 min-w-0 flex-col bg-transparent px-4 py-3', className)}>
       <div
         className={cn(
-          'min-w-0 overflow-hidden rounded-3xl border shadow-lg backdrop-blur-xl transition-colors focus-within:ring-1 focus-within:ring-blue-500/40',
+          'pointer-events-auto min-h-0 min-w-0 overflow-y-auto rounded-3xl border shadow-lg backdrop-blur-xl transition-colors focus-within:ring-1 focus-within:ring-blue-500/40',
           lightBg
-            ? 'border-slate-200/80 bg-white/90 text-slate-900 shadow-slate-900/5'
-            : 'border-border/70 bg-inputDark/90 text-text-primary shadow-black/10'
+            ? 'border-border/40 bg-card/95 text-foreground shadow-slate-900/5 supports-[backdrop-filter:blur(0)]:bg-card/55'
+            : 'border-border/40 bg-inputDark/95 text-text-primary shadow-black/10 supports-[backdrop-filter:blur(0)]:bg-inputDark/55'
         )}
       >
         {uploadedFiles.length > 0 && (
@@ -277,7 +277,7 @@ const ChatInputDraft = ({
                 className={cn(
                   'inline-flex min-w-0 max-w-full items-center gap-2 rounded-xl border px-3 py-2 text-xs',
                   lightBg
-                    ? 'border-slate-200/80 bg-white/70'
+                    ? 'border-border/40 bg-card/40'
                     : 'border-border/70 bg-muted/50'
                 )}
               >
@@ -327,7 +327,7 @@ const ChatInputDraft = ({
             className={cn(
               'block max-h-60 w-full min-w-0 resize-none overflow-y-auto border-0 bg-transparent px-4 py-3 text-sm leading-6 outline-none disabled:opacity-40',
               lightBg
-                ? 'text-slate-900 placeholder:text-slate-500'
+                ? 'text-foreground placeholder:text-muted-foreground'
                 : 'text-text-primary placeholder:text-text-secondary'
             )}
           />

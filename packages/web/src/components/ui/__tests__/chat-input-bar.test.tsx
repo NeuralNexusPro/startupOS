@@ -122,13 +122,13 @@ describe('ChatInputBar', () => {
       expect(textbox()).toHaveFocus();
       expect(textbox()).toHaveClass('max-h-60', 'overflow-y-auto', 'min-w-0');
       expect(textbox()).toHaveClass(
-        lightBg ? 'text-slate-900' : 'text-text-primary'
+        lightBg ? 'text-foreground' : 'text-text-primary'
       );
       expect(container.querySelector('.backdrop-blur-xl')).toHaveClass(
         'rounded-3xl',
         'border',
         'shadow-lg',
-        lightBg ? 'bg-white/90' : 'bg-inputDark/90'
+        lightBg ? 'supports-[backdrop-filter:blur(0)]:bg-card/55' : 'supports-[backdrop-filter:blur(0)]:bg-inputDark/55'
       );
       expect(container.querySelector('[style]')).toBeNull();
     }

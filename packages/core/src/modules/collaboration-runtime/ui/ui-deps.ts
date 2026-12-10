@@ -75,6 +75,9 @@ export type UseFileUploadResult = (files?: File[]) => Promise<void>;
 export interface CollaborationRuntimeUiDeps {
   MarkdownContent: React.ComponentType<MarkdownContentProps>;
   ChatInputBar: React.ComponentType<ChatInputBarProps>;
+  /** Bounded overlay host; the message viewport must end in ChatComposerSpacer. */
+  ChatComposerLayout: React.ComponentType<{ children: React.ReactNode; composer: React.ReactNode; className?: string }>;
+  ChatComposerSpacer: React.ComponentType<{ scrollRef: React.RefObject<HTMLDivElement> }>;
   AskUserQuestionComponent: React.ComponentType<AskUserQuestionComponentProps>;
   parseAskUserQuestion: (text: string) => ParsedQuestion | null;
   removeYamlBlock: (text: string) => string;

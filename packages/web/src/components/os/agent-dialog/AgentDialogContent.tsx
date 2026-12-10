@@ -23,6 +23,7 @@ import type { EntryType } from '@originos/core/lib/features/services/launcher/ba
 import MessageList, { type Message } from './MessageList';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
 import type { ChatImageReference } from '@originos/core/types/chat-image';
 import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import StatusIndicator from './StatusIndicator';
@@ -591,7 +592,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   }
 
   return (
-    <div className="flex flex-col h-full text-gray-800 dark:text-gray-200">
+    <div className="flex min-h-0 flex-col h-full text-gray-800 dark:text-gray-200">
       <div className="native-drag-region p-4 border-b border-white/20 dark:border-white/10">
         <div className="flex items-center gap-3">
           <span className="text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
@@ -718,40 +719,42 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         </div>
       </div>
 
-      <div className="flex-1 overflow-hidden flex flex-col">
-        <MessageList
-          messages={displayMessages}
-          isLoading={isThinking}
-          toolExecutions={toolExecutions}
-          onQuestionAnswer={handleQuestionAnswer}
-          answeredQuestions={answeredQuestions}
-          taskContent={taskPanel}
+      <ChatComposerLayout composer={
+        <ChatInputBar
+          draftKey={sessionId ?? agentId}
+          supportsVision={supportsVision}
+          onPasteFiles={attachments.handleUpload}
+          onSubmit={wrappedSendMessage}
+          lightBg
+          disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
+          placeholder={`向 ${displayName} 发送消息...`}
+          onUpload={attachments.handleUpload}
+          onStop={taskRuntime.blocksChat ? undefined : abort}
+          isGenerating={isThinking}
+          uploadedFiles={attachments.uploadedFiles}
+          onRemoveFile={attachments.onRemoveFile}
+          uploadError={attachments.uploadError}
+          uploading={attachments.uploading}
+          onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
+          createTaskDisabled={
+            taskRuntime.loading
+            || taskRuntime.hasActiveTask
+            || Boolean(taskDraft)
+            || Boolean(taskRuntime.pendingAction)
+          }
         />
-      </div>
-
-      <ChatInputBar
-        draftKey={sessionId ?? agentId}
-        supportsVision={supportsVision}
-        onPasteFiles={attachments.handleUpload}
-        onSubmit={wrappedSendMessage}
-        lightBg
-        disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
-        placeholder={`向 ${displayName} 发送消息...`}
-        onUpload={attachments.handleUpload}
-        onStop={taskRuntime.blocksChat ? undefined : abort}
-        isGenerating={isThinking}
-        uploadedFiles={attachments.uploadedFiles}
-        onRemoveFile={attachments.onRemoveFile}
-        uploadError={attachments.uploadError}
-        uploading={attachments.uploading}
-        onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
-        createTaskDisabled={
-          taskRuntime.loading
-          || taskRuntime.hasActiveTask
-          || Boolean(taskDraft)
-          || Boolean(taskRuntime.pendingAction)
-        }
-      />
+      }>
+        <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
+          <MessageList
+            messages={displayMessages}
+            isLoading={isThinking}
+            toolExecutions={toolExecutions}
+            onQuestionAnswer={handleQuestionAnswer}
+            answeredQuestions={answeredQuestions}
+            taskContent={taskPanel}
+          />
+        </div>
+      </ChatComposerLayout>
 
       {uiState.errorMessage && (
         <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">

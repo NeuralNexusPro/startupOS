@@ -20,6 +20,7 @@ import {
 import type { ChatImageReference } from '@originos/core/types/chat-image';
 import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
 import {
   getAvailableSkillContent,
   listAvailableSkillSessions,
@@ -717,7 +718,7 @@ export function SkillDialog({
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
   return (
-    <div className="flex flex-col h-full bg-transparent">
+    <div className="flex min-h-0 flex-col h-full bg-transparent">
       {/* Header with Skill Selector */}
       <div className="native-drag-region flex items-center justify-between px-4 py-3 border-b border-white/20 bg-transparent">
         <div className="flex items-center gap-3">
@@ -887,58 +888,59 @@ export function SkillDialog({
       </div>
 
       {/* Messages Area */}
-      <div className="relative flex-1 overflow-hidden">
-        {!isInitialized ? (
-          <div className="flex items-center justify-center h-full">
-            <div className="text-center text-gray-500">
-              <Loader2 className="w-8 h-8 mx-auto mb-2 animate-spin" />
-              <p className="text-sm">正在初始化技能...</p>
-            </div>
-          </div>
-        ) : (
-          <ChatMessageList
-            footerContent={shouldShowAgentTaskPanel(taskRuntime.snapshot, taskRuntime.hasActiveTask) ? (
-              <AgentTaskCard snapshot={taskRuntime.snapshot!} error={taskRuntime.error} pendingAction={taskRuntime.pendingAction} onControl={(action) => void taskRuntime.control(action)} />
-            ) : undefined}
-            messages={skillMessages.filter(m => m.role !== 'system') as import('@/components/ui/chat').ChatMessageItem[]}
-            isLoading={!isInitialized}
-            isThinking={isThinking}
-            onQuestionAnswer={handleQuestionAnswer}
-            answeredQuestions={answeredQuestions}
-            skipIndices={initialMessageIndex >= 0 ? new Set([initialMessageIndex]) : new Set()}
-            className="h-full"
-            emptyState={
-              <div className="flex items-center justify-center h-full">
-                <div className="text-center text-gray-500">
-                  <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-gray-200 flex items-center justify-center">
-                    <Play className="w-6 h-6 text-gray-500" />
-                  </div>
-                  <p className="text-sm">开始与 {currentSkill} 对话</p>
-                </div>
+      <ChatComposerLayout composer={
+        <ChatInputBar
+          draftKey={runtimeSessionId ?? currentSkill}
+          supportsVision={supportsVision}
+          onPasteFiles={attachments.handleUpload}
+          onSubmit={wrappedSendMessage}
+          disabled={!isInitialized || isThinking || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
+          placeholder="输入你的指令..."
+          onUpload={attachments.handleUpload}
+          onStop={isThinking && !taskRuntime.blocksChat ? handleStop : undefined}
+          isGenerating={isThinking}
+          lightBg
+          uploadedFiles={attachments.uploadedFiles}
+          onRemoveFile={attachments.onRemoveFile}
+          uploadError={attachments.uploadError}
+          uploading={attachments.uploading}
+        />
+      }>
+        <div className="relative min-h-0 flex-1 overflow-hidden">
+          {!isInitialized ? (
+            <div className="flex items-center justify-center h-full">
+              <div className="text-center text-gray-500">
+                <Loader2 className="w-8 h-8 mx-auto mb-2 animate-spin" />
+                <p className="text-sm">正在初始化技能...</p>
               </div>
-            }
-          />
-        )}
-      </div>
+            </div>
+          ) : (
+            <ChatMessageList
+              footerContent={shouldShowAgentTaskPanel(taskRuntime.snapshot, taskRuntime.hasActiveTask) ? (
+                <AgentTaskCard snapshot={taskRuntime.snapshot!} error={taskRuntime.error} pendingAction={taskRuntime.pendingAction} onControl={(action) => void taskRuntime.control(action)} />
+              ) : undefined}
+              messages={skillMessages.filter(m => m.role !== 'system') as import('@/components/ui/chat').ChatMessageItem[]}
+              isLoading={!isInitialized}
+              isThinking={isThinking}
+              onQuestionAnswer={handleQuestionAnswer}
+              answeredQuestions={answeredQuestions}
+              skipIndices={initialMessageIndex >= 0 ? new Set([initialMessageIndex]) : new Set()}
+              className="h-full"
+              emptyState={
+                <div className="flex items-center justify-center h-full">
+                  <div className="text-center text-gray-500">
+                    <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-gray-200 flex items-center justify-center">
+                      <Play className="w-6 h-6 text-gray-500" />
+                    </div>
+                    <p className="text-sm">开始与 {currentSkill} 对话</p>
+                  </div>
+                </div>
+              }
+            />
+          )}
+        </div>
+      </ChatComposerLayout>
 
-      {/* Input Area */}
-      <ChatInputBar
-        draftKey={runtimeSessionId ?? currentSkill}
-        supportsVision={supportsVision}
-        onPasteFiles={attachments.handleUpload}
-        onSubmit={wrappedSendMessage}
-        disabled={!isInitialized || isThinking || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
-        placeholder="输入你的指令..."
-        onUpload={attachments.handleUpload}
-        onStop={isThinking && !taskRuntime.blocksChat ? handleStop : undefined}
-        isGenerating={isThinking}
-        lightBg
-        className="bg-transparent"
-        uploadedFiles={attachments.uploadedFiles}
-        onRemoveFile={attachments.onRemoveFile}
-        uploadError={attachments.uploadError}
-        uploading={attachments.uploading}
-      />
       {taskRuntime.error && <div role="alert" className="px-4 py-2 text-sm text-red-600">任务功能暂不可用：{taskRuntime.error}</div>}
       {uiState.errorMessage && (
         <div className="px-4 py-2 text-sm text-red-500 bg-red-50">
