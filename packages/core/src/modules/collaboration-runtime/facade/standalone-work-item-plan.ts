@@ -14,6 +14,16 @@ export interface StandaloneWorkItemPlan {
   readonly approverName?: string;
 }
 
+export interface StandaloneRunLedger {
+  readonly runId: string;
+  readonly scope: { readonly kind: 'agent-collaboration'; readonly definitionId: string };
+  readonly definitionVersion: number;
+  readonly status: 'prepared';
+  readonly revision: 0;
+  readonly createdAt: string;
+  readonly workItems: readonly StandaloneWorkItemPlan[];
+}
+
 /** Materialize immutable delivery edges without inventing ontology FactTypes or project IDs. */
 export function planStandaloneWorkItems(binding: AgentCollaborationRunBinding): StandaloneWorkItemPlan[] {
   if (binding.scope.kind !== 'agent-collaboration'

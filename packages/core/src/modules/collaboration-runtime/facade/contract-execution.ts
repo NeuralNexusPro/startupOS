@@ -8,6 +8,7 @@ import path from 'node:path';
 
 import { RunObserver } from "./run-observation";
 import { getDataRoot } from '../../../lib/paths';
+import { readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
 import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
   AcceptedExternalOutputInput,
@@ -56,10 +57,12 @@ import {
   runPath,
   runReadRun,
   runTransition,
+  resolveCollaborationRunLedgerPath,
   type ContractExecutionCtx,
 } from './contract-execution-ledger';
 import { runAdvanceLedger } from './contract-execution-advance';
 import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
+import { planStandaloneWorkItems, type StandaloneRunLedger } from './standalone-work-item-plan';
 
 export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private readonly mutationLock: CollaborationMutationLockPort;
@@ -112,6 +115,44 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
 
   private runPath(projectId: string, runId: string): string {
     return runPath(this.createCtx(), projectId, runId);
+  }
+
+  /** Persist the prepared standalone run in this store's scoped ledger. No Worker starts here. */
+  async createStandaloneRunLedger(definitionId: string, runId: string): Promise<StandaloneRunLedger> {
+    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+    if (!binding) throw new Error('协作运行绑定不存在');
+    const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, binding.scope, runId);
+    return this.mutationLock.withLock(runId, async () => {
+      try { return await this.inspectStandaloneRun(definitionId, runId); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      const snapshot: StandaloneRunLedger = {
+        runId, scope: binding.scope, definitionVersion: binding.definitionVersion,
+        status: 'prepared', revision: 0, createdAt: this.now(),
+        workItems: planStandaloneWorkItems(binding),
+      };
+      const temporary = `${filePath}.${randomUUID()}.tmp`;
+      await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
+      try { await fs.link(temporary, filePath); }
+      finally { await fs.rm(temporary, { force: true }); }
+      return snapshot;
+    });
+  }
+
+  async inspectStandaloneRun(definitionId: string, runId: string): Promise<StandaloneRunLedger> {
+    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+    if (!binding) throw new Error('协作运行绑定不存在');
+    const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, binding.scope, runId);
+    const snapshot = JSON.parse(await fs.readFile(filePath, 'utf8')) as StandaloneRunLedger;
+    if (snapshot.runId !== runId || snapshot.scope?.kind !== 'agent-collaboration'
+      || snapshot.scope.definitionId !== definitionId
+      || snapshot.definitionVersion !== binding.definitionVersion
+      || snapshot.status !== 'prepared' || snapshot.revision !== 0
+      || JSON.stringify(snapshot.workItems) !== JSON.stringify(planStandaloneWorkItems(binding))) {
+      throw new Error('独立协作账本与冻结绑定不一致');
+    }
+    return snapshot;
   }
 
   async start(input: StartCollaborationRunInput): Promise<CollaborationRunSnapshot> {

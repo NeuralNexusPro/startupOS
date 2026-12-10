@@ -7,7 +7,8 @@
 发布时写入 `agent-collaborations/{id}/versions/v{version}.json` 快照。执行计划从该快照推导交付顺序，检查外部输入、产物相对路径与 Agent 类型；草稿不会进入执行计划。
 准备运行时将作用域、版本和执行计划冻结到 `agent-collaborations/{id}/runs/{runId}/binding.json`；该步骤不创建项目目录，也不代表任务已开始。后续运行态必须消费此绑定并把执行状态写入正式运行账本。
 正式账本的路径边界已提供显式作用域解析：项目协作沿用 `projects/{projectId}/collaboration-runs/{runId}.json`，独立协作预留 `agent-collaborations/{id}/runs/{runId}/ledger.json`。当前 `CollaborationExecutionStore.start()` 仍只接收项目方案合同，尚不能据此启动独立协作。
-运行适配器现可从冻结的绑定生成独立协作 WorkItem 规划，保留 Agent 身份、上游依赖、外部输入、产物引用和 HITL 要求，并拒绝版本不一致或乱序依赖。该规划尚未提交到运行账本，也未启动 Worker。
+运行适配器现可从冻结的绑定生成独立协作 WorkItem 规划，保留 Agent 身份、上游依赖、外部输入、产物引用和 HITL 要求，并拒绝版本不一致或乱序依赖。
+`CollaborationExecutionStore` 已支持把冻结绑定持久化为独立协作 `prepared` 账本；重复创建返回同一快照，重启后可按作用域读取并校验绑定版本与工作项。`prepared` 只表示运行定义就绪，尚未开始 Worker 调度或执行验收。
 
 ## 运行时现状
 
