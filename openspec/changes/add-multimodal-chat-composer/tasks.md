@@ -15,8 +15,8 @@
 
 ## 4. 验证与交付
 
-- [ ] 4.1 主 agent 审查集成 C；创建并执行“通过 Story OS.24 定义的测试 case”的自动化测试验证 goal，完成组件/服务/IPC 回归并记录人工验证限制；依赖 3.2，串行。写 testing.md 与任务证据。
-- [ ] 4.2 运行 pnpm lint、pnpm lint:boundaries、架构检查器 self-test、core exports verify 和 OpenSpec strict validation；更新 docs/changes/changelog.md、当前版本归档及 Epic/Story 状态；依赖 4.1，串行。证据为真实命令结果，存量失败需明确区分。
+- [x] 4.1 主 agent 审查集成 C；创建并执行“通过 Story OS.24 定义的测试 case”的自动化测试验证 goal，完成组件/服务/IPC 回归并记录人工验证限制；依赖 3.2，串行。写 testing.md 与任务证据。
+- [x] 4.2 运行 pnpm lint、pnpm lint:boundaries、架构检查器 self-test、core exports verify 和 OpenSpec strict validation；更新 docs/changes/changelog.md、当前版本归档及 Epic/Story 状态；依赖 4.1，串行。证据为真实命令结果，存量失败需明确区分。
 - [ ] 4.3 完整审查后按仓库流程合并 Proposal 到 dev，清理已合并 Task/Proposal worktree；依赖 4.2，串行。证据为合并记录与清理结果；部署后另行归档。
 
 ## 实施记录
@@ -45,4 +45,6 @@ pnpm --filter @originos/web test src/components/ui/__tests__/chat-input-bar.test
 pnpm --dir packages/core exec vitest run src/lib/hooks/__tests__/chat-attachments.test.tsx src/lib/integrations/electron/services/__tests__ src/lib/integrations/pi-agent/__tests__/client-hooks-multimodal.test.ts src/lib/integrations/pi-agent/__tests__/use-persistent-agent-greeting.test.tsx src/modules/collaboration-runtime/ui/__tests__/MultiAgentLauncher.logic.test.ts src/lib/features/user-config/__tests__/user-config.test.ts src/lib/integrations/pi-agent/__tests__/chat-images.test.ts src/modules/collaboration-runtime/facade/__tests__/chat-images.test.ts src/lib/integrations/pi-agent/__tests__/session-restore.test.ts
 ```
 
-- [ ] 4.4 视觉修订子任务：透明周边、输入卡片叠加内容与真实毛玻璃，动态高度滚动留白。依赖 3.2，用户明确授权；独立子任务 worktree 实施并回归。
+- [x] 4.4 视觉修订子任务：透明周边、输入卡片叠加内容与真实毛玻璃，动态高度滚动留白。依赖 3.2，用户明确授权；独立子任务 worktree 实施并回归。
+
+最终集成证据见 docs/specs/epic-OS/story-OS.24/testing.md。4.3 保留未完成：未发布/合并 dev，用户当前并行工作区保留；未虚报实机视觉或真实模型验收。

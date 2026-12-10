@@ -20,3 +20,15 @@
 Story 验证 goal：通过本 Story 定义的测试 case。实施完成后创建并执行。
 
 人工验收：Web/Electron 浅深色和最小窗口宽度观察毛玻璃、工具栏不溢出；实际系统剪贴板粘贴截图；用确认支持识图的模型询问图片内容。无可用模型凭据时自动化可验证模型输入块，但实际识图质量仍须人工验证，不虚报通过。
+
+## 2026-12-10 最终集成验证
+
+实现已集成至 proposal/add-multimodal-chat-composer；透明悬浮修订 b79a016e 已合并。主工作区用户并行的首页/会话/Toast 修改保留，布局冲突保留 min-h-0 与用户紧凑标题栏。
+
+- Web 主工作区复测：8 文件 43/43 通过（chat-input-bar、chat-composer-layout、chat-composer-styles、agent-composer.multimodal、CUIDialogPanel.multimodal、collaboration-composer、SettingsDialog.vision、settingsStore.vision）。命令：pnpm exec vitest run --config packages/web/vitest.config.ts，后接上述测试文件完整路径。
+- Core 主工作区复测：图片边界/Pi 图片输入/协作图片 3 文件 14/14；上传附件/多模态 transport/消息 hooks 3 文件 14/14。命令：在 packages/core 执行 pnpm exec vitest run，文件分别为 src/lib/integrations/pi-agent/__tests__/chat-images.test.ts、src/lib/integrations/pi-agent/core/__tests__/agent-images.test.ts、src/modules/collaboration-runtime/facade/__tests__/chat-images.test.ts、src/lib/hooks/__tests__/chat-attachments.test.tsx、src/lib/integrations/electron/services/__tests__/multimodal-transport.test.ts、src/lib/integrations/pi-agent/__tests__/client-hooks-multimodal.test.ts。
+- 最终 pnpm lint：0 errors / 3426 warnings；lint:boundaries：1030 文件 0 诊断；架构自测：51 × 2 通过；exports：139 显式/0 通配验证通过；OpenSpec strict 通过。
+- Agent 测试中将 restoreSession mock 稳定化，修复并行会话 effect 依赖变化引起的测试循环。
+- 子任务更广回归结果见 Proposal tasks.md；全量类型检查及少数旧订阅/HITL 测试有已确认存量失败，不能声称全仓库测试通过。
+
+未执行真实模型请求、Electron 实机与浏览器视觉验收。自动化验证了透明浮层/指针命中类、动态留白、滚动跟随、输入高度和图片协议；真实毛玻璃观感与系统剪贴板仍按上方人工步骤验收。未发布或构建安装包，未合并 dev/清理工作区，以保留当前用户并行开发现场。

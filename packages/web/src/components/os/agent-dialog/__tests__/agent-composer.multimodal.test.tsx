@@ -1,10 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ send: vi.fn(), initialize: vi.fn(), subscribe: vi.fn(() => () => {}), setStatus: vi.fn(), upload: vi.fn() }));
+const mocks = vi.hoisted(() => ({ send: vi.fn(), restore: vi.fn(), initialize: vi.fn(), subscribe: vi.fn(() => () => {}), setStatus: vi.fn(), upload: vi.fn() }));
 vi.mock('@originos/core/lib/integrations/pi-agent/hooks', () => ({ usePiAgent: () => ({
   initialize: mocks.initialize, sendMessageStream: mocks.send, isInitialized: true, isRunning: false, isThinking: false, isRestoring: false,
   workingDirectory: '/actual/agent', modelCapability: { provider: 'openai-compatible', model: 'vision', supportsVision: true },
-  uiState: {}, messages: [], abort: vi.fn(), subscribe: mocks.subscribe, restoreSession: vi.fn(),
+  uiState: {}, messages: [], abort: vi.fn(), subscribe: mocks.subscribe, restoreSession: mocks.restore,
 }) }));
 vi.mock('@/store/agentRegistry', () => ({ useAgentRegistryStore: (selector: (state: object) => unknown) => selector({ agents: {}, setAgentStatus: mocks.setStatus }) }));
 vi.mock('@/store/settingsStore', () => ({ useSessionVision: () => true, useSettingsStore: () => () => ({}) }));
