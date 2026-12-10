@@ -137,28 +137,28 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="topbar-menu-surface settings-dialog-surface flex max-h-[86vh] w-[560px] flex-col rounded-2xl">
+      <div className="settings-dialog-surface border border-border bg-popover text-popover-foreground shadow-xl flex max-h-[86vh] w-[560px] flex-col rounded-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
-          <span className="text-sm font-semibold text-white/90">LLM 设置</span>
+        <div className="flex items-center justify-between border-b border-border px-5 py-4">
+          <span className="text-sm font-semibold text-foreground">LLM 设置</span>
           <button
             onClick={onClose}
-            className="text-white/50 hover:text-white transition-colors"
+            className="text-foreground/75 hover:text-foreground transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 border-b border-white/10 px-5 pt-3">
+        <div className="flex gap-1 border-b border-border px-5 pt-3">
           {(['anthropic', 'openai'] as LLMProviderType[]).map((tab) => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}
               className={`px-3 py-1.5 text-xs font-medium rounded-t transition-colors ${
                 activeTab === tab
-                  ? 'bg-white/10 text-white border border-b-0 border-white/10'
-                  : 'text-white/50 hover:text-white/80'
+                  ? 'bg-secondary text-foreground border border-b-0 border-border'
+                  : 'text-foreground/75 hover:text-foreground'
               }`}
             >
               {tab === 'anthropic' ? 'Anthropic' : 'OpenAI Compatible'}
@@ -169,20 +169,20 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
         {/* Fields */}
         <div className="flex flex-col gap-4 overflow-y-auto px-5 py-5">
           <div className="flex flex-col gap-1.5">
-            <label className="text-xs text-white/50">全局语言偏好</label>
+            <label className="text-xs text-foreground/75">全局语言偏好</label>
             <select
               value={language}
               onChange={(e) => setLanguage(e.target.value as UserLanguagePreference)}
-              className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-white/30 focus:bg-white/8 transition-colors"
+              className="w-full rounded-lg border border-border bg-secondary px-3 py-2 text-sm text-foreground outline-none focus:border-ring focus:ring-1 focus:ring-ring focus:bg-background transition-colors"
             >
-              <option value="zh-CN" className="bg-gray-900 text-white">简体中文</option>
-              <option value="en-US" className="bg-gray-900 text-white">English</option>
-              <option value="ja-JP" className="bg-gray-900 text-white">日本語</option>
+              <option value="zh-CN" className="bg-popover text-foreground">简体中文</option>
+              <option value="en-US" className="bg-popover text-foreground">English</option>
+              <option value="ja-JP" className="bg-popover text-foreground">日本語</option>
             </select>
-            <p className="text-[10px] text-white/30">会注入到所有 Agent Runtime 的 system prompt，作为全局用户偏好。</p>
+            <p className="text-[10px] text-foreground/75">会注入到所有 Agent Runtime 的 system prompt，作为全局用户偏好。</p>
           </div>
           <div className="flex flex-col gap-2">
-            <label className="text-xs text-white/50">Dock 位置</label>
+            <label className="text-xs text-foreground/75">Dock 位置</label>
             <div className="grid grid-cols-3 gap-2">
               {([
                 ['left', '左侧'],
@@ -195,20 +195,20 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                   onClick={() => setDockSideDraft(side)}
                   className={`rounded-lg border px-3 py-2 text-xs transition-colors ${
                     dockSideDraft === side
-                      ? 'border-sky-300/50 bg-sky-400/15 text-sky-100'
-                      : 'border-white/10 bg-white/5 text-white/60 hover:text-white'
+                      ? 'border-ring/50 bg-accent text-accent-foreground'
+                      : 'border-border bg-secondary text-foreground/75 hover:text-foreground'
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            <p className="text-[10px] text-white/30">桌面端会同步调整独立 Dock 窗口热区；Web 预览使用同一配置。</p>
+            <p className="text-[10px] text-foreground/75">桌面端会同步调整独立 Dock 窗口热区；Web 预览使用同一配置。</p>
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/5 px-3 py-2">
+          <div className="flex items-center justify-between rounded-lg border border-border bg-secondary px-3 py-2">
             <div className="flex flex-col">
-              <span className="text-xs font-medium text-white/80">启用 {activeTab === 'anthropic' ? 'Anthropic' : 'OpenAI Compatible'}</span>
-              <span className="text-[10px] text-white/30">关闭后不会参与运行时模型选择</span>
+              <span className="text-xs font-medium text-foreground">启用 {activeTab === 'anthropic' ? 'Anthropic' : 'OpenAI Compatible'}</span>
+              <span className="text-[10px] text-foreground/75">关闭后不会参与运行时模型选择</span>
             </div>
             <button
               type="button"
@@ -216,11 +216,11 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               aria-checked={providerDraft.enabled}
               onClick={() => updateDraft(activeTab, 'enabled', !providerDraft.enabled)}
               className={`flex h-6 w-11 items-center rounded-full border transition-colors ${
-                providerDraft.enabled ? 'border-emerald-400/40 bg-emerald-500/40' : 'border-white/10 bg-white/10'
+                providerDraft.enabled ? 'border-emerald-400/40 bg-emerald-500/40' : 'border-border bg-secondary'
               }`}
             >
               <span
-                className={`ml-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-white text-[10px] text-black transition-transform ${
+                className={`ml-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-foreground text-[10px] text-background transition-transform ${
                   providerDraft.enabled ? 'translate-x-5' : 'translate-x-0'
                 }`}
               >
@@ -252,7 +252,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                 onToggleShow={() => setShowKey((v) => !v)}
                 onChange={(v) => updateDraft(activeTab, 'apiKey', v)}
               />
-              <p className="text-[10px] text-white/30">两项选择一个填写即可；同时填写时优先使用 ANTHROPIC_AUTH_TOKEN。</p>
+              <p className="text-[10px] text-foreground/75">两项选择一个填写即可；同时填写时优先使用 ANTHROPIC_AUTH_TOKEN。</p>
             </>
           ) : (
             <SecretField
@@ -271,7 +271,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             onChange={(v) => updateDraft(activeTab, 'model', v)}
           />
           <div className="flex flex-col gap-1.5">
-            <label className="text-xs text-white/50">Max Tokens</label>
+            <label className="text-xs text-foreground/75">Max Tokens</label>
             <input
               type="number"
               value={providerDraft.maxTokens}
@@ -279,12 +279,12 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               placeholder="16384"
               min={1}
               max={128000}
-              className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/20 outline-none focus:border-white/30 focus:bg-white/8 transition-colors"
+              className="w-full rounded-lg border border-border bg-secondary px-3 py-2 text-sm text-foreground placeholder:text-foreground/75 outline-none focus:border-ring focus:ring-1 focus:ring-ring focus:bg-background transition-colors"
             />
-            <p className="text-[10px] text-white/30">单次响应最大 Token 数，不同模型上限不同（如 Azure GPT-4o 最大 16384）</p>
+            <p className="text-[10px] text-foreground/75">单次响应最大 Token 数，不同模型上限不同（如 Azure GPT-4o 最大 16384）</p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <label className="text-xs text-white/50">思考模式</label>
+            <label className="text-xs text-foreground/75">思考模式</label>
             <div className="flex gap-2">
               {([
                 ['off', '关闭'],
@@ -299,18 +299,18 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                   onClick={() => updateDraft(activeTab, 'thinkingLevel', level)}
                   className={`flex-1 rounded-lg border px-3 py-2 text-xs transition-colors ${
                     providerDraft.thinkingLevel === level
-                      ? 'border-sky-300/50 bg-sky-400/15 text-sky-100'
-                      : 'border-white/10 bg-white/5 text-white/60 hover:text-white'
+                      ? 'border-ring/50 bg-accent text-accent-foreground'
+                      : 'border-border bg-secondary text-foreground/75 hover:text-foreground'
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            <p className="text-[10px] text-white/30">控制模型的思考强度；不支持思考的模型会忽略此配置（自动关闭）</p>
+            <p className="text-[10px] text-foreground/75">控制模型的思考强度；不支持思考的模型会忽略此配置（自动关闭）</p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <label className="text-xs text-white/50">字段映射</label>
+            <label className="text-xs text-foreground/75">字段映射</label>
             <textarea
               value={mappingText[activeTab]}
               onChange={(e) => {
@@ -320,13 +320,13 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               rows={3}
               spellCheck={false}
               placeholder={'{ "max_tokens": "max_completion_tokens" }'}
-              className="w-full resize-none rounded-lg border border-white/10 bg-white/5 px-3 py-2 font-mono text-xs text-white placeholder-white/20 outline-none transition-colors focus:border-white/30 focus:bg-white/8"
+              className="w-full resize-none rounded-lg border border-border bg-secondary px-3 py-2 font-mono text-xs text-foreground placeholder:text-foreground/75 outline-none transition-colors focus:border-ring focus:ring-1 focus:ring-ring focus:bg-background"
             />
-            <p className="text-[10px] leading-4 text-white/30">
+            <p className="text-[10px] leading-4 text-foreground/75">
               配置请求字段名映射。例如把默认的 max_tokens 改成 max_completion_tokens。
             </p>
             {mappingError ? (
-              <p className="text-[10px] leading-4 text-red-200/80">{mappingError}</p>
+              <p className="text-[10px] leading-4 text-foreground">{mappingError}</p>
             ) : null}
           </div>
           <JevProviderSection ref={jevSectionRef} />
@@ -340,16 +340,16 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-white/10 px-5 py-4">
+        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-4">
           <button
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-white/5 px-4 py-1.5 text-xs text-white/70 hover:text-white transition-colors"
+            className="rounded-lg border border-border bg-secondary px-4 py-1.5 text-xs text-foreground hover:text-foreground transition-colors"
           >
             取消
           </button>
           <button
             onClick={() => void handleSave()}
-            className="rounded-lg bg-white/15 px-4 py-1.5 text-xs font-medium text-white hover:bg-white/20 transition-colors"
+            className="rounded-lg bg-secondary px-4 py-1.5 text-xs font-medium text-foreground hover:bg-accent transition-colors"
           >
             保存
           </button>
@@ -397,11 +397,11 @@ function UpdateSettingsSection({
     : null;
 
   return (
-    <section className="flex flex-col gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
+    <section className="flex flex-col gap-3 rounded-xl border border-border bg-secondary p-3">
       <div className="flex items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
-          <span className="text-xs font-semibold text-white/80">应用更新</span>
-          <span className="text-[10px] text-white/35">当前版本：{state.currentVersion}</span>
+          <span className="text-xs font-semibold text-foreground">应用更新</span>
+          <span className="text-[10px] text-foreground/75">当前版本：{state.currentVersion}</span>
         </div>
         <span className={`rounded-full px-2 py-0.5 text-[10px] ${getUpdateBadgeClass(state.status)}`}>
           {getUpdateStatusLabel(state)}
@@ -409,13 +409,13 @@ function UpdateSettingsSection({
       </div>
 
       {state.error ? (
-        <p className="rounded-lg border border-red-400/20 bg-red-500/10 px-3 py-2 text-[11px] leading-5 text-red-100/80">
+        <p className="rounded-lg border border-red-400/20 bg-red-500/10 px-3 py-2 text-[11px] leading-5 text-foreground">
           {state.error}
         </p>
       ) : null}
 
       {state.available && state.updateInfo?.version ? (
-        <p className="text-[11px] leading-5 text-white/45">
+        <p className="text-[11px] leading-5 text-foreground/75">
           可用版本：{state.updateInfo.version}
           {state.updateInfo.releaseDate ? ` · ${new Date(state.updateInfo.releaseDate).toLocaleDateString()}` : ''}
         </p>
@@ -428,12 +428,12 @@ function UpdateSettingsSection({
               <span
                 key={index}
                 className={`h-full flex-1 rounded-full transition-colors ${
-                  index < Math.round(progress / 5) ? 'bg-emerald-400/80' : 'bg-white/10'
+                  index < Math.round(progress / 5) ? 'bg-emerald-400/80' : 'bg-secondary'
                 }`}
               />
             ))}
           </div>
-          <span className="text-[10px] text-white/35">下载进度 {progress.toFixed(0)}%</span>
+          <span className="text-[10px] text-foreground/75">下载进度 {progress.toFixed(0)}%</span>
         </div>
       ) : null}
 
@@ -442,7 +442,7 @@ function UpdateSettingsSection({
           type="button"
           onClick={onCheck}
           disabled={busy || state.status === 'checking' || state.status === 'downloading'}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/70 transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary px-3 py-1.5 text-xs text-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:text-foreground/75 disabled:bg-muted"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${state.status === 'checking' ? 'animate-spin' : ''}`} />
           检查更新
@@ -452,7 +452,7 @@ function UpdateSettingsSection({
             type="button"
             onClick={onDownload}
             disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:text-foreground/75 disabled:bg-muted"
           >
             <Download className="h-3.5 w-3.5" />
             下载更新
@@ -463,7 +463,7 @@ function UpdateSettingsSection({
             type="button"
             onClick={onInstall}
             disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/25 px-3 py-1.5 text-xs font-medium text-emerald-50 transition-colors hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/25 px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:text-foreground/75 disabled:bg-muted"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             立即重启安装
@@ -498,15 +498,15 @@ function getUpdateStatusLabel(state: UpdateState): string {
 
 function getUpdateBadgeClass(status: UpdateState['status']): string {
   if (status === 'available' || status === 'downloaded') {
-    return 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-100';
+    return 'border border-emerald-400/30 bg-emerald-500/15 text-foreground';
   }
   if (status === 'error') {
-    return 'border border-red-400/30 bg-red-500/15 text-red-100';
+    return 'border border-red-400/30 bg-red-500/15 text-foreground';
   }
   if (status === 'checking' || status === 'downloading') {
-    return 'border border-sky-400/30 bg-sky-500/15 text-sky-100';
+    return 'border border-sky-400/30 bg-sky-500/15 text-foreground';
   }
-  return 'border border-white/10 bg-white/5 text-white/45';
+  return 'border border-border bg-secondary text-foreground/75';
 }
 
 function SecretField({
@@ -526,19 +526,19 @@ function SecretField({
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <label className="text-xs text-white/50">{label}</label>
+      <label className="text-xs text-foreground/75">{label}</label>
       <div className="relative">
         <input
           type={showValue ? 'text' : 'password'}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
-          className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 pr-9 text-sm text-white placeholder-white/20 outline-none focus:border-white/30 focus:bg-white/8 transition-colors"
+          className="w-full rounded-lg border border-border bg-secondary px-3 py-2 pr-9 text-sm text-foreground placeholder:text-foreground/75 outline-none focus:border-ring focus:ring-1 focus:ring-ring focus:bg-background transition-colors"
         />
         <button
           type="button"
           onClick={onToggleShow}
-          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-white/30 hover:text-white/60 transition-colors"
+          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-foreground/75 hover:text-foreground transition-colors"
         >
           {showValue ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
         </button>
@@ -560,13 +560,13 @@ function Field({
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <label className="text-xs text-white/50">{label}</label>
+      <label className="text-xs text-foreground/75">{label}</label>
       <input
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/20 outline-none focus:border-white/30 focus:bg-white/8 transition-colors"
+        className="w-full rounded-lg border border-border bg-secondary px-3 py-2 text-sm text-foreground placeholder:text-foreground/75 outline-none focus:border-ring focus:ring-1 focus:ring-ring focus:bg-background transition-colors"
       />
     </div>
   );
