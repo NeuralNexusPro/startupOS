@@ -109,7 +109,7 @@ describe('floating composer layout contract', () => {
     const { container } = render(<Fixture lightBg />);
     const overlay = container.querySelector('[data-chat-composer-overlay]');
     const scroll = screen.getByTestId('scroll');
-    const card = container.querySelector('.backdrop-blur-xl');
+    const card = container.querySelector('.backdrop-blur-3xl');
     expect(overlay).toHaveClass(
       'absolute',
       'inset-x-0',
@@ -129,7 +129,7 @@ describe('floating composer layout contract', () => {
       'pointer-events-auto',
       'overflow-y-auto',
       'rounded-3xl',
-      'supports-[backdrop-filter:blur(0)]:bg-card/55'
+      'supports-[backdrop-filter:blur(0)]:bg-card/85'
     );
     expect(screen.getAllByRole('textbox')).toHaveLength(1);
     expect(container.querySelector('[style]')).toBeNull();
