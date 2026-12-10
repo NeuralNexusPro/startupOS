@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from 'fs';
 import { StreamEventBatcher } from './stream-event-batcher';
 import { applyAssistantMessageEnd } from './assistant-stream-state';
 import { processHealthMonitor } from './process-health-monitor';
+import { AssistantSessionOwnership } from './assistant-session-ownership';
 import type { ChannelFlowMessageIngress } from '@originos/core/modules/channel-runtime';
 import { runUiChannelStream } from './channel-ui-stream';
 import {
@@ -70,6 +71,7 @@ const MEMORY_ENTRY_TYPES = new Set<MemoryConsolidationEntryType>(['project', 'so
 
 export class AgentSessionService {
   private readonly taskRuntimeIpc: AgentTaskRuntimeIpcController;
+  private readonly assistantSessionOwnership = new AssistantSessionOwnership();
 
   constructor(
     taskRuntimeIpc = new AgentTaskRuntimeIpcController(),
@@ -305,9 +307,46 @@ export class AgentSessionService {
     // ── Session Destroy (runtime agent cleanup) ───────────────
 
     ipcMain.handle(
+      IPC_CHANNELS.AGENT_SESSION_BIND_WINDOW,
+      async (_event, request: { sessionId: string; projectId: string }): Promise<IpcResponse<unknown>> => {
+        const runtime = agentManager.getStats().sessions.find((entry) =>
+          entry.sessionId === request.sessionId && entry.projectId === request.projectId
+        );
+        if (!runtime) {
+          return {
+            success: false,
+            error: { code: 'NOT_FOUND', message: 'Assistant runtime session not found' },
+            timestamp: new Date().toISOString(),
+          };
+        }
+        this.assistantSessionOwnership.remember(request.projectId, request.sessionId);
+        return { success: true, data: { sessionId: request.sessionId }, timestamp: new Date().toISOString() };
+      }
+    );
+
+    ipcMain.handle(
       IPC_CHANNELS.AGENT_SESSION_DESTROY,
-      async (_event, request: { sessionId?: string; projectId?: string }): Promise<IpcResponse<unknown>> => {
+      async (_event, request: { sessionId?: string; projectId?: string; entryType?: string }): Promise<IpcResponse<unknown>> => {
         try {
+          if (request.entryType === 'agent') {
+            const sessionId = this.assistantSessionOwnership.resolve(
+              agentManager.getStats().sessions,
+              request.projectId,
+              request.sessionId,
+            );
+            const removed = sessionId
+              ? await agentManager.finalizeAndRemoveAgent(sessionId)
+              : false;
+            if (request.projectId) {
+              this.assistantSessionOwnership.forget(request.projectId);
+            }
+            return {
+              success: true,
+              data: { sessionId: sessionId ?? request.sessionId ?? 'unknown', agentDestroyed: removed },
+              timestamp: new Date().toISOString(),
+            };
+          }
+
           // In-process mode: try direct removal by sessionId
           let removed = request.sessionId ? await agentManager.finalizeAndRemoveAgent(request.sessionId) : false;
 
@@ -778,11 +817,20 @@ export class AgentSessionService {
                   'tool_running',
                   typeof event['toolName'] === 'string' ? event['toolName'] : undefined
                 );
-                sendToRenderer('tool_start', { toolName: event['toolName'] });
+                sendToRenderer('tool_start', {
+                  toolCallId: event['toolCallId'],
+                  toolName: event['toolName'],
+                  args: event['args'],
+                });
                 break;
               case 'tool_execution_end':
                 processHealthMonitor.setAgentActivity(request.sessionId, 'model_wait');
-                sendToRenderer('tool_end', { toolName: event['toolName'] });
+                sendToRenderer('tool_end', {
+                  toolCallId: event['toolCallId'],
+                  toolName: event['toolName'],
+                  result: event['result'],
+                  isError: event['isError'],
+                });
                 // 检测 write_file 写入解决方案文件，主动通知前端刷新
                 if (event['toolName'] === 'write_file') {
                   const result = event['result'] as Record<string, unknown> | undefined;

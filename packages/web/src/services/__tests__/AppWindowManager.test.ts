@@ -20,9 +20,14 @@ vi.mock('@originos/core/lib/integrations/electron', () => ({
   IPC_CHANNELS: { DOCK_SYNC_APPS: 'dock:sync-apps' },
 }));
 
-vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({
+const sessionService = vi.hoisted(() => ({
   destroyAgentSession: vi.fn().mockResolvedValue(undefined),
   consolidateMemory: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({
+  destroyAgentSession: sessionService.destroyAgentSession,
+  consolidateMemory: sessionService.consolidateMemory,
 }));
 
 import { AppWindowManager } from '@/services/AppWindowManager';
@@ -106,5 +111,45 @@ describe('AppWindowManager native lifecycle', () => {
     AppWindowManager.getInstance().focusWindow('workspace-project-1');
 
     expect(electron.focusNativeWindow).toHaveBeenCalledWith('workspace-project-1');
+  });
+
+  it('routes assistant dialog windows opened with canonical agent entryType and consolidates memory on close', () => {
+    const manager = AppWindowManager.getInstance();
+
+    manager.openComponentWindow(
+      'agent-dialog-3d-modeler',
+      '3D建模师',
+      component,
+      { agentId: '3d-modeler', agentName: '3D建模师', agentType: 'assistant' },
+      {
+        metadata: {
+          entryType: 'agent',
+          entryId: '3d-modeler',
+          sessionId: '3d-modeler',
+          projectId: '3d-modeler',
+        },
+      }
+    );
+
+    expect(electron.createNativeWindow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'agent-dialog-3d-modeler',
+        route: '/window',
+        query: expect.objectContaining({
+          windowType: 'agent',
+          agentId: '3d-modeler',
+          agentType: 'assistant',
+        }),
+      })
+    );
+
+    manager.closeWindow('agent-dialog-3d-modeler');
+
+    expect(sessionService.destroyAgentSession).toHaveBeenCalledWith({
+      sessionId: '3d-modeler',
+      projectId: '3d-modeler',
+      entryType: 'agent',
+    });
+    expect(sessionService.consolidateMemory).toHaveBeenCalledWith('agent', '3d-modeler');
   });
 });

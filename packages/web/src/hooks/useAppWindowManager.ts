@@ -11,8 +11,10 @@ import { useElectronWindow } from '@/hooks/useElectronWindow';
 import { isElectron } from '@originos/core/lib/integrations/electron';
 import { createNativeWindow } from '@originos/core/lib/integrations/electron/window';
 import { destroyAgentSession, consolidateMemory } from '@originos/core/lib/integrations/electron/services/agent-session';
-
-const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'project', 'solution', 'skill']);
+import {
+  MEMORY_ENTRY_TYPES,
+  resolveNativeWindowType,
+} from '@/services/AppWindowManager';
 
 function withAgentLifecycleOnClose(config: AppWindowConfig): AppWindowConfig {
   const metadata = config.metadata;
@@ -30,7 +32,7 @@ function withAgentLifecycleOnClose(config: AppWindowConfig): AppWindowConfig {
     ...config,
     onClose: () => {
       originalOnClose?.();
-      destroyAgentSession({ sessionId, projectId }).catch((error: unknown) => {
+      destroyAgentSession({ sessionId, projectId, entryType }).catch((error: unknown) => {
         console.error('[useAppWindowManager] agent destroy failed:', error);
       });
       consolidateMemory(entryType, entryId).catch((error: unknown) => {
@@ -100,16 +102,7 @@ export function useAppWindowManager(): UseAppWindowManagerReturn {
         const entryType = metadata?.['entryType'] as string | undefined;
         const props = (config.content as ComponentContent).props ?? {};
 
-        let windowType: string;
-        if (entryType === 'skill') {
-          windowType = 'skill';
-        } else if (windowId.includes('interview')) {
-          windowType = 'interview';
-        } else if (entryType === 'role-agent' || entryType === 'agent') {
-          windowType = entryType;
-        } else {
-          windowType = 'workspace';
-        }
+        const windowType = resolveNativeWindowType(entryType, windowId);
 
         const query: Record<string, string> = { windowType, title: config.title };
         for (const [k, v] of Object.entries(props)) {
