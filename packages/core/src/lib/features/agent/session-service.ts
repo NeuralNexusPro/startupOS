@@ -44,6 +44,7 @@ interface SessionIndexEntry {
   createdAt: number;
   updatedAt: number;
   messageCount: number;
+  userMessageCount?: number;
   summary?: string;
   agentType?: string;
   fileMtimeMs: number;
@@ -491,6 +492,9 @@ export class AgentSessionService {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       messageCount: session.messages?.length ?? 0,
+      userMessageCount: (session.messages ?? []).filter((message) =>
+        message.role === 'user' && !userMessageText(message).startsWith(INTERNAL_ROLE_INTRO_PREFIX)
+      ).length,
       summary: sessionTitle(session.messages ?? []) || session.summary,
       agentType: session.agentType,
     };
@@ -573,7 +577,7 @@ export class AgentSessionService {
 
       const validated = await Promise.all(sessionIds.map(async (sessionId) => {
         const entry = entries.get(sessionId);
-        if (!entry) {
+        if (!entry || typeof entry.userMessageCount !== 'number') {
           return null;
         }
         const stat = await this.store.stat(`${sessionsDir}${sessionId}.json`);
@@ -722,6 +726,7 @@ export class AgentSessionService {
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
       messageCount: entry.messageCount,
+      userMessageCount: entry.userMessageCount,
       summary: entry.summary,
       agentType: entry.agentType,
     };

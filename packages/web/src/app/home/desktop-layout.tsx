@@ -570,7 +570,7 @@ export function DesktopLayout(input: {
                               agent.name,
                               AgentDialogContent,
                               { agentId: agent.id, agentName: agent.name, agentType: 'role-agent' },
-                              { position: { width: 800, height: 600 }, metadata: { entryType: 'role-agent', entryId: agent.id, sessionId: agent.id, projectId: agent.id } }
+                              { position: { width: 1200, height: 800 }, metadata: { entryType: 'role-agent', entryId: agent.id, sessionId: agent.id, projectId: agent.id } }
                             );
                           }}
                           action="launch"
@@ -613,7 +613,7 @@ export function DesktopLayout(input: {
                               agent.name,
                               AgentDialogContent,
                               { agentId: agent.id, agentName: agent.name, agentType: agent.agentType },
-                              { position: { width: 800, height: 600 }, metadata: { entryType: 'agent', entryId: agent.id, sessionId: agent.id, projectId: agent.id } }
+                              { position: { width: 1200, height: 800 }, metadata: { entryType: 'agent', entryId: agent.id, sessionId: agent.id, projectId: agent.id } }
                             );
                           }}
                           action="launch"

@@ -327,6 +327,8 @@ export interface SessionListItem {
   createdAt: number;
   updatedAt: number;
   messageCount: number;
+  /** User turns excluding the internal role introduction trigger. */
+  userMessageCount?: number;
   summary?: string;
   agentType?: string;
 }

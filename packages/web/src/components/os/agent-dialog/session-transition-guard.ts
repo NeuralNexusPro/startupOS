@@ -21,10 +21,11 @@ export interface SessionAutoStartState {
 export interface ReusableSessionCandidate {
   sessionId: string;
   messageCount: number;
+  userMessageCount?: number;
 }
 
 /**
- * Reuse the latest session when it has no messages yet so reopening an agent
+ * Reuse the latest session when the user has not spoken so reopening an agent
  * or clicking "new session" repeatedly does not accumulate empty sessions.
  */
 export function findReusableEmptySessionId(
@@ -34,7 +35,7 @@ export function findReusableEmptySessionId(
   const latest = excludeSessionId
     ? sessions.find((session) => session.sessionId !== excludeSessionId)
     : sessions[0];
-  if (!latest || latest.messageCount > 0) {
+  if (!latest || (latest.userMessageCount ?? latest.messageCount) > 0) {
     return null;
   }
   return latest.sessionId;

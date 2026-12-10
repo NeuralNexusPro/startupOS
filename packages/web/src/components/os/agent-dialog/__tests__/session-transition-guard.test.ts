@@ -47,6 +47,15 @@ describe('Agent dialog session transition guard', () => {
     })).toBe(true);
   });
 
+  it('reuses greeting-only sessions but not sessions with a real user turn', () => {
+    expect(findReusableEmptySessionId([
+      { sessionId: 'welcome', messageCount: 2, userMessageCount: 0 },
+    ])).toBe('welcome');
+    expect(findReusableEmptySessionId([
+      { sessionId: 'started', messageCount: 3, userMessageCount: 1 },
+    ])).toBeNull();
+  });
+
   it('reuses the latest session when it has zero messages', () => {
     expect(findReusableEmptySessionId([
       { sessionId: 'latest-empty', messageCount: 0 },

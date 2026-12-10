@@ -4,7 +4,7 @@
  * Supports both built-in agents (pm, architect, etc.) and user-created role agents
  *
  * Features:
- * - Always creates a new session when opened
+ * - Reuses sessions with no user turns when opened
  * - Session history picker to view/select past sessions
  * - Delete session support
  * - Uses Launcher API for agent initialization
@@ -15,6 +15,7 @@ import { Loader2, Clock, Plus, ChevronDown, Trash2, FolderOpen } from 'lucide-re
 import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { useAgentRegistryStore } from '@/store/agentRegistry';
+import { toast } from '@/store/toastStore';
 import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
 import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
@@ -52,6 +53,7 @@ interface SessionHistoryItem {
   createdAt: number;
   updatedAt: number;
   messageCount: number;
+  userMessageCount?: number;
   summary?: string;
 }
 
@@ -169,8 +171,20 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     })
     || [];
 
-  // No fallback welcome message — if there are no messages yet, show empty state
-  const displayMessages: Message[] = messages;
+  // Presentation only: the greeting must not create a turn or make an empty
+  // session non-reusable. Session lifecycle checks keep using real messages.
+  const isAssistant = ['assistant', 'agent', 'unknown'].includes(resolvedAgentType);
+  const displayMessages: Message[] = isAssistant
+    && messages.length === 0
+    && !initialMessage?.trim()
+    && !isRestoring
+    && !switchingSessionId
+    ? [{
+      id: `assistant-welcome-${agentId}`,
+      role: 'assistant',
+      content: `你好，我是${displayName} AI 助手，有什么可以帮你？`,
+    }]
+    : messages;
 
   // Load session history for this agent
   const loadSessionHistory = useCallback(async (showLoading = true) => {
@@ -178,12 +192,13 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     try {
       const result = await listAgentSessions(agentId);
       if (result.success && (result.data as { sessions?: unknown[] })?.sessions) {
-        const sessions = (result.data as { sessions: Array<{ sessionId: string; createdAt: number; updatedAt: number; messageCount: number; summary?: string }> }).sessions;
+        const sessions = (result.data as { sessions: SessionHistoryItem[] }).sessions;
         setSessionHistory(sessions.map((s) => ({
           sessionId: s.sessionId,
           createdAt: s.createdAt,
           updatedAt: s.updatedAt,
           messageCount: s.messageCount,
+          userMessageCount: s.userMessageCount,
           summary: s.summary,
         })));
       }
@@ -213,11 +228,29 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
             messageCount: s.messageCount,
+            userMessageCount: s.userMessageCount,
             summary: s.summary,
           }))
           : [];
         setSessionHistory(sessions);
         const reusableSessionId = findReusableEmptySessionId(sessions);
+        const reusableSession = sessions.find((item) => item.sessionId === reusableSessionId);
+        if (reusableSession && reusableSession.messageCount > 0 && resolvedAgentType === 'role-agent') {
+          hasAutoStartedRef.current = true;
+          const restored = await restoreSession({
+            sessionId: reusableSession.sessionId,
+            projectId: agentId,
+            entryType: 'role-agent',
+            entryId: agentId,
+          });
+          if (cancelled) return;
+          if (restored) {
+            initializedSessionRef.current = reusableSession.sessionId;
+            setActiveSessionId(reusableSession.sessionId);
+            return;
+          }
+          hasAutoStartedRef.current = false;
+        }
         setActiveSessionId(reusableSessionId ?? `agent-${agentId}-${Date.now()}`);
       } catch (error) {
         if (cancelled) return;
@@ -230,7 +263,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     return () => {
       cancelled = true;
     };
-  }, [agentId]);
+  }, [agentId, resolvedAgentType, restoreSession]);
 
   // Select an existing session
   const selectSession = useCallback(async (selectedSessionId: string) => {
@@ -276,7 +309,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   // Create a new session, reusing an already-empty current or latest session unless forced
   const createNewSession = useCallback((options?: { force?: boolean; excludeSessionId?: string }) => {
-    if (!options?.force && activeSessionId && messages.length === 0 && !isRunning && !isThinking) {
+    if (!options?.force && activeSessionId && !messages.some((message) => message.role === 'user')) {
+      toast('当前已在新会话');
       setShowHistory(false);
       return;
     }
@@ -300,7 +334,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     setActiveSessionId(newId);
     setShowHistory(false);
     hasAutoStartedRef.current = false;
-  }, [activeSessionId, agentId, isRunning, isThinking, messages.length, selectSession, sessionHistory]);
+  }, [activeSessionId, agentId, messages, selectSession, sessionHistory]);
 
   // Delete a session
   const deleteSession = useCallback(async (e: React.MouseEvent, sessionIdToDelete: string) => {
@@ -593,12 +627,12 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   return (
     <div className="flex min-h-0 flex-col h-full text-gray-800 dark:text-gray-200">
-      <div className="native-drag-region p-4 border-b border-white/20 dark:border-white/10">
+      <div className="native-drag-region shrink-0 px-4 py-2 border-b border-white/20 dark:border-white/10">
         <div className="flex items-center gap-3">
-          <span className="text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
-          <div className="flex-1">
-            <div className="flex items-center gap-2">
-              <h2 className="font-semibold text-lg text-gray-900 dark:text-white">
+          <span className="shrink-0 text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
+          <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2 [&>button]:shrink-0">
+              <h2 className="truncate font-semibold text-lg text-gray-900 dark:text-white" title={displayName}>
                 {displayName}
               </h2>
               {/* Workspace button */}
@@ -614,7 +648,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
               )}
 
               {/* Session history button */}
-              <div className="native-no-drag relative">
+              <div className="native-no-drag relative shrink-0">
                 <button
                   onClick={() => {
                     const opening = !showHistory;
@@ -714,7 +748,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
                 )}
               </div>
             </div>
-            <StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />
+            <div className="shrink-0 whitespace-nowrap">
+              <StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />
+            </div>
           </div>
         </div>
       </div>
