@@ -4,7 +4,7 @@
 依据 proposal.md，在公共 ChatInputBar 完成多行、Markdown、图片发送及模型能力校验，覆盖 Agent、Skill、访谈/方案和协作入口。非目标同 Proposal。
 
 ## 决策
-1. 使用 textarea，默认约三行，内容增多时增高至有界高度并内部滚动。用 rows 与 Tailwind 类实现，禁止内联样式。Enter 发送，Shift+Enter 换行，组合输入期间 Enter 不提交。提交保留原始 Markdown，仅用 trim 判空。
+1. 使用 textarea，默认两行，内容增多时增高至有界高度并内部滚动。用 rows 与 Tailwind 类实现，禁止内联样式。Enter 发送，Shift+Enter 换行，组合输入期间 Enter 不提交。提交保留原始 Markdown，仅用 trim 判空。
 2. 复用安全 Markdown 展示能力或抽取无业务依赖的 UI primitive；禁用原始 HTML、危险链接和预览中的远程图片自动加载。编辑/预览共享草稿，提交成功接纳后才清空。
 3. ChatInputBar 通过类型化回调接收 File[]，不读模型 store、不持有业务上传路径。上传 hook 将文件选择和剪贴板输入归一化；纯文本粘贴保留浏览器行为，图文混合粘贴保留文字且图片只上传一次。上传有并发计数或串行队列，发送等待上传完成；切会话的迟到回调不得污染新会话。
 4. 顶部 SettingsDialog 在 Model 附近增加“支持图片识别”开关，归属各 provider 的当前模型配置。新增 supportsVision:boolean，读取缺失值归一为 false，模型名称变化重置为 false。复用现有 JSON 配置，不读取或输出用户密钥。
@@ -30,3 +30,5 @@
 
 ## 待验证项
 实施时追踪所有实际运行时入口与历史恢复协议，确认图片尺寸上限和对应错误映射；不得将未打通的入口标为通过。
+
+用户细化（2026-12-10）：默认编辑区域两行，自动增长上限保持不变；加强卡片 backdrop 模糊及半透明底色，避免后方文字清晰透出。外侧继续透明，保留悬浮布局与动态留白。
