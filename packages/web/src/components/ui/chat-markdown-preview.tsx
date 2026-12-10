@@ -9,7 +9,6 @@ import remarkGfm from 'remark-gfm';
 /** A passive draft preview: no HTML, embedded media, or automatic image requests. */
 export const ChatMarkdownPreview = ({
   content,
-  lightBg,
 }: {
   content: string;
   lightBg?: boolean;
@@ -21,9 +20,7 @@ export const ChatMarkdownPreview = ({
       tabIndex={0}
       className={cn(
         'prose prose-sm max-h-60 min-h-24 max-w-none overflow-auto break-words px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 prose-pre:overflow-x-auto',
-        lightBg
-          ? 'prose-slate'
-          : 'text-text-primary prose-headings:text-text-primary prose-p:text-text-primary prose-a:text-blue-500 prose-blockquote:text-text-primary prose-strong:text-text-primary prose-code:text-text-primary prose-pre:bg-muted/60 prose-pre:text-text-primary prose-li:text-text-primary prose-th:text-text-primary'
+        'text-text-primary prose-headings:text-text-primary prose-p:text-text-primary prose-a:text-blue-500 prose-blockquote:text-text-primary prose-strong:text-text-primary prose-code:text-text-primary prose-pre:bg-muted/60 prose-pre:text-text-primary prose-li:text-text-primary prose-th:text-text-primary'
       )}
     >
       {content.trim() ? (
