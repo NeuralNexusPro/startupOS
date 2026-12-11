@@ -670,6 +670,14 @@ const TaskDetail = ({ task, onClose, onResolveHitl, onRetry }: {
           <dt className="text-slate-400">会话</dt><dd className="break-all font-mono text-[11px] text-slate-500">{task.sessionId}</dd>
         </dl>
         <DetailBlock title="任务说明" value={task.description} />
+        {task.standalone && <>
+          <DetailBlock title="交付物" value={task.standalone.artifactName} />
+          <DetailBlock title="完成标准" value={task.standalone.criteria.join('\n') || '未定义'} />
+          <DetailBlock title="交接关系" value={`上游：${task.standalone.upstream.join('、') || '无'}\n下游：${task.standalone.downstream.join('、') || '无'}`} />
+          {task.standalone.machineCheck && <DetailBlock title="机器检查" value={task.standalone.machineCheck === 'rework' ? '未通过，需返工' : '已通过'} />}
+          {task.standalone.evidenceHash && <DetailBlock title="证据校验" value={`SHA-256：${task.standalone.evidenceHash}`} />}
+          {task.standalone.approval && <DetailBlock title="验收记录" value={`${task.standalone.approval.approverName} · ${formatTime(task.standalone.approval.decidedAt)} · ${task.standalone.approval.decision === 'approve' ? '通过' : task.standalone.approval.decision === 'reject' ? '驳回' : '要求修改'}${task.standalone.approval.note ? `\n意见：${task.standalone.approval.note}` : ''}`} />}
+        </>}
         {task.status === 'waiting_hitl' && task.acceptance && task.runId && (
           <section aria-label="人工确认">
             <h3 className="mb-2 text-xs font-semibold text-violet-700">等待你的确认</h3>

@@ -214,7 +214,9 @@ describe('SupervisorTaskBoardWindow', () => {
       sessionId: 'run-one', runId: 'run-one', description: '结构清晰', status: 'waiting_hitl',
       assignedTo: 'writer', agentName: '写作 Agent', source: 'standalone', createdAt: '2026-12-11T00:00:00Z',
       output: '提纲证据', artifacts: [], dataChanges: [],
-      standalone: { definitionId: 'collab-one', runRevision: 3, workItemRevision: 3 },
+      standalone: { definitionId: 'collab-one', runRevision: 3, workItemRevision: 3,
+        artifactName: '提纲文档', criteria: ['结构清晰'], upstream: [], downstream: ['正文'],
+        evidenceHash: 'hash-one', machineCheck: 'pending_hitl' },
       acceptance: { mode: 'user', approverRole: 'user', approverName: '用户', requestId: 'run-one:outline',
         attemptId: 'claim-one', leaseEpoch: 3, question: '请验收提纲', options: ['approve', 'reject', 'edit'] },
     };
@@ -226,6 +228,8 @@ describe('SupervisorTaskBoardWindow', () => {
     render(<SupervisorTaskBoardWindow initialProjectId="proj-acb" />);
     fireEvent.click(await screen.findByText('提纲'));
     expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('提纲证据');
+    expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('结构清晰');
+    expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('下游：正文');
     fireEvent.click(screen.getByRole('button', { name: '同意并继续' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/agent-collaborations/runs', expect.objectContaining({ method: 'PATCH' })));
     const request = fetchMock.mock.calls.find((call) => call[0] === '/api/agent-collaborations/runs');

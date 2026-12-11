@@ -40,7 +40,18 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
   agentName?: string;
   source: "supervisor" | "contract" | "standalone";
   runId?: string;
-  standalone?: { definitionId: string; runRevision: number; workItemRevision: number };
+  standalone?: {
+    definitionId: string;
+    runRevision: number;
+    workItemRevision: number;
+    artifactName: string;
+    criteria: readonly string[];
+    upstream: readonly string[];
+    downstream: readonly string[];
+    evidenceHash?: string;
+    machineCheck?: 'accepted' | 'pending_hitl' | 'rework';
+    approval?: { decision: 'approve' | 'reject' | 'revise'; approverName: string; decidedAt: string; note?: string };
+  };
   designNodeId?: string;
   failure?: SupervisorTaskFailure;
   acceptance?: SupervisorTaskAcceptance;
@@ -126,8 +137,15 @@ async function standaloneProjectGroup(dataRoot: string, projectId: string, proje
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
   if (!definition) return null;
   const name = project.name ?? definition.name;
+  const completedIds = new Set(run.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
   const tasks: SupervisorTaskBoardTask[] = await Promise.all(run.workItems.map(async (item) => {
     const delivery = definition.deliveries.find((entry) => entry.id === item.deliveryId);
+    const upstream = item.dependsOn.map((id) => {
+      const source = run.workItems.find((entry) => entry.id === id);
+      return definition.deliveries.find((entry) => entry.id === source?.deliveryId)?.title ?? id;
+    });
+    const downstream = run.workItems.filter((candidate) => candidate.dependsOn.includes(item.id))
+      .map((candidate) => definition.deliveries.find((entry) => entry.id === candidate.deliveryId)?.title ?? candidate.deliveryId);
     let evidence: string | undefined;
     let evidenceFailure: string | undefined;
     if (item.workerReceipt) {
@@ -137,14 +155,20 @@ async function standaloneProjectGroup(dataRoot: string, projectId: string, proje
     return {
       id: item.id, title: delivery?.title ?? item.deliveryId,
       description: delivery?.criteria.map((criterion) => criterion.description).join('；') ?? item.deliveryId,
-      status: item.status === 'pending' && item.dependsOn.length > 0 ? 'planned' : item.status,
+      status: item.status === 'pending' && item.dependsOn.some((id) => !completedIds.has(id)) ? 'planned' : item.status,
       assignedTo: item.assignedAgentId, dependsOn: [...item.dependsOn],
       input: { external: item.externalInputs, upstream: item.inputArtifactRefs },
       output: evidence ?? (evidenceFailure || item.failureReason), createdAt: run.createdAt,
       ...(item.approvalReceipt?.decidedAt ? { completedAt: item.approvalReceipt.decidedAt } : {}),
       projectId, projectName: name, sessionId: runId, sessionGoal: definition.goal,
       agentName: item.assignedAgentId, source: 'standalone' as const, runId,
-      standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision },
+      standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
+        artifactName: delivery?.artifactName ?? item.deliveryId,
+        criteria: item.criteria.map((criterion) => criterion.description), upstream, downstream,
+        ...(item.workerReceipt ? { evidenceHash: item.workerReceipt.evidenceHash } : {}),
+        ...(item.machineReceipt ? { machineCheck: item.machineReceipt.status } : {}),
+        ...(item.approvalReceipt ? { approval: item.approvalReceipt } : {}),
+      },
       ...(evidenceFailure ? { failure: { stage: 'evidence' as const, code: 'EVIDENCE_UNAVAILABLE', reason: evidenceFailure,
         occurredAt: run.createdAt, recoveryAction: 'review' as const } } : {}),
       ...(item.status === 'waiting_hitl' && !evidenceFailure ? { acceptance: {

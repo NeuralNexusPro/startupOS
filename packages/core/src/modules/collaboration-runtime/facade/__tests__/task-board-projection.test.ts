@@ -47,7 +47,29 @@ describe('readSupervisorTaskBoard', () => {
     expect(board.projects[0]?.tasks.map((task) => [task.title, task.status, task.source])).toEqual([
       ['提纲', 'pending', 'standalone'], ['正文', 'planned', 'standalone'],
     ]);
+    expect(board.projects[0]?.tasks[0]?.standalone).toMatchObject({
+      artifactName: '提纲', criteria: ['结构清晰'], upstream: [], downstream: ['正文'],
+    });
     expect((await readSupervisorTaskBoard(root, 'proj-acb')).taskCount).toBe(2);
+    const first = board.projects[0]!.tasks[0]!;
+    await store.claimStandaloneWorkItem({ definitionId: 'collab-one', runId: binding.runId,
+      workItemId: first.id, operationId: 'claim-outline', payloadHash: 'claim-outline',
+      expectedRunRevision: 0, expectedWorkItemRevision: 0 });
+    await store.submitStandaloneDelivery({ definitionId: 'collab-one', runId: binding.runId,
+      workItemId: first.id, claimOperationId: 'claim-outline', operationId: 'submit-outline',
+      payloadHash: 'submit-outline', evidenceText: '这是提纲证据',
+      expectedRunRevision: 1, expectedWorkItemRevision: 1 });
+    const reviewBoard = await readSupervisorTaskBoard(root, 'proj-acb');
+    expect(reviewBoard.projects[0]?.tasks[0]).toMatchObject({ status: 'waiting_hitl', output: '这是提纲证据',
+      standalone: { machineCheck: 'pending_hitl', evidenceHash: expect.any(String) } });
+    await store.decideStandaloneDelivery({ definitionId: 'collab-one', runId: binding.runId,
+      workItemId: first.id, operationId: 'approve-outline', payloadHash: 'approve-outline',
+      approverName: '用户', decision: 'approve', expectedRunRevision: 2, expectedWorkItemRevision: 2 });
+    const approvedBoard = await readSupervisorTaskBoard(root, 'proj-acb');
+    expect(approvedBoard.projects[0]?.tasks.map((task) => task.status)).toEqual(['completed', 'pending']);
+    expect(approvedBoard.projects[0]?.tasks[0]?.standalone?.approval).toMatchObject({
+      decision: 'approve', approverName: '用户', decidedAt: expect.any(String),
+    });
   });
   it('groups persisted Supervisor tasks by project and exposes concise agent output', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'originos-task-board-'));
