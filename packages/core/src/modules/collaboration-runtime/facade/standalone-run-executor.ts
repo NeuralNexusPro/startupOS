@@ -102,7 +102,8 @@ async function runStandaloneWorkItem(
           'Agent 协作交付等待验收',
           `${step.artifactName} 等待 ${submittedItem.approverName ?? '审批人'} 在任务看板验收`,
           { source: 'agent-collaboration', definitionId: input.definitionId, runId: input.runId,
-            workItemId: item.id, evidenceHash: submittedItem.workerReceipt?.evidenceHash },
+            workItemId: item.id, evidenceHash: submittedItem.workerReceipt?.evidenceHash,
+            activationTarget: { entryType: 'agent-collaboration', entryId: input.definitionId, runId: input.runId } },
           { sessionId: input.runId,
             idempotencyKey: `agent-collaboration:${input.definitionId}:${input.runId}:${item.id}:${input.operationId}` },
         );

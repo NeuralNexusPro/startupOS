@@ -12,8 +12,9 @@ interface SystemNotificationToast {
 }
 
 export interface SystemNotificationActivationTarget {
-  entryType: 'project' | 'agent' | 'role-agent' | 'skill';
+  entryType: 'project' | 'agent' | 'role-agent' | 'skill' | 'agent-collaboration';
   entryId: string;
+  runId?: string;
   title?: string;
   initialMessage?: string;
 }

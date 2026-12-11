@@ -1,12 +1,22 @@
 import { NextResponse } from 'next/server';
 
-import { AgentCollaborationValidationError, getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import { AgentCollaborationValidationError, getPublishedAgentCollaboration, getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request): Promise<NextResponse> {
   try {
     const url = new URL(request.url);
+    if (url.searchParams.get('view') === 'published') {
+      const id = url.searchParams.get('id') ?? '';
+      const version = Number(url.searchParams.get('version'));
+      if (!id.trim() || !Number.isSafeInteger(version) || version < 1) {
+        return NextResponse.json({ error: '协作版本无效' }, { status: 400 });
+      }
+      const definition = await getPublishedAgentCollaboration(id, version);
+      return definition ? NextResponse.json({ data: definition })
+        : NextResponse.json({ error: '已发布协作版本不存在' }, { status: 404 });
+    }
     if (url.searchParams.get('view') === 'plan') {
       const id = url.searchParams.get('id') ?? '';
       const version = Number(url.searchParams.get('version'));

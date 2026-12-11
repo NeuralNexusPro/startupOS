@@ -59,6 +59,21 @@ describe('NotificationPanel details and actions', () => {
     window.removeEventListener('originos:notification-activate', activated);
   });
 
+  it('opens a standalone collaboration review from a HITL notification', async () => {
+    state.notifications = [notification({ payload: { activationTarget: {
+      entryType: 'agent-collaboration', entryId: 'collab-one', runId: 'run-one',
+    } } })];
+    const activated = vi.fn();
+    window.addEventListener('originos:notification-activate', activated);
+    render(<NotificationPanel onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /立即处理：需要处理的完整通知标题/ }));
+    await waitFor(() => expect(activated).toHaveBeenCalledTimes(1));
+    expect((activated.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
+      entryType: 'agent-collaboration', entryId: 'collab-one', runId: 'run-one',
+    });
+    window.removeEventListener('originos:notification-activate', activated);
+  });
+
   it('dismisses without executing or expanding the notification', () => {
     state.notifications = [notification()];
     render(<NotificationPanel onClose={vi.fn()} />);

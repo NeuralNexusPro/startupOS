@@ -255,8 +255,9 @@ function isActivationTarget(value: unknown): value is SystemNotificationActivati
   if (!value || typeof value !== 'object') return false;
   const target = value as Record<string, unknown>;
   return (
-    (target["entryType"] === 'project' || target["entryType"] === 'agent' || target["entryType"] === 'role-agent' || target["entryType"] === 'skill') &&
+    (target["entryType"] === 'project' || target["entryType"] === 'agent' || target["entryType"] === 'role-agent' || target["entryType"] === 'skill' || target["entryType"] === 'agent-collaboration') &&
     typeof target["entryId"] === 'string' &&
+    (target["entryType"] !== 'agent-collaboration' || typeof target["runId"] === 'string') &&
     (target["title"] === undefined || typeof target["title"] === 'string') &&
     (target["initialMessage"] === undefined || typeof target["initialMessage"] === 'string')
   );

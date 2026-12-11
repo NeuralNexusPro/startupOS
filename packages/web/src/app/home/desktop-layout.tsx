@@ -341,6 +341,36 @@ export function DesktopLayout(input: {
     definition: AgentCollaborationDefinition; runId: string;
   } | null>(null);
 
+  const openCollaborationNotification = React.useCallback(async (target: { entryId: string; runId?: string }) => {
+    if (!target.runId) return;
+    const runResponse = await fetch(`/api/agent-collaborations/runs?${new URLSearchParams({ definitionId: target.entryId, runId: target.runId })}`);
+    if (!runResponse.ok) return;
+    const run = await runResponse.json() as { data?: { definitionVersion: number } };
+    if (!run.data?.definitionVersion) return;
+    const definitionResponse = await fetch(`/api/agent-collaborations?${new URLSearchParams({
+      view: 'published', id: target.entryId, version: String(run.data.definitionVersion),
+    })}`);
+    if (!definitionResponse.ok) return;
+    const { data: definition } = await definitionResponse.json() as { data?: AgentCollaborationDefinition };
+    if (!definition) return;
+    setStandaloneReview({ definition, runId: target.runId });
+    setActiveSection('task-board');
+  }, []);
+
+  React.useEffect(() => {
+    const activate = (event: Event) => {
+      const target = (event as CustomEvent<unknown>).detail;
+      if (!target || typeof target !== 'object') return;
+      const value = target as Record<string, unknown>;
+      if (value['entryType'] === 'agent-collaboration' && typeof value['entryId'] === 'string'
+        && typeof value['runId'] === 'string') {
+        void openCollaborationNotification({ entryId: value['entryId'], runId: value['runId'] });
+      }
+    };
+    window.addEventListener('originos:notification-activate', activate);
+    return () => window.removeEventListener('originos:notification-activate', activate);
+  }, [openCollaborationNotification]);
+
   const navigateToSection = React.useCallback((section: HomeSection) => {
     setActiveSection(section);
   }, []);
@@ -705,7 +735,10 @@ export function DesktopLayout(input: {
 
       {/* App Window Container */}
       <AppWindowContainer />
-      <SystemNotificationToastHost onActivate={handleNotificationActivation} />
+      <SystemNotificationToastHost onActivate={(target) => {
+        if (target.entryType === 'agent-collaboration') void openCollaborationNotification(target);
+        else handleNotificationActivation(target);
+      }} />
 
       <DesktopOnboarding
         open={showDesktopOnboarding}
