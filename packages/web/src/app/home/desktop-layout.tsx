@@ -55,6 +55,7 @@ import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
 import { AgentCollaborationBuilder } from '@/components/os/agent-collaboration/AgentCollaborationBuilder';
 import { AgentCollaborationRunPanel } from '@/components/os/agent-collaboration/AgentCollaborationRunPanel';
+import { StandaloneCollaborationTaskList } from '@/components/os/agent-collaboration/StandaloneCollaborationTaskList';
 import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import { usePerceptionStore } from '@/store/perceptionStore';
 import { useThemeStore } from '@/store/themeStore';
@@ -708,6 +709,9 @@ export function DesktopLayout(input: {
 
             {activeSection === 'task-board' && (
               <section className="workspace-panel workspace-system-surface">
+                <StandaloneCollaborationTaskList onOpen={(definitionId, runId) => {
+                  void openCollaborationNotification({ entryId: definitionId, runId });
+                }} />
                 {standaloneReview ? <div className="space-y-4">
                   <button type="button" onClick={() => setStandaloneReview(null)} className="text-sm font-medium text-primary">查看项目任务看板</button>
                   <AgentCollaborationRunPanel key={`${standaloneReview.definition.id}:${standaloneReview.runId}`} definition={standaloneReview.definition} preferredRunId={standaloneReview.runId} reviewMode />
