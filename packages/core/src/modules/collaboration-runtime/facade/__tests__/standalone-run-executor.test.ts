@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { prepareAgentCollaborationRun, publishAgentCollaboration, saveAgentCollaboration } from '../../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
+import { NotificationManager, NotificationType } from '../../../../lib/integrations/pi-agent/notification-system';
 import { CollaborationExecutionStore } from '../contract-execution';
 import { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from '../standalone-run-executor';
 
@@ -59,6 +60,19 @@ describe('standalone two-stage execution', () => {
     const research = await executeStandaloneWorkItem(store, { definitionId: 'collab-one', runId: binding.runId,
       workItemId: researchId, operationId: 'execute-research' }, root, ports);
     expect(research.workItems[0]).toMatchObject({ status: 'waiting_hitl', workerReceipt: { sessionId: 'session-research' } });
+    const notificationManager = new NotificationManager(root);
+    const hitlNotifications = await notificationManager.listNotifications();
+    expect(hitlNotifications).toHaveLength(1);
+    expect(hitlNotifications[0]).toMatchObject({ type: NotificationType.SYSTEM_MESSAGE,
+      payload: { source: 'agent-collaboration', runId: binding.runId, workItemId: researchId } });
+    const duplicateNotice = await notificationManager.createNotification(
+      NotificationType.SYSTEM_MESSAGE, 'Agent 协作交付等待验收', '重复投递',
+      { source: 'agent-collaboration' },
+      { sessionId: binding.runId,
+        idempotencyKey: `agent-collaboration:collab-one:${binding.runId}:${researchId}:execute-research` },
+    );
+    expect(duplicateNotice.id).toBe(hitlNotifications[0]!.id);
+    expect(await notificationManager.listNotifications()).toHaveLength(1);
     expect(await store.readStandaloneEvidence('collab-one', binding.runId, researchId)).toBe('research 证据');
     await expect(executeStandaloneWorkItem(store, { definitionId: 'collab-one', runId: binding.runId,
       workItemId: planId, operationId: 'execute-plan' }, root, ports)).rejects.toThrow('上游交付尚未验收通过');

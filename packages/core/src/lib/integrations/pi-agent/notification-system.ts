@@ -10,6 +10,7 @@
 import { writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
+import { createHash } from 'node:crypto';
 import { getDataRoot } from '../../paths';
 
 export enum NotificationType {
@@ -80,10 +81,18 @@ export class NotificationManager {
     options?: {
       sessionId?: string;
       projectId?: string;
+      idempotencyKey?: string;
     }
   ): Promise<Notification> {
+    const id = options?.idempotencyKey
+      ? `event-${createHash('sha256').update(options.idempotencyKey).digest('hex')}`
+      : uuidv4();
+    if (options?.idempotencyKey) {
+      const existing = await this.getNotification(id);
+      if (existing) return existing;
+    }
     const notification: Notification = {
-      id: uuidv4(),
+      id,
       type,
       status: NotificationStatus.PENDING,
       title,

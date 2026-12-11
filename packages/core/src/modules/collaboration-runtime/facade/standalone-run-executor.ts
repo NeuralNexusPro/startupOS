@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
+import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { originOSStandaloneWorker, type StandaloneWorkerPort } from './standalone-agent-worker';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
@@ -87,12 +88,29 @@ async function runStandaloneWorkItem(
     if (!currentItem || currentItem.claimOperationId !== input.operationId) {
       throw new Error('Worker 结果晚于当前执行租约');
     }
-    return await store.submitStandaloneDelivery({
+    const submitted = await store.submitStandaloneDelivery({
       ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
       payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
       evidenceText: result.evidenceText, workerSessionId: result.sessionId,
       expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
     });
+    const submittedItem = submitted.workItems.find((candidate) => candidate.id === item.id);
+    if (submittedItem?.status === 'waiting_hitl') {
+      try {
+        await new NotificationManager(root).createNotification(
+          NotificationType.SYSTEM_MESSAGE,
+          'Agent 协作交付等待验收',
+          `${step.artifactName} 等待 ${submittedItem.approverName ?? '审批人'} 在任务看板验收`,
+          { source: 'agent-collaboration', definitionId: input.definitionId, runId: input.runId,
+            workItemId: item.id, evidenceHash: submittedItem.workerReceipt?.evidenceHash },
+          { sessionId: input.runId,
+            idempotencyKey: `agent-collaboration:${input.definitionId}:${input.runId}:${item.id}:${input.operationId}` },
+        );
+      } catch (notificationError) {
+        console.error('[agent-collaboration] HITL notification failed:', notificationError);
+      }
+    }
+    return submitted;
   } catch (error) {
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
     const failed = current.workItems.find((candidate) => candidate.id === item.id);
