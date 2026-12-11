@@ -373,6 +373,7 @@ export function DesktopLayout(input: {
   }, [openCollaborationNotification]);
 
   const navigateToSection = React.useCallback((section: HomeSection) => {
+    if (section === 'task-board') setStandaloneReview(null);
     setActiveSection(section);
   }, []);
 
@@ -713,7 +714,7 @@ export function DesktopLayout(input: {
                   void openCollaborationNotification({ entryId: definitionId, runId });
                 }} />
                 {standaloneReview ? <div className="space-y-4">
-                  <button type="button" onClick={() => setStandaloneReview(null)} className="text-sm font-medium text-primary">查看项目任务看板</button>
+                  <button type="button" onClick={() => setStandaloneReview(null)} className="text-sm font-medium text-primary">返回原任务看板</button>
                   <AgentCollaborationRunPanel key={`${standaloneReview.definition.id}:${standaloneReview.runId}`} definition={standaloneReview.definition} preferredRunId={standaloneReview.runId} reviewMode />
                 </div> : <SupervisorTaskBoardWindow />}
               </section>

@@ -19,6 +19,7 @@ import type {
   ProjectQuery,
 } from '../../../types/project';
 import { CanonicalOntologyStore } from '../ontology';
+import { getPublishedAgentCollaboration, readAgentCollaborationRunBinding } from '../agent-collaboration';
 
 // ============================================================================
 // Configuration
@@ -404,3 +405,35 @@ export const projectService = {
     };
   },
 };
+
+/** Explicitly materialize a frozen collaboration run as a project. Repeated requests return the same project. */
+export async function createProjectFromCollaborationRun(definitionId: string, runId: string): Promise<Project> {
+  const binding = await readAgentCollaborationRunBinding(definitionId, runId);
+  if (!binding) throw new Error('协作运行不存在');
+  const definition = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion);
+  if (!definition) throw new Error('已发布的协作契约不存在');
+  await ensureDataDir();
+  const entries = await readdir(DATA_DIR, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const project = await projectService.getProject(entry.name);
+    if (project?.type === 'agent-collaboration'
+      && project.metadata?.collaborationDefinitionId === definitionId
+      && project.metadata?.collaborationRunId === runId) return project;
+  }
+  return projectService.createProject({
+    name: definition.name, description: definition.goal, domain: 'Agent 协作', type: 'agent-collaboration',
+    metadata: { collaborationDefinitionId: definitionId, collaborationRunId: runId,
+      collaborationVersion: binding.definitionVersion },
+  });
+}
+
+export async function listCollaborationProjects(): Promise<Project[]> {
+  await ensureDataDir();
+  const entries = await readdir(DATA_DIR, { withFileTypes: true });
+  const projects = await Promise.all(entries.filter((entry) => entry.isDirectory())
+    .map((entry) => projectService.getProject(entry.name)));
+  return projects.filter((project): project is Project => project?.type === 'agent-collaboration'
+    && typeof project.metadata?.collaborationDefinitionId === 'string'
+    && typeof project.metadata?.collaborationRunId === 'string');
+}

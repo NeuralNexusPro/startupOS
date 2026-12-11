@@ -17,15 +17,33 @@ interface Props {
   reviewMode?: boolean;
   preferredRunId?: string;
   onOpenTaskBoard?: (runId: string) => void;
+  onProjectCreated?: (runId: string) => void;
 }
 
-export const AgentCollaborationRunPanel = ({ definition, reviewMode = false, preferredRunId, onOpenTaskBoard }: Props): React.JSX.Element => {
+export const AgentCollaborationRunPanel = ({ definition, reviewMode = false, preferredRunId, onOpenTaskBoard, onProjectCreated }: Props): React.JSX.Element => {
   const [run, setRun] = useState<StandaloneRunLedger | null>(null);
   const [runs, setRuns] = useState<StandaloneRunLedger[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [evidence, setEvidence] = useState<{ workItemId: string; content: string } | null>(null);
   const [reviewNote, setReviewNote] = useState('');
+  const [projectId, setProjectId] = useState<string | null>(null);
+
+  const createProject = async (): Promise<void> => {
+    if (!run) return;
+    setBusy(true); setError('');
+    try {
+      const response = await fetch('/api/agent-collaborations/projects', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ definitionId: definition.id, runId: run.runId }),
+      });
+      const result = await response.json() as { data?: { id: string }; error?: string };
+      if (!response.ok || !result.data) throw new Error(result.error || '无法创建协作项目');
+      setProjectId(result.data.id);
+      onProjectCreated?.(run.runId);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法创建协作项目'); }
+    finally { setBusy(false); }
+  };
 
   const refresh = useCallback(async (runId: string): Promise<StandaloneRunLedger> => {
     const query = new URLSearchParams({ definitionId: definition.id, runId });
@@ -127,6 +145,7 @@ export const AgentCollaborationRunPanel = ({ definition, reviewMode = false, pre
     {runs.length > 1 && <label className="block space-y-1 text-xs text-muted-foreground">历史运行<select value={run?.runId ?? ''} disabled={busy} onChange={(event) => { const selected = runs.find((entry) => entry.runId === event.target.value); if (selected) { setRun(selected); setEvidence(null); } }} className="block w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground disabled:opacity-50">{runs.map((entry) => <option key={entry.runId} value={entry.runId}>{new Date(entry.createdAt).toLocaleString()} · {entry.status === 'completed' ? '已完成' : '进行中'}</option>)}</select></label>}
     {run && <>
       <p className="text-xs text-muted-foreground">运行 {run.runId} · {run.status === 'completed' ? '全部完成' : run.status === 'prepared' ? '待执行' : '进行中'} · 修订 {run.revision}</p>
+      {!reviewMode && <button type="button" onClick={() => void createProject()} disabled={busy} className="rounded-lg border border-border px-3 py-2 text-sm text-foreground disabled:opacity-50">{projectId ? '打开协作项目' : '转为项目并进入任务看板'}</button>}
       {run.workItems.map((item) => {
         const ready = item.dependsOn.every((parent) => run.workItems.find((entry) => entry.id === parent)?.status === 'completed');
         return <div key={item.id} className="space-y-2 rounded-lg border border-border p-3 text-sm">
