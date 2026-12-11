@@ -54,9 +54,6 @@ import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
 import { AgentCollaborationBuilder } from '@/components/os/agent-collaboration/AgentCollaborationBuilder';
-import { AgentCollaborationRunPanel } from '@/components/os/agent-collaboration/AgentCollaborationRunPanel';
-import { StandaloneCollaborationTaskList } from '@/components/os/agent-collaboration/StandaloneCollaborationTaskList';
-import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import { usePerceptionStore } from '@/store/perceptionStore';
 import { useThemeStore } from '@/store/themeStore';
 
@@ -338,23 +335,18 @@ export function DesktopLayout(input: {
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<HomeSection>('projects');
-  const [standaloneReview, setStandaloneReview] = React.useState<{
-    definition: AgentCollaborationDefinition; runId: string;
-  } | null>(null);
+  const [taskBoardProjectId, setTaskBoardProjectId] = React.useState<string | undefined>();
 
   const openCollaborationNotification = React.useCallback(async (target: { entryId: string; runId?: string }) => {
     if (!target.runId) return;
-    const runResponse = await fetch(`/api/agent-collaborations/runs?${new URLSearchParams({ definitionId: target.entryId, runId: target.runId })}`);
-    if (!runResponse.ok) return;
-    const run = await runResponse.json() as { data?: { definitionVersion: number } };
-    if (!run.data?.definitionVersion) return;
-    const definitionResponse = await fetch(`/api/agent-collaborations?${new URLSearchParams({
-      view: 'published', id: target.entryId, version: String(run.data.definitionVersion),
-    })}`);
-    if (!definitionResponse.ok) return;
-    const { data: definition } = await definitionResponse.json() as { data?: AgentCollaborationDefinition };
-    if (!definition) return;
-    setStandaloneReview({ definition, runId: target.runId });
+    const response = await fetch('/api/agent-collaborations/projects', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ definitionId: target.entryId, runId: target.runId }),
+    });
+    if (!response.ok) return;
+    const { data: project } = await response.json() as { data?: { id: string } };
+    if (!project) return;
+    setTaskBoardProjectId(project.id);
     setActiveSection('task-board');
   }, []);
 
@@ -373,7 +365,7 @@ export function DesktopLayout(input: {
   }, [openCollaborationNotification]);
 
   const navigateToSection = React.useCallback((section: HomeSection) => {
-    if (section === 'task-board') setStandaloneReview(null);
+    if (section === 'task-board') setTaskBoardProjectId(undefined);
     setActiveSection(section);
   }, []);
 
@@ -702,21 +694,15 @@ export function DesktopLayout(input: {
             {activeSection === 'agent-collaboration' && (
               <section className="workspace-panel workspace-system-surface">
                 <AgentCollaborationBuilder agents={userAgents} onOpenTaskBoard={(selection) => {
-                  setStandaloneReview(selection ?? null);
-                  setActiveSection('task-board');
+                  if (selection) void openCollaborationNotification({ entryId: selection.definition.id, runId: selection.runId });
+                  else { setTaskBoardProjectId(undefined); setActiveSection('task-board'); }
                 }} />
               </section>
             )}
 
             {activeSection === 'task-board' && (
               <section className="workspace-panel workspace-system-surface">
-                <StandaloneCollaborationTaskList onOpen={(definitionId, runId) => {
-                  void openCollaborationNotification({ entryId: definitionId, runId });
-                }} />
-                {standaloneReview ? <div className="space-y-4">
-                  <button type="button" onClick={() => setStandaloneReview(null)} className="text-sm font-medium text-primary">返回原任务看板</button>
-                  <AgentCollaborationRunPanel key={`${standaloneReview.definition.id}:${standaloneReview.runId}`} definition={standaloneReview.definition} preferredRunId={standaloneReview.runId} reviewMode />
-                </div> : <SupervisorTaskBoardWindow />}
+                <SupervisorTaskBoardWindow key={taskBoardProjectId ?? 'all'} initialProjectId={taskBoardProjectId} />
               </section>
             )}
 

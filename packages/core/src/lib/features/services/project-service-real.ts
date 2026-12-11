@@ -427,13 +427,3 @@ export async function createProjectFromCollaborationRun(definitionId: string, ru
       collaborationVersion: binding.definitionVersion },
   });
 }
-
-export async function listCollaborationProjects(): Promise<Project[]> {
-  await ensureDataDir();
-  const entries = await readdir(DATA_DIR, { withFileTypes: true });
-  const projects = await Promise.all(entries.filter((entry) => entry.isDirectory())
-    .map((entry) => projectService.getProject(entry.name)));
-  return projects.filter((project): project is Project => project?.type === 'agent-collaboration'
-    && typeof project.metadata?.collaborationDefinitionId === 'string'
-    && typeof project.metadata?.collaborationRunId === 'string');
-}

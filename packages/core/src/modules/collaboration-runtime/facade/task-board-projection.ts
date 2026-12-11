@@ -2,6 +2,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { getDataRoot } from "../../../lib/paths";
+import { getPublishedAgentCollaboration } from '../../../lib/features/agent-collaboration';
+import { SolutionExecutionContractStore } from '../../../lib/features/solution';
+import { CollaborationExecutionStore } from './contract-execution';
 
 import { Blackboard } from "../session/blackboard";
 import type { BlackboardArtifact, CollaborationSession, RuntimeEvent, TaskItem } from "../session/types";
@@ -35,8 +38,9 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
   sessionGoal?: string;
   sessionStatus?: CollaborationSession["status"];
   agentName?: string;
-  source: "supervisor" | "contract";
+  source: "supervisor" | "contract" | "standalone";
   runId?: string;
+  standalone?: { definitionId: string; runRevision: number; workItemRevision: number };
   designNodeId?: string;
   failure?: SupervisorTaskFailure;
   acceptance?: SupervisorTaskAcceptance;
@@ -105,6 +109,54 @@ interface ProjectMetadata {
   id?: string;
   name?: string;
   description?: string;
+  type?: string;
+  metadata?: { collaborationDefinitionId?: string; collaborationRunId?: string };
+}
+
+async function standaloneProjectGroup(dataRoot: string, projectId: string, project: ProjectMetadata): Promise<SupervisorTaskBoardProject | null> {
+  const definitionId = project.metadata?.collaborationDefinitionId;
+  const runId = project.metadata?.collaborationRunId;
+  if (!definitionId || !runId) return null;
+  const contracts = new SolutionExecutionContractStore(dataRoot);
+  const store = new CollaborationExecutionStore({
+    load: (input) => contracts.load(input),
+    verifyIntegrity: async (contract) => contracts.verifyIntegrity(contract),
+  }, dataRoot);
+  const run = await store.inspectStandaloneRun(definitionId, runId);
+  const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
+  if (!definition) return null;
+  const name = project.name ?? definition.name;
+  const tasks: SupervisorTaskBoardTask[] = await Promise.all(run.workItems.map(async (item) => {
+    const delivery = definition.deliveries.find((entry) => entry.id === item.deliveryId);
+    let evidence: string | undefined;
+    let evidenceFailure: string | undefined;
+    if (item.workerReceipt) {
+      try { evidence = await store.readStandaloneEvidence(definitionId, runId, item.id); }
+      catch (error) { evidenceFailure = error instanceof Error ? error.message : '交付证据无法读取'; }
+    }
+    return {
+      id: item.id, title: delivery?.title ?? item.deliveryId,
+      description: delivery?.criteria.map((criterion) => criterion.description).join('；') ?? item.deliveryId,
+      status: item.status === 'pending' && item.dependsOn.length > 0 ? 'planned' : item.status,
+      assignedTo: item.assignedAgentId, dependsOn: [...item.dependsOn],
+      input: { external: item.externalInputs, upstream: item.inputArtifactRefs },
+      output: evidence ?? (evidenceFailure || item.failureReason), createdAt: run.createdAt,
+      ...(item.approvalReceipt?.decidedAt ? { completedAt: item.approvalReceipt.decidedAt } : {}),
+      projectId, projectName: name, sessionId: runId, sessionGoal: definition.goal,
+      agentName: item.assignedAgentId, source: 'standalone' as const, runId,
+      standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision },
+      ...(evidenceFailure ? { failure: { stage: 'evidence' as const, code: 'EVIDENCE_UNAVAILABLE', reason: evidenceFailure,
+        occurredAt: run.createdAt, recoveryAction: 'review' as const } } : {}),
+      ...(item.status === 'waiting_hitl' && !evidenceFailure ? { acceptance: {
+        mode: 'user' as const, approverRole: 'user', approverName: item.approverName ?? '用户',
+        requestId: item.id, attemptId: item.claimOperationId ?? item.id, leaseEpoch: item.revision,
+        question: `请验收「${delivery?.artifactName ?? item.deliveryId}」`, options: ['approve', 'reject', 'edit'] as const,
+      } } : {}),
+      artifacts: [], dataChanges: [],
+    };
+  }));
+  return { projectId, projectName: name, projectDescription: definition.goal,
+    tasks, conversations: [], sessionCount: 1, updatedAt: run.createdAt };
 }
 
 interface SessionStateFile {
@@ -622,6 +674,7 @@ async function projectTaskGroup(dataRoot: string, projectId: string): Promise<Su
     readJson<CollaborationContext>(path.join(projectDirectory, "project-collaboration-context.json")),
     listDirectories(sessionsDirectory),
   ]);
+  if (metadata?.type === 'agent-collaboration') return standaloneProjectGroup(dataRoot, projectId, metadata);
   const projectName = metadata?.name?.trim() || projectId;
   const sessions = new Map((state?.sessions ?? []).map((session) => [session.id, session]));
   const collaborationSessionByRunId = new Map(

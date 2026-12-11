@@ -218,7 +218,9 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   const [topologyLoading, setTopologyLoading] = useState(false);
   const [topologyError, setTopologyError] = useState<string>();
   const [conversationCollapsed, setConversationCollapsed] = useState(false);
-  const navCollapsed = Boolean(initialProjectId) && !conversationCollapsed;
+  const standaloneProject = Boolean(initialProjectId && projection?.projects.some((project) =>
+    project.projectId === initialProjectId && project.tasks.some((task) => task.source === 'standalone')));
+  const navCollapsed = Boolean(initialProjectId) && !standaloneProject && !conversationCollapsed;
   const getEffectiveConfig = useSettingsStore((state) => state.getEffectiveConfig);
   const loadSettings = useSettingsStore((state) => state.loadFromServer);
   const activities = useCollaborationUi((state) => state.activities);
@@ -391,7 +393,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
         </nav>
       </aside>
 
-      {initialProjectId && projection && (
+      {initialProjectId && projection && !standaloneProject && (
         <CollaborationConversationPanel
           projectId={initialProjectId}
           projectName={initialProjectName ?? projection?.projects[0]?.projectName ?? '当前项目'}
@@ -409,10 +411,10 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
       <section className="flex min-w-0 flex-1 flex-col">
         <header className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-5 py-3">
           <div>
-            <h1 className="text-base font-semibold">Supervisor 任务</h1>
+            <h1 className="text-base font-semibold">{standaloneProject ? 'Agent 协作任务' : 'Supervisor 任务'}</h1>
             <p className="text-xs text-slate-500">{initialProjectId ? '当前项目' : `${projection?.projects.length ?? 0} 个项目`} · {projection?.taskCount ?? 0} 个任务</p>
           </div>
-          {initialProjectId && (
+          {initialProjectId && !standaloneProject && (
             <div role="tablist" aria-label="项目协作视图" className="flex h-9 items-center rounded-lg bg-slate-100 p-1">
               <button type="button" role="tab" aria-selected={activeView === 'board'} onClick={() => setActiveView('board')}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition ${activeView === 'board' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}>
@@ -424,7 +426,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
               </button>
             </div>
           )}
-          {initialProjectId && (
+          {initialProjectId && !standaloneProject && (
             <button type="button" onClick={() => setConversationCollapsed(false)}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-700">
               <MessageSquare className="h-4 w-4" />发布任务
@@ -466,6 +468,20 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           task={selectedTask}
           onClose={() => setSelectedTask(undefined)}
           onResolveHitl={async (answer) => {
+            if (selectedTask.source === 'standalone' && selectedTask.standalone && selectedTask.runId) {
+              const decision = answer === 'approve' ? 'approve' : answer === 'reject' ? 'reject' : 'revise';
+              const response = await fetch('/api/agent-collaborations/runs', {
+                method: 'PATCH', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'decide', definitionId: selectedTask.standalone.definitionId,
+                  runId: selectedTask.runId, workItemId: selectedTask.id,
+                  operationId: crypto.randomUUID(), decision,
+                  ...(decision === 'revise' ? { note: answer } : {}),
+                  expectedRunRevision: selectedTask.standalone.runRevision,
+                  expectedWorkItemRevision: selectedTask.standalone.workItemRevision }),
+              });
+              if (!response.ok) { setError((await response.json() as { error?: string }).error ?? '无法提交验收'); return false; }
+              await load(); setSelectedTask(undefined); return true;
+            }
             if (!selectedTask.acceptance || !selectedTask.runId) return false;
             const accepted = await resolveFormalHitl({
               eventId: `formal-hitl:${selectedTask.acceptance.requestId}`,
@@ -479,6 +495,15 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
             return accepted;
           }}
           onRetry={async () => {
+            if (selectedTask.source === 'standalone' && selectedTask.standalone && selectedTask.runId) {
+              const response = await fetch('/api/agent-collaborations/runs', {
+                method: 'PATCH', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'execute', definitionId: selectedTask.standalone.definitionId,
+                  runId: selectedTask.runId, workItemId: selectedTask.id, operationId: crypto.randomUUID() }),
+              });
+              if (!response.ok) { setError((await response.json() as { error?: string }).error ?? '无法重新执行交付'); return false; }
+              await load(); setSelectedTask(undefined); return true;
+            }
             if (!selectedTask.runId) return false;
             const retried = await retryFormalRun(selectedTask.runId);
             if (retried) setSelectedTask(undefined);
@@ -671,7 +696,7 @@ const TaskDetail = ({ task, onClose, onResolveHitl, onRetry }: {
             </div>
           </section>
         )}
-        {task.status === 'needs_review' && task.runId && (
+        {(task.status === 'needs_review' || task.source === 'standalone' && task.status === 'revision') && task.runId && (
           <section aria-label="任务重试">
             <button
               type="button"
@@ -687,7 +712,7 @@ const TaskDetail = ({ task, onClose, onResolveHitl, onRetry }: {
               }}
               className="w-full rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
             >
-              {reviewing ? '正在重试…' : '修复后重试并继续协同图'}
+              {reviewing ? '正在重试…' : task.source === 'standalone' ? '重新执行交付' : '修复后重试并继续协同图'}
             </button>
             {reviewError && <p role="alert" className="mt-2 text-xs text-rose-600">{reviewError}</p>}
           </section>

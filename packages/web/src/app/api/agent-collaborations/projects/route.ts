@@ -1,10 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { createProjectFromCollaborationRun, listCollaborationProjects } from '@originos/core/lib/features/services/project-service-real';
-
-export async function GET(): Promise<NextResponse> {
-  return NextResponse.json({ data: await listCollaborationProjects() });
-}
+import { createProjectFromCollaborationRun } from '@originos/core/lib/features/services/project-service-real';
 
 export async function POST(request: Request): Promise<NextResponse> {
   try {

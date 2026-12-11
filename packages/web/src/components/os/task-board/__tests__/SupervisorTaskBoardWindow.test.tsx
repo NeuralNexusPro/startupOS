@@ -209,6 +209,31 @@ describe('SupervisorTaskBoardWindow', () => {
     expect(screen.getByRole('heading', { name: '采购项目' })).toBeInTheDocument();
   });
 
+  it('reviews converted collaboration work in the existing board', async (): Promise<void> => {
+    const task = { id: 'run-one:outline', title: '提纲', projectId: 'proj-acb', projectName: '写作协作',
+      sessionId: 'run-one', runId: 'run-one', description: '结构清晰', status: 'waiting_hitl',
+      assignedTo: 'writer', agentName: '写作 Agent', source: 'standalone', createdAt: '2026-12-11T00:00:00Z',
+      output: '提纲证据', artifacts: [], dataChanges: [],
+      standalone: { definitionId: 'collab-one', runRevision: 3, workItemRevision: 3 },
+      acceptance: { mode: 'user', approverRole: 'user', approverName: '用户', requestId: 'run-one:outline',
+        attemptId: 'claim-one', leaseEpoch: 3, question: '请验收提纲', options: ['approve', 'reject', 'edit'] },
+    };
+    const board = { generatedAt: '2026-12-11T00:00:00Z', taskCount: 1,
+      projects: [{ projectId: 'proj-acb', projectName: '写作协作', tasks: [task], conversations: [], sessionCount: 1 }] };
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => ({ ok: true,
+      json: async () => init?.method === 'PATCH' ? { data: {} } : board }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<SupervisorTaskBoardWindow initialProjectId="proj-acb" />);
+    fireEvent.click(await screen.findByText('提纲'));
+    expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('提纲证据');
+    fireEvent.click(screen.getByRole('button', { name: '同意并继续' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/agent-collaborations/runs', expect.objectContaining({ method: 'PATCH' })));
+    const request = fetchMock.mock.calls.find((call) => call[0] === '/api/agent-collaborations/runs');
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({ definitionId: 'collab-one',
+      runId: 'run-one', workItemId: 'run-one:outline', decision: 'approve',
+      expectedRunRevision: 3, expectedWorkItemRevision: 3 });
+  });
+
   it('renders Agent output as markdown', async (): Promise<void> => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => projection })));
     render(<SupervisorTaskBoardWindow />);

@@ -15,8 +15,40 @@ import {
   createCollaborationArtifactRef,
 } from '../artifact-reference';
 import { readSupervisorTaskBoard } from '../task-board-projection';
+import { prepareAgentCollaborationRun, publishAgentCollaboration, saveAgentCollaboration } from '../../../../lib/features/agent-collaboration';
+import { CollaborationExecutionStore } from '../contract-execution';
+import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 
 describe('readSupervisorTaskBoard', () => {
+  it('projects a converted collaboration into the existing project columns', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'originos-acb-board-'));
+    await saveAgentCollaboration({ id: 'collab-one', name: '写作协作', goal: '完成短文', finalDeliverable: '短文', status: 'draft',
+      deliveries: [
+        { id: 'outline', agentId: 'writer-a', title: '提纲', artifactName: '提纲', externalInputs: ['题目'],
+          criteria: [{ id: 'c1', check: 'human', description: '结构清晰' }], dependsOn: [], requiresHitl: true,
+          approverName: '用户', notificationConnectorIds: [] },
+        { id: 'draft', agentId: 'writer-b', title: '正文', artifactName: '正文',
+          criteria: [{ id: 'c2', check: 'human', description: '内容完整' }], dependsOn: ['outline'], requiresHitl: true,
+          approverName: '用户', notificationConnectorIds: [] },
+      ] }, root);
+    const agents = [{ id: 'writer-a', agentType: 'assistant' as const }, { id: 'writer-b', agentType: 'assistant' as const }];
+    await publishAgentCollaboration('collab-one', root, new Set(agents.map((agent) => agent.id)));
+    const binding = await prepareAgentCollaborationRun('collab-one', 1, root, agents);
+    const contracts = new SolutionExecutionContractStore(root);
+    const store = new CollaborationExecutionStore({ load: (input) => contracts.load(input),
+      verifyIntegrity: async (contract) => contracts.verifyIntegrity(contract) }, root);
+    await store.createStandaloneRunLedger('collab-one', binding.runId);
+    const project = path.join(root, 'projects', 'proj-acb');
+    await mkdir(project, { recursive: true });
+    await writeFile(path.join(project, 'project.json'), JSON.stringify({ id: 'proj-acb', name: '写作协作',
+      type: 'agent-collaboration', metadata: { collaborationDefinitionId: 'collab-one', collaborationRunId: binding.runId } }));
+    const board = await readSupervisorTaskBoard(root);
+    expect(board.projects[0]).toMatchObject({ projectId: 'proj-acb', projectName: '写作协作' });
+    expect(board.projects[0]?.tasks.map((task) => [task.title, task.status, task.source])).toEqual([
+      ['提纲', 'pending', 'standalone'], ['正文', 'planned', 'standalone'],
+    ]);
+    expect((await readSupervisorTaskBoard(root, 'proj-acb')).taskCount).toBe(2);
+  });
   it('groups persisted Supervisor tasks by project and exposes concise agent output', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'originos-task-board-'));
     const project = path.join(root, 'projects', 'proj-a');
