@@ -8,6 +8,7 @@ export type PerceptionPluginTransport = 'poll' | 'webhook' | 'stream';
 export type PerceptionPluginCapability =
   | 'inbound-events'
   | 'outbound-reply'
+  | 'outbound-notification'
   | 'outbound-files'
   | 'callback-handshake'
   | 'encrypted-payload'
@@ -22,6 +23,7 @@ export type PerceptionPluginPermission =
   | 'health'
   | 'audit'
   | 'replies'
+  | 'notifications'
   | 'attachments'
   | 'office-capabilities';
 
@@ -152,6 +154,22 @@ export interface PluginReplyReceipt {
   safeCode?: string;
 }
 
+/** Proactive delivery has an explicit recipient; it never reuses an inbound reply handle. */
+export interface PluginNotificationRequest {
+  id: string;
+  recipientId: string;
+  summary: string;
+  boardUrl: string;
+}
+
+export interface PluginNotificationReceipt {
+  notificationId: string;
+  connectorId: string;
+  status: 'delivered' | 'failed';
+  deliveredAt?: string;
+  safeCode?: string;
+}
+
 export interface PerceptionPluginHostPorts {
   log?: import('./logging').PluginLogSink;
   credentials: PluginCredentialPort;
@@ -208,6 +226,7 @@ export interface PerceptionPlugin {
   start(context: PerceptionPluginRuntimeContext): Promise<void>;
   stop(context: PerceptionPluginRuntimeContext): Promise<void>;
   health?(context: PerceptionPluginRuntimeContext): Promise<PluginHealthReport>;
+  deliverNotification?(context: PerceptionPluginRuntimeContext, request: PluginNotificationRequest): Promise<PluginNotificationReceipt>;
 }
 
 export interface PerceptionPluginCatalogEntry {

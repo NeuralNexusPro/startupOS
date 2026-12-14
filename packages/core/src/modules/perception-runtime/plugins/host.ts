@@ -7,6 +7,8 @@ import type {
   PerceptionPluginPermission,
   PerceptionPluginRuntimeContext,
   PerceptionPluginRuntimePorts,
+  PluginNotificationRequest,
+  PluginNotificationReceipt,
   PerceptionPluginWebhookRequest,
   PerceptionPluginWebhookResult,
 } from './types';
@@ -200,6 +202,29 @@ export class PerceptionPluginHost {
 
   status(pluginId: string, connectorId: string): PerceptionPluginInstanceStatus {
     return this.instances.get(instanceKey(pluginId, connectorId))?.status ?? { pluginId, connectorId, state: 'registered' };
+  }
+
+  async deliverNotification(pluginId: string, connectorId: string, request: PluginNotificationRequest): Promise<PluginNotificationReceipt> {
+    const entry = this.registry.get(pluginId);
+    const instance = this.instances.get(instanceKey(pluginId, connectorId));
+    if (!entry?.plugin.manifest.capabilities.includes('outbound-notification') ||
+      !entry.approvedPermissions.includes('notifications') || !entry.plugin.deliverNotification) {
+      throw new Error('NOTIFICATION_UNSUPPORTED');
+    }
+    if (!instance || instance.status.state !== 'running') throw new Error('NOTIFICATION_UNAVAILABLE');
+    if (!request.id.trim() || !request.recipientId.trim() || !request.summary.trim() || !request.boardUrl.trim() ||
+      [request.id, request.recipientId, request.summary, request.boardUrl].some((value) => value.length > 2048)) {
+      throw new Error('NOTIFICATION_INVALID_REQUEST');
+    }
+    try {
+      const receipt = await entry.plugin.deliverNotification(instance.context, request);
+      if (receipt.notificationId !== request.id || receipt.connectorId !== connectorId ||
+        !['delivered', 'failed'].includes(receipt.status)) throw new Error('invalid receipt');
+      return receipt;
+    } catch {
+      await this.safeAudit(pluginId, connectorId, 'plugin.notification.failed', { notificationId: request.id });
+      return { notificationId: request.id, connectorId, status: 'failed', safeCode: 'NOTIFICATION_DELIVERY_FAILED' };
+    }
   }
 
   /** Dispatches an already bounded webhook through the running plugin instance. */

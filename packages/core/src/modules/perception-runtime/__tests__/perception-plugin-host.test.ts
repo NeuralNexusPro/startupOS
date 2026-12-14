@@ -38,6 +38,7 @@ function plugin(pluginManifest = manifest(), hooks: Partial<PerceptionPlugin> = 
     health: hooks.health,
     provision: hooks.provision,
     handleWebhook: hooks.handleWebhook,
+    deliverNotification: hooks.deliverNotification,
   };
 }
 
@@ -87,6 +88,33 @@ describe('Perception Plugin SDK and registry', () => {
 });
 
 describe('Perception Plugin Host', () => {
+  it('gates proactive notification by capability, permission, and running connector', async () => {
+    const request = { id: 'hitl-1', recipientId: 'user-1', summary: '交付物待验收', boardUrl: '/desktop?projectId=p1' };
+    const deliverNotification = vi.fn(async () => ({ notificationId: request.id, connectorId: 'wecom-main', status: 'delivered' as const }));
+    const registry = new PerceptionPluginRegistry();
+    registry.register({ plugin: plugin(manifest({ capabilities: ['outbound-notification'], permissions: ['notifications'] }),
+      { deliverNotification }), approvedPermissions: ['notifications'] });
+    const host = new PerceptionPluginHost(registry, ports());
+    await expect(host.deliverNotification(manifest().id, 'wecom-main', request)).rejects.toThrow('NOTIFICATION_UNAVAILABLE');
+    await host.start(manifest().id, 'wecom-main');
+    await expect(host.deliverNotification(manifest().id, 'wecom-main', request)).resolves.toMatchObject({ status: 'delivered' });
+    expect(deliverNotification).toHaveBeenCalledTimes(1);
+    await expect(host.deliverNotification(manifest().id, 'wecom-main', { ...request, recipientId: '' }))
+      .rejects.toThrow('NOTIFICATION_INVALID_REQUEST');
+    await host.stop(manifest().id, 'wecom-main');
+    await expect(host.deliverNotification(manifest().id, 'wecom-main', request)).rejects.toThrow('NOTIFICATION_UNAVAILABLE');
+  });
+
+  it('returns a safe failed receipt for proactive delivery errors', async () => {
+    const registry = new PerceptionPluginRegistry();
+    registry.register({ plugin: plugin(manifest({ capabilities: ['outbound-notification'], permissions: ['notifications'] }),
+      { deliverNotification: async () => { throw new Error('secret provider response'); } }), approvedPermissions: ['notifications'] });
+    const host = new PerceptionPluginHost(registry, ports());
+    await host.start(manifest().id, 'wecom-main');
+    expect(await host.deliverNotification(manifest().id, 'wecom-main',
+      { id: 'hitl-1', recipientId: 'user-1', summary: '待验收', boardUrl: '/desktop' }))
+      .toEqual({ notificationId: 'hitl-1', connectorId: 'wecom-main', status: 'failed', safeCode: 'NOTIFICATION_DELIVERY_FAILED' });
+  });
   it('exposes only declared and approved ports and validates submitted event scope', async () => {
     const registry = new PerceptionPluginRegistry();
     let capturedPorts: readonly string[] = [];
