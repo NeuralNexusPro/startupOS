@@ -418,8 +418,8 @@ export async function createProjectFromCollaborationRun(definitionId: string, ru
     if (!entry.isDirectory()) continue;
     const project = await projectService.getProject(entry.name);
     if (project?.type === 'agent-collaboration'
-      && project.metadata?.collaborationDefinitionId === definitionId
-      && project.metadata?.collaborationRunId === runId) return project;
+      && project.metadata?.['collaborationDefinitionId'] === definitionId
+      && project.metadata?.['collaborationRunId'] === runId) return project;
   }
   return projectService.createProject({
     name: definition.name, description: definition.goal, domain: 'Agent 协作', type: 'agent-collaboration',

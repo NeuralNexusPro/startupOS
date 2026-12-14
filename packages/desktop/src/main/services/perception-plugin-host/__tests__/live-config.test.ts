@@ -30,6 +30,14 @@ beforeEach(() => {
 });
 afterEach(async () => { service.stop(); await vi.advanceTimersByTimeAsync(0); vi.useRealTimers(); fs.rmSync(directory, { recursive: true, force: true }); });
 describe('Live perception configuration', () => {
+  it('does not send proactive notifications through disabled or reply-only connectors', async () => {
+    const request = { id: 'hitl-1', recipientId: 'user-1', summary: '待验收', boardUrl: '/desktop' };
+    save('first', false);
+    await expect(service.deliverNotification('test', request)).rejects.toThrow('NOTIFICATION_UNAVAILABLE');
+    store.setEnabled('test', true);
+    const receipt = await service.deliverNotification('test', request);
+    expect(receipt).toMatchObject({ status: 'failed', safeCode: 'NOTIFICATION_UNSUPPORTED', attempt: 1 });
+  });
   it('starts a newly enabled connector within the next scan without an app restart', async () => {
     service.start(); save();
     await vi.advanceTimersByTimeAsync(5000);

@@ -21,6 +21,7 @@ import {
   PerceptionConnectorConfigStore,
   PerceptionEventStore,
   PerceptionPluginHost,
+  PluginNotificationDeliveryService,
   PerceptionPluginRegistry,
   PerceptionRouter,
   TriggerRuleStore,
@@ -28,6 +29,7 @@ import {
   type PluginCapabilityConnectionStatus,
   type PerceptionPluginWebhookRequest,
   type PerceptionPluginWebhookResult,
+  type PluginNotificationRequest,
   type PluginSchedulePort,
   type PerceptionDecisionPort,
 } from '@originos/core/modules/perception-runtime';
@@ -114,6 +116,7 @@ export function mergeProvisionedSettings(
 
 export class PerceptionPluginHostService {
   private readonly host: PerceptionPluginHost;
+  private readonly notifications: PluginNotificationDeliveryService;
   private readonly configs: PerceptionConnectorConfigStore;
   private readonly replies: PluginReplyDeliveryService;
   private timer: NodeJS.Timeout | null = null;
@@ -145,6 +148,7 @@ export class PerceptionPluginHostService {
         return authorizeConfiguredOfficeCapability(settings, actor, capability.effect);
       } },
     });
+    this.notifications = new PluginNotificationDeliveryService(this.host, dataRoot);
     this.registerProvisioningIpc();
     this.registerDecisionIpc();
   }
@@ -299,6 +303,12 @@ export class PerceptionPluginHostService {
     request: PerceptionPluginWebhookRequest
   ): Promise<PerceptionPluginWebhookResult> {
     return this.host.handleWebhook(pluginId, connectorId, request);
+  }
+  async deliverNotification(connectorId: string, request: PluginNotificationRequest) {
+    const config = this.configs.get(connectorId);
+    const pluginId = config && PLUGIN_IDS[config.source];
+    if (!config?.enabled || !pluginId) throw new Error('NOTIFICATION_UNAVAILABLE');
+    return this.notifications.dispatch(pluginId, connectorId, request);
   }
   private async reconcile(): Promise<void> {
     if (this.reconciling) return;
