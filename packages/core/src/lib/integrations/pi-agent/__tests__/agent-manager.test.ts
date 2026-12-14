@@ -4,6 +4,54 @@ import { AgentManager } from '../agent-manager';
 import type { OriginOSAgent } from '../core/agent';
 import { withChannelMessageSource } from '../channel-message-source';
 
+describe('AgentManager idle cleanup', () => {
+  it('keeps a running prompt and starts its idle clock when the prompt finishes', () => {
+    const manager = new AgentManager({ idleTimeoutMs: 30 * 60 * 1000 });
+    const entries = Reflect.get(manager, 'agents') as Map<string, unknown>;
+    const now = Date.now();
+    const destroy = vi.fn();
+    let busy = true;
+    let finishedAt = 0;
+    const agent = {
+      isBusy: () => busy,
+      getLastOperationFinishedAt: () => finishedAt,
+      destroy,
+    } as unknown as OriginOSAgent;
+    entries.set('long-task', {
+      agent, sessionId: 'long-task', projectId: 'project', createdAt: now - 31 * 60 * 1000,
+      lastAccessedAt: now - 31 * 60 * 1000, isWindowBound: false,
+    });
+
+    manager.cleanup();
+    expect(entries.has('long-task')).toBe(true);
+    expect(destroy).not.toHaveBeenCalled();
+
+    busy = false;
+    finishedAt = Date.now();
+    manager.cleanup();
+    expect(entries.has('long-task')).toBe(true);
+
+    finishedAt = Date.now() - 31 * 60 * 1000;
+    manager.cleanup();
+    expect(entries.has('long-task')).toBe(false);
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it('does not evict an active agent to satisfy the idle-agent count limit', () => {
+    const manager = new AgentManager({ maxIdleAgents: 0 });
+    const entries = Reflect.get(manager, 'agents') as Map<string, unknown>;
+    const destroy = vi.fn();
+    entries.set('active', {
+      agent: { isBusy: () => true, getLastOperationFinishedAt: () => 0, destroy },
+      sessionId: 'active', projectId: 'project', createdAt: Date.now(),
+      lastAccessedAt: Date.now(), isWindowBound: false,
+    });
+    manager.cleanup();
+    expect(entries.has('active')).toBe(true);
+    expect(destroy).not.toHaveBeenCalled();
+  });
+});
+
 describe('AgentManager cognitive sync', () => {
   it('records cached user and assistant messages separately on turn_end', async () => {
     const manager = new AgentManager();

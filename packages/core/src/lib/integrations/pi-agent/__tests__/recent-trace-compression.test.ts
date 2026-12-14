@@ -105,6 +105,27 @@ describe('compressRecentTrace', () => {
     expect(serialized.some((message) => message.includes('boundary result'))).toBe(true);
   });
 
+  it('keeps the latest real user request during a long autonomous tool loop', () => {
+    const messages: AgentMessage[] = [textMessage('user', '请分析 P-07 异常升温的原因')];
+    for (let index = 0; index < 16; index += 1) {
+      messages.push(textMessage('assistant', `tool-loop-${index}`));
+      messages.push(textMessage('toolResult', `result-${index}`));
+    }
+    messages.push(textMessage('user', '[Internal Task Runtime] continue canonical task'));
+    messages.push(textMessage('assistant', 'latest progress'));
+
+    const result = compressRecentTrace(messages, {
+      maxHistory: 10,
+      keepRecent: 4,
+      preserveTraceCount: 2,
+    });
+
+    expect(result.compressed).toBe(true);
+    expect(result.messages.some((message) =>
+      JSON.stringify(message.content).includes('请分析 P-07 异常升温的原因'),
+    )).toBe(true);
+  });
+
   it('drops incomplete and unowned tool protocol messages', () => {
     const messages: AgentMessage[] = Array.from({ length: 20 }, (_, index) =>
       textMessage('user', `old-${index}`),

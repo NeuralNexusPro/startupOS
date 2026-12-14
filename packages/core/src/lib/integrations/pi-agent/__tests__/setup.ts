@@ -45,8 +45,8 @@ vi.mock("@originos/pi-agent-adapter", () => ({
 		_listeners: Set<(event: any) => void>;
 
 		convertToLlm?: (messages: any[]) => any[];
-		transformContext?: (messages: any[]) => Promise<any[]>;
 		streamFn?: (model: any, context: any, options?: any) => any;
+		transformContext?: (messages: any[], signal?: AbortSignal) => Promise<any[]>;
 
 		prompt = vi.fn(async (message?: string) => {
 			if (!this.streamFn) return;

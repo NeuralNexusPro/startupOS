@@ -1,6 +1,6 @@
 {
   "name": "@originos/desktop",
-  "version": "0.5.3",
+  "version": "0.5.6",
   "private": true,
   "main": "dist-electron/desktop/src/main/main.js",
   "scripts": {

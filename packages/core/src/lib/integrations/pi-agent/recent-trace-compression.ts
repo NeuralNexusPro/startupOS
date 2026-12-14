@@ -31,6 +31,25 @@ function isUserMessage(message: TraceMessage): boolean {
   return String(message.role ?? '') === 'user';
 }
 
+function getMessageText(message: TraceMessage): string {
+  const content = (message as TraceMessage & { content?: unknown }).content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block): block is { type: 'text'; text: string } =>
+      typeof block === 'object' &&
+      block !== null &&
+      (block as { type?: unknown }).type === 'text' &&
+      typeof (block as { text?: unknown }).text === 'string',
+    )
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+}
+
+function isInternalControlMessage(message: TraceMessage): boolean {
+  return getMessageText(message).startsWith('[Internal ');
+}
+
 function getToolCallIds(message: TraceMessage): string[] {
   const content = (message as TraceMessage & { content?: unknown }).content;
   if (!isAssistantMessage(message) || !Array.isArray(content)) return [];
@@ -115,6 +134,24 @@ export function compressRecentTrace(
     }
   }
   [...recentIndexes].sort((a, b) => a - b).forEach((index) => preservedIndexes.add(index));
+
+  // Autonomous tool loops may contain dozens of assistant/tool turns without
+  // another human message. Keep the last real user request so compaction never
+  // turns the next model call into an orphaned execution trace.
+  const latestHumanUserIndex = messages.reduceRight<number>((match, message, index) => {
+    if (match >= 0 || !isUserMessage(message) || isInternalControlMessage(message)) {
+      return match;
+    }
+    return index;
+  }, -1);
+  const latestUserIndex = latestHumanUserIndex >= 0
+    ? latestHumanUserIndex
+    : messages.reduceRight<number>((match, message, index) =>
+      match >= 0 || !isUserMessage(message) ? match : index,
+    -1);
+  if (latestUserIndex >= 0) {
+    preservedIndexes.add(latestUserIndex);
+  }
 
   // Then preserve the most recent tool trace adjacent to those turns.
   const traceCandidateIndexes = messages

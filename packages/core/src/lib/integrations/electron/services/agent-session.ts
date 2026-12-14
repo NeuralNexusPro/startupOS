@@ -136,7 +136,7 @@ export async function deleteAgentSession(sessionId: string): Promise<IpcResponse
 
 // ── Session Destroy ───────────────────────────────────────────
 
-export async function destroyAgentSession(request: { sessionId?: string; projectId?: string }): Promise<IpcResponse<unknown>> {
+export async function destroyAgentSession(request: { sessionId?: string; projectId?: string; entryType?: string }): Promise<IpcResponse<unknown>> {
   if (isElectron()) {
     return getIpcRenderer().invoke<IpcResponse<unknown>>(
       IPC_CHANNELS.AGENT_SESSION_DESTROY,
@@ -150,6 +150,14 @@ export async function destroyAgentSession(request: { sessionId?: string; project
     body: JSON.stringify(request),
   });
   return readJsonResponse<IpcResponse<unknown>>(response);
+}
+
+/** Register the session actually shown by an assistant's native window. */
+export async function bindAgentWindowSession(request: { sessionId: string; projectId: string }): Promise<IpcResponse<unknown>> {
+  if (!isElectron()) {
+    return { success: true, timestamp: new Date().toISOString() };
+  }
+  return getIpcRenderer().invoke<IpcResponse<unknown>>(IPC_CHANNELS.AGENT_SESSION_BIND_WINDOW, request);
 }
 
 // ── Session Statistics ────────────────────────────────────────

@@ -92,6 +92,8 @@ export class OriginOSAgent {
 	private projectContext: ProjectContext;
 	private eventEmitter = new EventEmitter<AgentEvent>();
 	private isDestroyed = false;
+	private activeOperationCount = 0;
+	private lastOperationFinishedAt = 0;
 	private healthMonitor: HealthMonitor;
 	private config?: OriginOSAgentConfig;
 	private loggedStreamContent = "";
@@ -364,18 +366,32 @@ export class OriginOSAgent {
 			},
 			convertToLlm,
 			transformContext: async (messages) => {
-				const withSessionContext = injectSessionContext(messages, this.sessionContext);
+				// pi-agent 在一次 prompt 内部自行推进工具回合。仅在 OriginOSAgent.prompt()
+				// 的入口压缩历史，会让长工具链绕过压缩并持续扩大下游模型上下文。
+				// transformContext 会在每一次模型请求前运行，因此这里同时更新持久 state
+				// 和本次请求上下文，避免下一次外部 prompt 又恢复已裁剪的旧 trace。
+				const historyBeforeCompression = messages.length;
+				const compression = compressRecentTrace(messages);
+				const history = compression.messages as AgentMessage[];
+				if (compression.compressed) {
+					this.agent!.state.messages = history;
+					logInfo(
+						`[LLM] >>> Compressed internal trace: ${historyBeforeCompression} → ${history.length} | preservedTrace=${compression.preservedTraceCount}`,
+					);
+				}
+
+				const withSessionContext = injectSessionContext(history, this.sessionContext);
 				const updateEstimate = (turnRecall = '') => {
 					this.contextTokenEstimate = estimateAgentContextTokens({
 						stableSystem: this.agent?.state.systemPrompt ?? this.config?.systemPrompt,
 						sessionContext: this.sessionContext,
 						turnRecall,
-						history: messages,
+						history,
 					});
 				};
 				updateEstimate();
-				const lastUserIndex = messages.map((message) => message.role).lastIndexOf('user');
-				const lastUserMessage = messages[lastUserIndex];
+				const lastUserIndex = history.map((message) => message.role).lastIndexOf('user');
+				const lastUserMessage = history[lastUserIndex];
 				const query = getMessageText(lastUserMessage);
 				if (!query || !lastUserMessage || !this.turnContextProvider) return withSessionContext;
 				try {
@@ -1008,6 +1024,7 @@ export class OriginOSAgent {
 
 		const t0 = Date.now();
 		const completionPolicy = options.completionPolicy ?? "chat_guard";
+		this.activeOperationCount += 1;
 		try {
 			this.resetCompletionGuard(getPromptText(message));
 			const messages = Array.isArray(message) ? message : [message];
@@ -1056,6 +1073,8 @@ export class OriginOSAgent {
 			);
 			throw agentError;
 		} finally {
+			this.activeOperationCount -= 1;
+			this.lastOperationFinishedAt = Date.now();
 			this.activeCompletionPolicy = "chat_guard";
 		}
 	}
@@ -1077,6 +1096,7 @@ export class OriginOSAgent {
 		this.resetCompletionGuard(getMessageText(latestUserRequest));
 		const completionPolicy = options.completionPolicy ?? "chat_guard";
 		this.activeCompletionPolicy = completionPolicy;
+		this.activeOperationCount += 1;
 		try {
 			if (completionPolicy === "task_runtime") {
 				await this.agent.continue();
@@ -1089,8 +1109,18 @@ export class OriginOSAgent {
 			}
 			await this.runWithCompletionGuard(() => this.agent!.continue());
 		} finally {
+			this.activeOperationCount -= 1;
+			this.lastOperationFinishedAt = Date.now();
 			this.activeCompletionPolicy = "chat_guard";
 		}
+	}
+
+	isBusy(): boolean {
+		return this.activeOperationCount > 0;
+	}
+
+	getLastOperationFinishedAt(): number {
+		return this.lastOperationFinishedAt;
 	}
 
 	/**
