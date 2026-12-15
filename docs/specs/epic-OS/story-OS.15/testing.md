@@ -70,3 +70,4 @@
 - M1–M4：`pnpm --filter @originos/desktop test mac-update-location auto-updater` 三个文件 20/20 通过。覆盖拒绝覆盖、取消与锁交接失败、定时与手动入口、原生事件早于失败回执、正常 macOS、开发态及 Windows 安装顺序。
 - macOS 实机：原 0.5.3 从 DMG 转置启动时更新失败，切换到应用程序后可成功升级到 0.6.0。旧版两份真实 DMG 的应用目录访问返回 EPERM，所在卷根目录返回 EROFS。以上是故障复现与探测依据；新引导的移动、授权与跨进程交接使用测试替身，未实际替换用户应用。
 - 桌面 `tsc --noEmit`、Web lint（存量警告）、架构扫描（1065 文件、0 诊断）、51 组双目录自测、core 导出、OpenSpec 严格校验均通过。
+- macOS 本机实际路径复测：将已挂载的 0.4.9 和 0.5.3 两份 arm64 镜像及 /Applications 中的真实可执行文件路径分别传给新编译的 getMacUpdateBlockReason。正式模式两份镜像都返回中文恢复说明，应用程序副本放行，开发模式三者均放行。未在此检查中启动或替换上述副本。
