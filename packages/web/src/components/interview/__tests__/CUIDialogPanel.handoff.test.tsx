@@ -1,15 +1,17 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import type { ReactNode } from 'react';
 
 import { CUIDialogPanel } from '../CUIDialogPanel';
 
 vi.mock('@/components/ui/chat', () => ({
-  ChatMessageList: () => <div data-testid="message-list">访谈消息</div>,
+  ChatMessageList: ({ footerContent }: { footerContent?: ReactNode }) => <div><div data-testid="message-list">访谈消息</div>{footerContent}</div>,
 }));
 vi.mock('@/components/ui/chat-input-bar', () => ({
   ChatInputBar: () => <div data-testid="chat-input">输入区</div>,
 }));
-vi.mock('@/lib/hooks/use-file-upload', () => ({
+vi.mock('@/lib/hooks/use-file-upload', async () => ({
+  ...await vi.importActual<typeof import('@/lib/hooks/use-file-upload')>('@/lib/hooks/use-file-upload'),
   useFileUpload: () => vi.fn(),
 }));
 

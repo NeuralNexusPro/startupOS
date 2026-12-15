@@ -1,3 +1,4 @@
+import { CHAT_IMAGE_LIMITS, ChatImageError, assertChatVision, getChatModelCapability, prepareChatImages, readChatImages, type ChatImageReference, type ChatImageContent } from '../chat-images';
 /**
  * OriginOSAgent 主类——状态字段、initialize、事件路由与执行编排，completion 逻辑薄委托至 agent-completion.ts。
  */
@@ -89,6 +90,7 @@ export interface AgentExecutionOptions {
 export class OriginOSAgent {
 	private agent: Agent | null = null;
 	private sessionId: string;
+	private chatImageRoot?: string;
 	private projectContext: ProjectContext;
 	private eventEmitter = new EventEmitter<AgentEvent>();
 	private isDestroyed = false;
@@ -561,11 +563,15 @@ export class OriginOSAgent {
 			);
 			this.eventEmitter.emit({
 				...event,
-				messages: visibleMessages,
+				messages: visibleMessages.map(stripChatImageBytes),
 			});
 			return;
 		}
 
+		if ((event.type === 'message_start' || event.type === 'message_end' || event.type === 'turn_end') && event.message?.role === 'user') {
+			this.eventEmitter.emit({ ...event, message: stripChatImageBytes(event.message) });
+			return;
+		}
 		this.eventEmitter.emit(event);
 	}
 
@@ -972,9 +978,21 @@ export class OriginOSAgent {
 	/**
 	 * 发送消息给 Agent
 	 */
+	setChatImageRoot(root: string | undefined): void { this.chatImageRoot = root; }
+
+	getChatModelCapability() {
+		if (!this.agent) throw new Error("Agent 未初始化");
+		return getChatModelCapability(this.agent.state.model);
+	}
+
+	async prepareChatImages(images: unknown): Promise<ChatImageReference[]> {
+		if (!this.agent) throw new Error("Agent 未初始化");
+		return prepareChatImages(this.chatImageRoot ?? this.projectContext.currentPath, this.agent.state.model, images);
+	}
+
 	async prompt(
 		message: string | AgentMessage | AgentMessage[],
-		images?: Array<{ type: "image"; data: string; mimeType: string }>,
+		images?: Array<ChatImageContent | ChatImageReference>,
 		options: AgentExecutionOptions = {},
 	): Promise<void> {
 		if (!this.agent) {
@@ -982,6 +1000,60 @@ export class OriginOSAgent {
 		}
 		if (this.isDestroyed) {
 			throw new Error("Agent 已销毁");
+		}
+
+		let imageContent: ChatImageContent[] | undefined;
+		let imageCount = 0;
+		let imageBytes = 0;
+		if (images?.length) {
+			assertChatVision(this.agent.state.model);
+			const refs = images.filter((item): item is ChatImageReference => 'path' in item);
+			imageContent = refs.length ? await readChatImages(this.chatImageRoot ?? this.projectContext.currentPath, refs) : images as ChatImageContent[];
+			imageCount = imageContent.length;
+			imageBytes = imageContent.reduce((sum, image) => sum + Buffer.byteLength(image.data, "base64"), 0);
+			if (imageCount > CHAT_IMAGE_LIMITS.maxCount || imageBytes > CHAT_IMAGE_LIMITS.maxTotalBytes
+				|| imageContent.some(image => Buffer.byteLength(image.data, 'base64') > CHAT_IMAGE_LIMITS.maxBytes)) {
+				throw new ChatImageError('IMAGE_LIMIT_EXCEEDED', '图片限制为单张 10 MiB、最多 10 张、总计 20 MiB');
+			}
+			this.agent.state.model.input = ["text", "image"];
+			if (refs.length) {
+				if (typeof message === 'string') {
+					message = { role: 'user', content: [{ type: 'text', text: message }, ...imageContent], timestamp: Date.now(), metadata: { images: refs } } as AgentMessage;
+				} else {
+					const messages = Array.isArray(message) ? [...message] : [message];
+					const index = messages.map(item => item.role).lastIndexOf('user');
+					const user = messages[index];
+					if (!user || user.role !== 'user') throw new Error('图片必须附属于用户消息');
+					messages[index] = { ...user, content: [...(typeof user.content === 'string' ? [{ type: 'text' as const, text: user.content }] : user.content), ...imageContent], metadata: { images: refs } } as AgentMessage;
+					message = messages;
+				}
+				imageContent = undefined;
+			}
+		}
+		// Rehydrate the most recent references within the same per-request image budget.
+		const supportsVision = getChatModelCapability(this.agent.state.model).supportsVision;
+		const historicalImages: Array<AgentMessage & { role: 'user'; metadata: { images: ChatImageReference[] } }> = [];
+		for (const historical of this.agent.state.messages) {
+			const stored = historical as AgentMessage & { metadata?: { images?: ChatImageReference[] } };
+			if (stored.role !== 'user' || !stored.metadata?.images?.length) continue;
+			stored.content = typeof stored.content === 'string' ? stored.content : stored.content.filter(b => b.type === 'text').map(b => b.type === 'text' ? b.text : '').join('');
+			historicalImages.push(stored as typeof historicalImages[number]);
+		}
+		if (supportsVision) for (const stored of historicalImages.reverse()) {
+			if (imageBytes >= CHAT_IMAGE_LIMITS.maxTotalBytes || imageCount + stored.metadata.images.length > CHAT_IMAGE_LIMITS.maxCount) continue;
+			let restored: ChatImageContent[];
+			try { restored = await readChatImages(this.chatImageRoot ?? this.projectContext.currentPath, stored.metadata.images); }
+			catch (error) {
+				// Deleted or changed historical uploads must not block a later text-only turn.
+				if (error instanceof ChatImageError) continue;
+				throw error;
+			}
+			const size = restored.reduce((sum, image) => sum + Buffer.byteLength(image.data, 'base64'), 0);
+			if (imageBytes + size > CHAT_IMAGE_LIMITS.maxTotalBytes) continue;
+			stored.content = [{ type: 'text', text: String(stored.content) }, ...restored];
+			imageCount += restored.length;
+			imageBytes += size;
+			this.agent.state.model.input = ["text", "image"];
 		}
 
 		const historyBeforeCompression = this.agent.state.messages.length;
@@ -1044,15 +1116,15 @@ export class OriginOSAgent {
 			}
 			this.activeCompletionPolicy = completionPolicy;
 			if (completionPolicy === "task_runtime") {
-				await this.agent.prompt(message as string, images);
+				await this.agent.prompt(message as string, imageContent);
 				this.throwIfModelStreamFailed();
 			} else if (this.isEmptyStopRecoveryEnabled()) {
 				await this.runWithEmptyStopRecovery(
-					() => this.agent!.prompt(message as string, images),
+					() => this.agent!.prompt(message as string, imageContent),
 				);
 			} else {
 				await this.runWithCompletionGuard(
-					() => this.agent!.prompt(message as string, images),
+					() => this.agent!.prompt(message as string, imageContent),
 				);
 			}
 			const elapsed = Date.now() - t0;
@@ -1329,6 +1401,7 @@ export class OriginOSAgent {
 			model: {
 				provider: this.agent.state.model.provider || "unknown",
 				id: this.agent.state.model.id || "unknown",
+				supportsVision: this.getChatModelCapability().supportsVision,
 			},
 			createdAt: Date.now(),
 			updatedAt: Date.now(),
@@ -1345,7 +1418,7 @@ export class OriginOSAgent {
 				typeof message !== "object" ||
 				message === null ||
 				!this.hiddenMessages.has(message),
-		);
+		).map(stripChatImageBytes);
 	}
 
 	/**
@@ -1385,3 +1458,8 @@ export type {
 	CreateOriginOSAgentParams,
 	SessionData,
 } from "./agent-factory";
+
+function stripChatImageBytes(message: AgentMessage): AgentMessage {
+  if (message.role !== 'user' || !Array.isArray(message.content)) return message;
+  return { ...message, content: message.content.filter(block => block.type !== 'image') };
+}

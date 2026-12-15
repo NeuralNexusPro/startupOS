@@ -1,0 +1,42 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { SettingsDialog } from '../SettingsDialog';
+import { useSettingsStore } from '@/store/settingsStore';
+import { getUserConfig, setUserConfig } from '@originos/core/lib/integrations/electron/services/misc';
+vi.mock('@originos/core/lib/integrations/electron/services/misc', () => ({ getUserConfig: vi.fn(), setUserConfig: vi.fn() }));
+vi.mock('@originos/core/lib/integrations/electron/services/auto-update', () => ({ getUpdateStatus: async () => ({ success: false }), subscribeToUpdateEvents: () => () => {}, checkForUpdates: vi.fn(), downloadUpdate: vi.fn(), installUpdate: vi.fn() }));
+vi.mock('../JevProviderSection', async () => { const { forwardRef } = await import('react'); return { JevProviderSection: forwardRef(() => null) }; });
+beforeEach(() => {
+  vi.mocked(getUserConfig).mockResolvedValue({ success: true, data: {}, timestamp: '' });
+  vi.mocked(setUserConfig).mockResolvedValue({ success: true, timestamp: '' });
+  const current = useSettingsStore.getState().llm;
+  useSettingsStore.setState({ llm: { ...current, provider: 'anthropic', anthropic: { ...current.anthropic, model: 'claude', enabled: true, supportsVision: false } } });
+});
+it('resets vision when Model changes, persists explicit re-enabling, and preserves contrast classes', async () => {
+  const close = vi.fn();
+  render(<SettingsDialog open onClose={close} />);
+  await waitFor(() => expect(getUserConfig).toHaveBeenCalled());
+  const toggle = screen.getByRole('checkbox', { name: '支持图片识别' });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle); expect(toggle).toBeChecked();
+  const model = screen.getByPlaceholderText('claude-sonnet-4-6');
+  expect(model).toHaveClass('text-foreground');
+  fireEvent.change(model, { target: { value: 'new-model' } });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  expect(setUserConfig).toHaveBeenCalledWith(expect.objectContaining({ llm: expect.objectContaining({ model: 'new-model', supportsVision: true }), llmProviders: expect.objectContaining({ anthropic: expect.objectContaining({ supportsVision: true }) }) }));
+  expect(useSettingsStore.getState().llm.anthropic.supportsVision).toBe(true);
+});
+it('keeps settings open when persistence fails', async () => {
+  const close = vi.fn();
+  vi.mocked(setUserConfig).mockResolvedValue({ success: false, timestamp: '', error: { code: 'WRITE_FAILED', message: '无法保存设置' } });
+  render(<SettingsDialog open onClose={close} />);
+  await waitFor(() => expect(getUserConfig).toHaveBeenCalled());
+  fireEvent.click(screen.getByRole('checkbox', { name: '支持图片识别' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  expect(await screen.findByText('无法保存设置')).toBeInTheDocument();
+  expect(close).not.toHaveBeenCalled();
+  expect(useSettingsStore.getState().llm.anthropic.supportsVision).toBe(false);
+});

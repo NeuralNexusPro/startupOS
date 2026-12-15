@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '@originos/core/types/chat-image';
 import type { IpcMainInvokeEvent } from 'electron';
 import { ipcMain } from 'electron';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
@@ -256,6 +257,7 @@ export class AgentTaskRuntimeIpcController {
     session: AgentSession,
     sender: TaskEventSender | undefined,
     content: string,
+    images?: ChatImageReference[],
   ): Promise<{ handled: boolean; snapshot?: AgentTaskRuntimeSnapshotV1 }> {
     this.rememberSession(session, sender);
     if (
@@ -277,7 +279,7 @@ export class AgentTaskRuntimeIpcController {
       }
       return {
         handled: true,
-        snapshot: await runtime.submitUserReply(content),
+        snapshot: await runtime.submitUserReply(content, images),
       };
     });
   }
@@ -392,6 +394,7 @@ export async function routeAgentSessionUserMessage(options: {
   session: AgentSession;
   sender?: TaskEventSender;
   content: string;
+  images?: ChatImageReference[];
   promptChat(): Promise<void>;
 }): Promise<AgentTaskUserMessageRouteResult> {
   return routeTaskAwareChannelMessage({
@@ -400,6 +403,7 @@ export async function routeAgentSessionUserMessage(options: {
       options.session,
       options.sender,
       content,
+      options.images,
     ),
     promptChat: options.promptChat,
   });

@@ -4,6 +4,8 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference, ChatModelCapability } from '../../../../types/chat-image';
+
 import { useEffect, useCallback, useMemo, useState, useRef } from "react";
 import type { ProjectContext } from "../types";
 import {
@@ -18,7 +20,6 @@ import {
 	type RestoreAgentSessionRequest,
 	type RestoreAgentSessionResult,
 } from "../session-restore";
-import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../types/agent";
 import type { ClientAgentEvent, ClientHookMessage, UseClientPiAgentState } from "./types";
 import { initializeSession } from "./api";
 import { runSendMessage } from "./message-send";
@@ -59,6 +60,8 @@ export function usePiAgent(): UseClientPiAgentState {
 	const [isRestoring, setIsRestoring] = useState(false);
 	const [artifactVersion, setArtifactVersion] = useState(0);
 	const [sessionId, setSessionId] = useState<string | null>(null);
+	const [modelCapability, setModelCapability] = useState<ChatModelCapability>();
+	const [workingDirectory, setWorkingDirectory] = useState<string>();
 	const [projectContext, setProjectContext] = useState<ProjectContext | null>(null);
 	const [restoredSession, setRestoredSession] = useState<RestoreAgentSessionResult | null>(null);
 	const [activeTools, setActiveTools] = useState<Array<{ toolName: string; startTime: number }>>([]);
@@ -178,6 +181,8 @@ export function usePiAgent(): UseClientPiAgentState {
 				setSessionId(initializedSession.sessionId);
 				sessionIdRef.current = initializedSession.sessionId;
 				setProjectContext(initializedSession.projectContext);
+				setModelCapability(initializedSession.modelCapability);
+				setWorkingDirectory(initializedSession.workingDirectory);
 				projectContextRef.current = initializedSession.projectContext;
 				setRestoredSession(null);
 				setIsInitialized(true);
@@ -246,6 +251,8 @@ export function usePiAgent(): UseClientPiAgentState {
 				isInitializedRef.current = true;
 				setSessionId(snapshot.sessionId);
 				setProjectContext(snapshot.projectContext);
+				setModelCapability(snapshot.modelCapability);
+				setWorkingDirectory(snapshot.workingDirectory);
 				setMessages(snapshot.messages);
 				setRestoredSession(snapshot);
 				setIsInitialized(true);
@@ -276,7 +283,7 @@ export function usePiAgent(): UseClientPiAgentState {
 
 	// 发送消息
 	const sendMessage = useCallback(
-		(message: string) => {
+		(message: string, images?: ChatImageReference[]) => {
 			return runSendMessage({
 				sessionIdRef,
 				projectContextRef,
@@ -287,14 +294,14 @@ export function usePiAgent(): UseClientPiAgentState {
 				setIsRunning,
 				setIsThinking,
 				emitEvent,
-			}, message);
+			}, message, images);
 		},
 		[emitEvent]
 	);
 
 	// 发送消息 (流式响应)
 	const sendMessageStream = useCallback(
-		(message: string) => {
+		(message: string, images?: ChatImageReference[]) => {
 			return runSendMessageStream({
 				sessionIdRef,
 				projectContextRef,
@@ -312,7 +319,7 @@ export function usePiAgent(): UseClientPiAgentState {
 				setProgressMessage,
 				setActiveTools,
 				setArtifactVersion,
-			}, message);
+			}, message, images);
 		},
 		[emitEvent]
 	);
@@ -447,6 +454,8 @@ export function usePiAgent(): UseClientPiAgentState {
 			isRestoring,
 			sessionId,
 			projectContext,
+			modelCapability,
+			workingDirectory,
 			restoredSession,
 		uiState,
 		messages,

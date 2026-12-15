@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../../types/chat-image';
 import { getIpcRenderer, isElectron } from '../env';
 import { IPC_CHANNELS, type IpcResponse } from '../ipc-protocol';
 import type { AgentSession } from '../../../../types/agent';
@@ -26,7 +27,7 @@ async function readJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message =
       payload && typeof payload === 'object' && 'error' in payload
-        ? JSON.stringify((payload as { error: unknown }).error)
+        ? (payload as { error?: { message?: string } }).error?.message || response.statusText
         : response.statusText;
     throw new Error(message);
   }
@@ -120,15 +121,16 @@ export async function updateAgentSession(sessionId: string, updates: Record<stri
 
 // ── Session Delete ────────────────────────────────────────────
 
-export async function deleteAgentSession(sessionId: string): Promise<IpcResponse<unknown>> {
+export async function deleteAgentSession(sessionId: string, projectId?: string): Promise<IpcResponse<unknown>> {
   if (isElectron()) {
     return getIpcRenderer().invoke<IpcResponse<unknown>>(
       IPC_CHANNELS.AGENT_SESSION_DELETE,
-      { sessionId }
+      { sessionId, projectId }
     );
   }
 
-  const response = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, {
+  const params = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+  const response = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}${params}`, {
     method: 'DELETE',
   });
   return readJsonResponse<IpcResponse<unknown>>(response);
@@ -211,6 +213,7 @@ export async function consolidateMemory(entryType: string, entryId: string): Pro
 export async function sendAgentMessage(request: {
   sessionId: string;
   content: string;
+  images?: ChatImageReference[];
   role?: string;
   projectId?: string;
   entryType?: RestoreAgentEntryType;
@@ -228,6 +231,7 @@ export async function sendAgentMessage(request: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       content: request.content,
+      images: request.images,
       role: request.role,
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.entryType ? { entryType: request.entryType } : {}),
@@ -242,6 +246,7 @@ export async function sendAgentMessage(request: {
 export async function sendAgentMessageStream(request: {
   sessionId: string;
   content: string;
+  images?: ChatImageReference[];
   role?: string;
   projectId?: string;
   entryType?: RestoreAgentEntryType;
@@ -260,6 +265,7 @@ export async function sendAgentMessageStream(request: {
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify({
       content: request.content,
+      images: request.images,
       role: request.role,
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.entryType ? { entryType: request.entryType } : {}),

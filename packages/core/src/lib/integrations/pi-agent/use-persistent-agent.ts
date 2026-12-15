@@ -5,6 +5,7 @@
  * 不依赖 systemPrompt 传入，Agent 自主理解能力
  */
 'use client';
+import type { ChatImageReference, ChatModelCapability } from '../../../types/chat-image';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
@@ -18,11 +19,13 @@ import { appendStreamDelta, reconcileFinalStreamContent } from './stream-dedupe'
 import { StreamRenderScheduler } from './stream-render-scheduler';
 import type { AgentContextTokenEstimate, AgentTokenUsage } from '../../../types/agent';
 import { normalizeAgentTokenUsage } from './token-usage';
+import { mapSessionDisplayMessages } from './session-restore';
 
 export interface AgentMessage {
   id?: string;
   role: 'user' | 'assistant';
   content: string;
+  images?: ChatImageReference[];
   timestamp: number;
   isStreaming?: boolean;
   usage?: AgentTokenUsage;
@@ -39,12 +42,13 @@ export interface ToolExecution {
 }
 
 export interface UsePersistentAgentState {
+  modelCapability?: ChatModelCapability;
   isReady: boolean;       // Agent 已启动并就绪
   isThinking: boolean;    // Agent 正在处理
   messages: AgentMessage[];
   toolExecutions: ToolExecution[];  // 当前工具执行帧
   artifactVersion: number;  // 业务模型文件变更计数
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (content: string, images?: ChatImageReference[]) => Promise<void>;
   triggerGreeting: () => Promise<void>;  // 触发 Agent 自动生成问候语（无用户消息）
   abort: () => void;
 }
@@ -79,6 +83,11 @@ function acquireProjectAgentMount(projectId: string): { lease: symbol; state: Pr
 }
 
 export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): UsePersistentAgentState {
+  const projectIdentity = useRef({ id: projectId, generation: 0 });
+  if (projectIdentity.current.id !== projectId) {
+    projectIdentity.current = { id: projectId, generation: projectIdentity.current.generation + 1 };
+  }
+  const [modelCapability, setModelCapability] = useState<ChatModelCapability>();
   const [isReady, setIsReady] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
@@ -90,7 +99,7 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
   // of truth so a second submit cannot race an in-flight prompt.
   // pendingMessagesRef 承载串行发送队列；displayUserMessage=false 的条目
   // （如 triggerGreeting 的系统触发）不渲染用户气泡。
-  const pendingMessagesRef = useRef<Array<{ content: string; displayUserMessage: boolean }>>([]);
+  const pendingMessagesRef = useRef<Array<{ content: string; images?: ChatImageReference[]; displayUserMessage: boolean; resolve?: () => void; reject?: (error: unknown) => void }>>([]);
   const greetingResolveRef = useRef<(() => void) | null>(null);
   const isSendingRef = useRef(false);
   const streamSchedulersRef = useRef(new Map<string, {
@@ -148,6 +157,11 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
 
   // 启动 Agent（仅执行一次）
   useEffect(() => {
+    setIsReady(false);
+    setIsThinking(false);
+    setModelCapability(undefined);
+    setMessages([]);
+    setToolExecutions([]);
     const streamSchedulers = streamSchedulersRef.current;
     const { lease, state: mountState } = acquireProjectAgentMount(projectId);
     let active = true;
@@ -175,13 +189,16 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
     void mountState.startPromise.then((res) => {
         if (!active) return;
         if (res.success) {
-          const restoredMessages = res.data?.messages
-            ?.filter((message): message is typeof message & { role: 'user' | 'assistant' } => message.role === 'user' || message.role === 'assistant')
+          const status = res.data?.status as { modelCapability?: ChatModelCapability } | undefined;
+          setModelCapability(status?.modelCapability);
+          const restoredMessages = mapSessionDisplayMessages(res.data?.messages ?? [])
+            .filter((message): message is typeof message & { role: 'user' | 'assistant' } => message.role === 'user' || message.role === 'assistant')
             .map((message) => ({
               id: message.id,
               role: message.role,
               content: message.content,
-              timestamp: message.timestamp,
+              images: message.images,
+              timestamp: message.timestamp ?? Date.now(),
               usage: message.usage,
               contextTokenEstimate: message.contextTokenEstimate,
             })) ?? [];
@@ -200,6 +217,10 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
 
     return () => {
       active = false;
+      for (const pending of pendingMessagesRef.current.splice(0)) pending.reject?.(new Error('会话已切换'));
+      greetingResolveRef.current?.();
+      greetingResolveRef.current = null;
+      isSendingRef.current = false;
       for (const state of streamSchedulers.values()) {
         state.scheduler.cancel();
       }
@@ -269,6 +290,8 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
   }, [finalizeStream, getStreamState]);
 
   const runSendQueue = useCallback(async () => {
+    const identity = projectIdentity.current;
+    const isCurrent = () => projectIdentity.current === identity;
     try {
       let next = pendingMessagesRef.current.shift();
       while (next !== undefined) {
@@ -280,10 +303,14 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
           }
         }
 
+        if (!isCurrent()) { next.reject?.(new Error('会话已切换')); return; }
+        const userMessageId = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         if (next.displayUserMessage) {
           const userMsg: AgentMessage = {
+            id: userMessageId,
             role: 'user',
             content: next.content,
+            images: next.images,
             timestamp: Date.now(),
           };
           setMessages(prev => [...prev, userMsg]);
@@ -303,16 +330,20 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
         abortRef.current = new AbortController();
         const isGreeting = !next.displayUserMessage;
 
+        let streamError: Error | undefined;
         try {
           const res = await sendProjectAgentMessage({
             projectId,
             content: next.content,
+            images: next.images,
             sessionId: `session-${projectId}`,
             llmConfig,
           }, {
-            onEvent: (event) => processStreamEvent(event, assistantId),
+            onEvent: (event) => { if (isCurrent()) processStreamEvent(event, assistantId); },
             onDone: () => {
+              if (!isCurrent()) return;
               void finalizeStream(assistantId).then(() => {
+                if (!isCurrent()) return;
                 setMessages(prev => prev.map(m =>
                   m.id === assistantId && m.isStreaming
                     ? { ...m, isStreaming: false }
@@ -327,6 +358,8 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
               });
             },
             onError: (error) => {
+              streamError = error;
+              if (!isCurrent()) return;
               cancelStream(assistantId);
               setMessages(prev => prev.map(m =>
                 m.id === assistantId
@@ -342,6 +375,7 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
             },
           });
 
+          if (!isCurrent()) { next.reject?.(new Error('会话已切换')); return; }
           if (!res.success) {
             cancelStream(assistantId);
             setMessages(prev => prev.map(m =>
@@ -351,8 +385,14 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
             ));
             setIsThinking(false);
             abortRef.current = null;
+            throw new Error(res.error?.message || '发送失败');
           }
+          if (streamError) throw streamError;
+          next.resolve?.();
         } catch (e: unknown) {
+          next.reject?.(e);
+          if (!isCurrent()) return;
+          setMessages(prev => prev.filter(message => message.id !== userMessageId));
           cancelStream(assistantId);
           if (e instanceof Error && e.name !== 'AbortError') {
             console.error('[usePersistentAgent] Error sending message:', e);
@@ -365,7 +405,7 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
           setIsThinking(false);
           abortRef.current = null;
         } finally {
-          if (isGreeting) {
+          if (isGreeting && isCurrent()) {
             greetingResolveRef.current?.();
             greetingResolveRef.current = null;
           }
@@ -374,17 +414,20 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
         next = pendingMessagesRef.current.shift();
       }
     } finally {
-      isSendingRef.current = false;
+      if (isCurrent()) isSendingRef.current = false;
     }
   }, [projectId, llmConfig, processStreamEvent, finalizeStream, cancelStream]);
 
-  const sendMessage = useCallback(async (content: string) => {
-    if (!isReady) return;
-
-    pendingMessagesRef.current.push({ content, displayUserMessage: true });
-    if (isSendingRef.current) return;
-    isSendingRef.current = true;
-    await runSendQueue();
+  const sendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
+    if (!isReady) throw new Error('Agent 尚未就绪');
+    const accepted = new Promise<void>((resolve, reject) => {
+      pendingMessagesRef.current.push({ content, images, displayUserMessage: true, resolve, reject });
+    });
+    if (!isSendingRef.current) {
+      isSendingRef.current = true;
+      void runSendQueue();
+    }
+    await accepted;
   }, [isReady, runSendQueue]);
 
   const triggerGreeting = useCallback(async () => {
@@ -434,5 +477,5 @@ export function usePersistentAgent(projectId: string, llmConfig?: LlmConfig): Us
     abortingRef.current = false;
   }, [projectId]);
 
-  return { isReady, isThinking, messages, toolExecutions, artifactVersion, sendMessage, triggerGreeting, abort };
+  return { modelCapability, isReady, isThinking, messages, toolExecutions, artifactVersion, sendMessage, triggerGreeting, abort };
 }

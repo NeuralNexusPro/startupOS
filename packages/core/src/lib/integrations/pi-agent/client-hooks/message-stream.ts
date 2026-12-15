@@ -4,19 +4,19 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference } from '../../../../types/chat-image';
+
 import type { Dispatch, SetStateAction } from "react";
 import {
 	getAgentSession,
 	sendAgentMessageStream,
 	subscribeAgentEvents,
-	abortAgentSession,
 } from "../../electron/services/agent-session";
 import { isElectron } from "../../electron/env";
 import { appendStreamDelta, reconcileFinalStreamContent } from "../stream-dedupe";
 import { StreamRenderScheduler } from "../stream-render-scheduler";
-import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../types/agent";
+import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 import { normalizeAgentTokenUsage } from "../token-usage";
-import type { ClientAgentEvent, ClientHookMessage } from "./types";
 import { API_BASE, parseSSE } from "./api";
 import type { SendMessageDeps } from "./message-send";
 
@@ -36,7 +36,7 @@ export interface SendMessageStreamDeps extends SendMessageDeps {
 /**
  * 流式发送流程主体（原 sendMessageStream useCallback 函数体外移）
  */
-export async function runSendMessageStream(deps: SendMessageStreamDeps, message: string): Promise<void> {
+export async function runSendMessageStream(deps: SendMessageStreamDeps, message: string, images?: ChatImageReference[]): Promise<void> {
 		const {
 			sessionIdRef,
 			projectContextRef,
@@ -61,6 +61,15 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 		if (restoreTargetRef.current) {
 			throw new Error("会话正在恢复，请稍后再发送消息。");
 		}
+
+    if (images?.length && projectContextRef.current?.entryType && projectContextRef.current.entryId) {
+      const context = projectContextRef.current;
+      const currentId = sessionIdRef.current;
+      const snapshot = await getAgentSession({ sessionId: currentId, projectId: context.projectId,
+        entryType: context.entryType!, entryId: context.entryId! });
+      if (sessionIdRef.current !== currentId || restoreTargetRef.current) throw new Error('会话已切换，请重试');
+      if (snapshot.data?.modelCapability?.supportsVision === false) throw new Error('当前模型不支持图片识别');
+    }
 
 		const streamSessionId = sessionIdRef.current;
 		const streamProjectContext = projectContextRef.current;
@@ -91,6 +100,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 			id: userMessageId,
 			role: "user" as const,
 			content: message,
+			images,
 			timestamp: Date.now(),
 		}]);
 
@@ -319,6 +329,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				const response = await sendAgentMessageStream({
 					sessionId: streamSessionId,
 					content: message,
+				images,
 					role: "user",
 					projectId: streamProjectContext?.projectId,
 					entryType: streamProjectContext?.entryType,
@@ -334,7 +345,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 					throw new Error(response.error?.message || 'Failed to start stream');
 				}
 			} catch (err) {
-				if (!isActiveStream()) return;
+				if (!isActiveStream()) throw err;
 				cancelRenderSchedulers();
 				const msg = err instanceof Error ? err.message : "发送消息失败";
 				setErrorMessage(msg);
@@ -348,6 +359,8 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				if (activeStreamIdRef.current === streamId) {
 					activeStreamIdRef.current = null;
 				}
+				setMessages(prev => prev.filter(item => item.id !== userMessageId));
+				throw err;
 			}
 			return;
 		}
@@ -364,6 +377,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				body: JSON.stringify({
 					role: "user",
 					content: message,
+				images,
 					projectId: streamProjectContext?.projectId,
 					entryType: streamProjectContext?.entryType,
 					entryId: streamProjectContext?.entryId,
@@ -378,7 +392,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				const code = payload?.error?.code;
 				const detail = payload?.error?.message;
 				throw new Error(
-					[code, detail].filter(Boolean).join(": ")
+					code === "VISION_NOT_SUPPORTED" ? "当前模型不支持图片识别" : detail
 						|| `Failed to send message: ${response.statusText}`,
 				);
 			}
@@ -428,8 +442,8 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 								scheduleUpdate();
 							}
 						} else if (event.type === "assistant_message") {
-							const nestedData = (event.data as any) as {
-								content?: string | any[];
+							const nestedData = event.data as {
+								content?: string | Array<{ type?: string; text?: string }>;
 								isStreaming?: boolean;
 							};
 							let content = '';
@@ -437,7 +451,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 								content = nestedData.content;
 							} else if (Array.isArray(nestedData.content)) {
 								const textBlock = nestedData.content.find(
-									(c: any) => c && c.type === 'text' && typeof c.text === 'string'
+									(block) => block && block.type === 'text' && typeof block.text === 'string'
 								);
 								if (textBlock?.text) content = textBlock.text;
 							}
@@ -510,7 +524,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 							receivedAssistantContent = appendStreamDelta(receivedAssistantContent, nestedData.delta);
 						}
 					} else if (event.type === "assistant_message") {
-						const nestedData = (event.data as any) as { content?: string | any[] };
+						const nestedData = event.data as { content?: unknown };
 						if (typeof nestedData.content === 'string') {
 							receivedAssistantContent = reconcileFinalStreamContent(
 								receivedAssistantContent,
@@ -559,6 +573,8 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				));
 				emitEvent({ type: "agent_error", error: { message: msg } });
 			}
+			if (sessionIdRef.current === streamSessionId) setMessages(prev => prev.filter(item => item.id !== userMessageId));
+			throw err;
 		} finally {
 			cancelRenderSchedulers();
 			if (activeStreamIdRef.current === streamId) {

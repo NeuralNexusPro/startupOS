@@ -1,3 +1,4 @@
+import { persistCollaborationRunImages } from './chat-images';
 import { stopProtocolObserver } from "../engine/protocol-observer";
 /**
  * Facade — DAG 启动 + abort
@@ -162,6 +163,7 @@ export async function startDag(
     return { status: 'design_gap', result: { gaps: bound.gaps } };
   }
 
+  await persistCollaborationRunImages(session, bound.receipt.runId);
   await persistFormalBinding(session, bound.receipt);
   await appendAndEmit(store, {
     id: `formal-binding-${Date.now()}`,
@@ -371,6 +373,8 @@ export async function synchronizeFormalRunSnapshot(
   if (terminal || stalled) {
     const pendingMessages = takeSessionMessages(sessionId);
     if (pendingMessages.length > 0) {
+      session.inputImages = session.pendingInputImages ?? [];
+      session.pendingInputImages = [];
       updateFormalObjective(
         session,
         buildContinuationGoal(session.globalGoal, pendingMessages),

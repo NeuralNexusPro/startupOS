@@ -69,7 +69,7 @@ export async function GET(
     return NextResponse.json<ApiResponse>(
       {
         success: true,
-        data: session,
+        data: { ...session, modelCapability: agentManager.getAgent(sessionId)?.getChatModelCapability() },
         timestamp: new Date().toISOString(),
       },
     );
@@ -161,13 +161,14 @@ export async function PUT(
  * DELETE /api/agent/sessions/{sessionId}
  */
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ sessionId: string }> },
 ) {
   try {
     const { sessionId } = await params;
+    const projectId = request.nextUrl.searchParams.get('projectId') ?? undefined;
 
-    const deleted = await agentSessionService.deleteSession(sessionId);
+    const deleted = await agentSessionService.deleteSession(sessionId, projectId);
 
     if (!deleted) {
       return NextResponse.json<ApiResponse<unknown>>(

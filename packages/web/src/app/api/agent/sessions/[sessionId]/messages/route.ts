@@ -1,3 +1,4 @@
+import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
 /**
  * API Route: Add Message to Session (with LLM Processing)
  * POST /api/agent/sessions/{sessionId}/messages
@@ -59,7 +60,7 @@ export async function POST(
     const projectId = body.projectId;
 
     // Validate required fields
-    if (!body.content) {
+    if (!hasChatMessage(body.content, body.images)) {
       return NextResponse.json<ApiResponse<unknown>>(
         {
           success: false,
@@ -114,12 +115,14 @@ export async function POST(
     // Runtime 必须先恢复持久化历史，再提交当前新消息，避免新消息被重复注入。
     const agent = await agentManager.getOrRestoreAgentRuntime(session);
 
+    const images = await agent.prepareChatImages(body.images);
+
     // Add user message to session
     session = await agentSessionService.addMessage(sessionId, {
       role: body.role || 'user',
       content: body.content,
       toolResults: body.toolResults,
-      metadata: body.metadata,
+      metadata: { ...body.metadata, images: images.length ? images : undefined },
     }, projectId);
 
     if (!session) {
@@ -145,7 +148,7 @@ export async function POST(
 
     if (wantsStreaming) {
       // Return SSE stream
-      const stream = createEventStream(agent, body.content, userMessage, sessionId, projectId);
+      const stream = createEventStream(agent, body.content, userMessage, sessionId, projectId, images);
 
       return new Response(stream, {
         headers: {
@@ -218,7 +221,7 @@ export async function POST(
 
       // Send prompt to LLM
       try {
-        await agent.prompt(body.content);
+        await agent.prompt(body.content, images);
       } catch (promptError) {
         console.error('[Messages API] Prompt error:', promptError);
         hasError = true;
@@ -305,12 +308,12 @@ export async function POST(
       {
         success: false,
         error: {
-          code: 'INTERNAL_ERROR',
+          code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
           message: error instanceof Error ? error.message : 'Unknown error',
         },
         timestamp: new Date().toISOString(),
       },
-      { status: 500 },
+      { status: error instanceof ChatImageError ? 422 : 500 },
     );
   }
 }
@@ -327,16 +330,17 @@ function createEventStream(
   userContent: string,
   userMessage: AgentMessage,
   sessionId: string,
-  projectId: string | undefined
+  projectId: string | undefined,
+  images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   // Runtime mode: direct RuntimeEvent interception
   const bridgeProcess = (agent as any).__bridgeProcess;
   if (bridgeProcess && bridgeProcess.getStatus() === 'running') {
-    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId);
+    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId, images);
   }
 
   // In-process mode: original AgentEvent subscription
-  return createInProcessEventStream(agent, userContent, userMessage, sessionId, projectId);
+  return createInProcessEventStream(agent, userContent, userMessage, sessionId, projectId, images);
 }
 
 /**
@@ -344,10 +348,11 @@ function createEventStream(
  * Mirrors the project route's createRuntimeEventStream pattern.
  */
 function createRuntimeEventStream(
-  process: { getStatus: () => string; prompt: (msg: string) => Promise<void> },
+  process: { getStatus: () => string; prompt: (msg: string, images?: ChatImageReference[]) => Promise<unknown> },
   userContent: string,
   userMessage: AgentMessage,
-  _sessionId: string
+  _sessionId: string,
+  images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let latestCompleteMessage: string | null = null;
@@ -510,7 +515,7 @@ function createRuntimeEventStream(
           controller.close();
         })();
 
-        const promptPromise = process.prompt(userContent);
+        const promptPromise = process.prompt(userContent, images);
         promptSent = true;
         await promptPromise;
 
@@ -537,7 +542,8 @@ function createInProcessEventStream(
   userContent: string,
   userMessage: AgentMessage,
   sessionId: string,
-  projectId: string | undefined
+  projectId: string | undefined,
+  images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let assistantContent = '';
@@ -677,7 +683,7 @@ function createInProcessEventStream(
       });
 
       try {
-        await agent.prompt(userContent);
+        await agent.prompt(userContent, images);
 
         // Save assistant message to session
         const usage = summarizeSessionTokenUsage(assistantUsages.map((item) => ({ role: 'assistant', usage: item })));
@@ -743,12 +749,12 @@ export async function GET(
       {
         success: false,
         error: {
-          code: 'INTERNAL_ERROR',
+          code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
           message: error instanceof Error ? error.message : 'Unknown error',
         },
         timestamp: new Date().toISOString(),
       },
-      { status: 500 },
+      { status: error instanceof ChatImageError ? 422 : 500 },
     );
   }
 }

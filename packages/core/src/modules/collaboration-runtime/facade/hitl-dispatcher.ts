@@ -1,3 +1,7 @@
+import { ChatImageError, parseChatImages, type ChatImageReference } from '../../../types/chat-image';
+import { prepareChatImages } from '../../../lib/integrations/pi-agent/chat-images';
+import { createAutoModel, createRuntimeModel } from '../../../lib/integrations/pi-agent/server-config';
+import { collaborationImageRoot } from './chat-images';
 /**
  * Facade — HITL 用户回复路由
  *
@@ -26,6 +30,7 @@ import {
   buildContinuationGoal,
   queueSessionMessage,
   updateFormalObjective,
+  saveProjectSessions,
 } from "./session-store";
 import { eventEmitter } from "./event-bus";
 
@@ -89,12 +94,18 @@ export async function sendMessageToSupervisor(
   workerId?: string,
   llmConfig?: RuntimeLLMConfig | null,
   intent: CollaborationMessageIntent = workerId ? "hitl_response" : "auto",
+  imageInput?: ChatImageReference[],
 ): Promise<{ success: boolean; error?: string }> {
   await loadPersistedSessions();
 
   const session = sessions.get(id);
   if (!session) {
     return { success: false, error: `Session ${id} not found` };
+  }
+
+  const images = parseChatImages(imageInput);
+  if (images.length && (workerId || intent === 'hitl_response' || intent === 'status_query')) {
+    throw new ChatImageError('INVALID_IMAGE', '当前人工确认或状态查询入口不支持图片');
   }
 
   // 用户最新的 llmConfig 优先级更高，每次发消息时更新 session 里存的配置
@@ -122,6 +133,10 @@ export async function sendMessageToSupervisor(
       });
     }
   }
+  if (images.length) {
+    const model = session.config.llmConfig ? createRuntimeModel(session.config.llmConfig) : createAutoModel();
+    await prepareChatImages(collaborationImageRoot(session.projectId, id), model, images);
+  }
   logRuntime("facade.message.received", {
     sessionId: id,
     projectId: session.projectId,
@@ -136,7 +151,7 @@ export async function sendMessageToSupervisor(
     getDataRoot(),
     "projects", session.projectId, "collaboration-sessions", id, "attachments",
   );
-  const expandedMessage = expandAttachmentPaths(message, attachmentsAbsDir);
+  const expandedMessage = expandAttachmentPaths(message, attachmentsAbsDir) || (images.length ? '请根据图片完成当前任务' : '');
 
   const ingress = decideCollaborationMessageIngress({
     status: session.status,
@@ -148,6 +163,7 @@ export async function sendMessageToSupervisor(
 
   // 欢迎模式：第一条消息成为全局目标，触发 DAG 启动（greeting 阶段不含附件，使用原始消息）
   if (ingress.decision === 'accept_initial_goal') {
+    session.inputImages = images.length ? images : session.inputImages ?? [];
     updateFormalObjective(session, expandedMessage);
     session.updatedAt = new Date().toISOString();
 
@@ -167,7 +183,7 @@ export async function sendMessageToSupervisor(
       sessionId: id,
       seq: 0,
       type: "USER_INPUT",
-      payload: { message: expandedMessage },
+      payload: { message: images.length ? message : expandedMessage, ...(images.length ? { images } : {}) },
       source: "user",
       target: "supervisor",
       timestamp: new Date().toISOString(),
@@ -221,7 +237,7 @@ export async function sendMessageToSupervisor(
     sessionId: id,
     seq: 0,
     type: "USER_REPLY_TO_SUPERVISOR" as const,
-    payload: { to: "supervisor", message: expandedMessage, workerId: workerId ?? null, intent },
+    payload: { to: "supervisor", message: expandedMessage, ...(images.length ? { images } : {}), workerId: workerId ?? null, intent },
     source: "user",
     target: "supervisor",
     timestamp: new Date().toISOString(),
@@ -273,6 +289,7 @@ export async function sendMessageToSupervisor(
   // A terminal run has no live supervisor. Treat the next user message as a
   // new goal in the same board conversation and start a fresh run explicitly.
   if (canStartNextRun) {
+    session.inputImages = images;
     updateFormalObjective(
       session,
       buildContinuationGoal(
@@ -295,6 +312,8 @@ export async function sendMessageToSupervisor(
   // 正式 WorkItem 运行没有常驻 Supervisor 进程。运行中的追加消息先进入
   // 会话队列，待当前父任务进入终态后再创建新的幂等父任务。
   if (ingress.decision === 'attach_to_active_run') {
+    session.pendingInputImages = [...(session.pendingInputImages ?? []), ...images];
+    await saveProjectSessions(session.projectId);
     queueSessionMessage(id, expandedMessage);
     logRuntime("facade.message.queued_for_formal_run", {
       sessionId: id,
@@ -322,6 +341,8 @@ export async function sendMessageToSupervisor(
     // prompt to the same process races with that teardown and loses the reply.
     // Persist the input above and let dag-runner start a fresh Supervisor as
     // soon as the current run reaches a terminal state.
+    session.pendingInputImages = [...(session.pendingInputImages ?? []), ...images];
+    await saveProjectSessions(session.projectId);
     queueSessionMessage(id, expandedMessage);
     logRuntime("facade.message.queued", {
       sessionId: id,
@@ -338,6 +359,7 @@ export async function sendMessageToSupervisor(
     eventStores.set(id, newStore);
   }
   const activeStore = eventStores.get(id)!;
+  session.inputImages = images;
   updateFormalObjective(session, expandedMessage);
   if (_startDag) {
     await _startDag(session, activeStore, id);
