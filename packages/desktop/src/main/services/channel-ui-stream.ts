@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '@originos/core/types/chat-image';
 import { randomUUID } from 'node:crypto';
 import type { AgentSession } from '@originos/core/types';
 import type { AgentTokenUsage } from '@originos/core/types';
@@ -16,6 +17,7 @@ interface UiChannelStreamRequest {
   ingress: ChannelFlowMessageIngress;
   session: AgentSession;
   content: string;
+  images?: ChatImageReference[];
   streamId?: string;
   send(payload: Record<string, unknown>): void;
 }
@@ -94,8 +96,8 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
       case 'failed':
         failed = true;
         batcher.flush();
-        sendPayload('error', { message: event.safeCode });
-        sendPayload('agent_error', { message: event.safeCode });
+        sendPayload('error', { ...(event.message ? { code: event.safeCode } : {}), message: event.message ?? event.safeCode });
+        sendPayload('agent_error', { ...(event.message ? { code: event.safeCode } : {}), message: event.message ?? event.safeCode });
         return;
       case 'cancelled':
         failed = true;
@@ -116,7 +118,7 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
         connectorId: 'desktop',
         conversationId: session.sessionId,
         actorId: session.projectContext.userId ?? 'local-user',
-        content: { text: request.content },
+        content: { text: request.content, ...(request.images?.length ? { images: request.images } : {}) },
         receivedAt: new Date().toISOString(),
       },
       target: toUiChannelTarget(session),

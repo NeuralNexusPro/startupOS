@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { BrainCircuit, ChevronDown, CircleAlert, Clock3, FileText, ListTree, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { BrainCircuit, ChevronDown, AlertCircle, Clock3, FileText, ListTree, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { structureMemoryMarkdown, type MemorySection } from './structure-memory-markdown';
@@ -184,7 +184,7 @@ export function MemoryCenter() {
 
           {conflicted.length > 0 && (
             <section>
-              <div className="mb-3 flex items-center gap-2"><CircleAlert className="h-4 w-4 text-amber-600 dark:text-amber-300" /><h3 className="text-base font-semibold text-foreground">需要核对</h3></div>
+              <div className="mb-3 flex items-center gap-2"><AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-300" /><h3 className="text-base font-semibold text-foreground">需要核对</h3></div>
               <p className="mb-3 text-sm text-muted-foreground">这些内容存在相互矛盾的来源，系统不会把它们当成确定结论。</p>
               <div className="space-y-3">{conflicted.map((record) => <RecordItem key={record.id} record={record} />)}</div>
             </section>

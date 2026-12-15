@@ -2320,3 +2320,16 @@ SENSE12-T3：首次启用后台本可启动，但UI快照不自动刷新；增�
 **类型**：feat
 **影响模块**：`packages/core/src/modules/collaboration-runtime/ui/`、`packages/core/src/modules/collaboration-runtime/facade/`、`packages/core/src/lib/integrations/electron/`、`packages/desktop/src/main/services/`
 **摘要**：Story 9.44 收尾合并（merge `d83d66b`）：协作窗口新增统一任务看板（`TaskBoard`，六类 `TASK_*` 事件实时派生 + 折叠汇总条），新增 `COLLAB_SNAPSHOT_GET` IPC 双通道快照恢复（活跃任务 + 各 Agent 最近终端任务），HITL 请求转发系统通知（幂等、失败不冒泡）。随 Proposal 落地两项紧急修复：`COLLAB_COMMAND_TIMEOUT_MS` 超时可配置、DAG 结束后销毁 supervisor 子进程。手动 E2E 场景 1 已验证，Multica 卡片式视觉重构另立 Story。
+
+## 2026-12-10 — feat：多模态 Markdown 对话输入与识图开关
+
+**类型**：feat
+**影响模块**：公共对话输入、LLM 设置、上传、Pi Agent 与 Web/Desktop 消息适配
+**摘要**：新增多行 Markdown 编辑预览与粘贴图片，实际模型识图开关控制图片发送；拒绝发送保留草稿附件。输入卡片悬浮于消息区，周边透明，毛玻璃背景与动态末尾留白支持消息滚动。未加入语音、输入栏模型切换或 @/$/斜杠命令。
+**验证**：主工作区 Web 43 项、Core 两组各 14 项通过；lint 零错误，架构、exports 与 OpenSpec 校验通过。实机视觉与真实模型调用未执行，未发布安装包。
+
+## 2026-12-10 — fix：缩小聊天输入栏并加强背景模糊
+
+**类型**：fix
+**影响模块**：公共对话输入栏
+**摘要**：输入区域从两行开始，随输入增长至十行。悬浮卡片采用 64px 背景模糊与 85% 不透明度，降低下方文字的可辨识度。

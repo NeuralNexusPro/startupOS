@@ -1,3 +1,4 @@
+import { ChatImageError, hasChatMessage } from '@originos/core/types/chat-image';
 import { ipcMain, BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type {
@@ -153,7 +154,7 @@ export class AgentProjectService {
       IPC_CHANNELS.AGENT_PROJECT_MESSAGE,
       async (_event, request: AgentProjectMessageRequest): Promise<IpcResponse<AgentProjectMessageResponse>> => {
         try {
-          if (!request.projectId || !request.content) {
+          if (!request.projectId || !hasChatMessage(request.content, request.images)) {
             return {
               success: false,
               error: { code: 'INVALID_REQUEST', message: 'projectId and content are required' },
@@ -161,7 +162,6 @@ export class AgentProjectService {
             };
           }
 
-          persistRuntimeLLMConfig(request.llmConfig);
 
           // Auto-start agent if not running
           let agent = persistentAgentManager.getAgent(request.projectId);
@@ -171,6 +171,7 @@ export class AgentProjectService {
           }
 
           // System greeting substitution
+          if (request.images !== undefined) await agent.prepareChatImages(request.images);
           const actualContent = request.content === SYSTEM_TRIGGER_GREETING
             ? SYSTEM_GREETING_PROMPT
             : request.content;
@@ -368,7 +369,7 @@ export class AgentProjectService {
     });
 
     try {
-      await agent.handleMessage(content, request.sessionId);
+      await agent.handleMessage(content, request.sessionId, request.images);
       const usage = summarizeSessionTokenUsage(
         assistantUsages.map((item) => ({ role: 'assistant', usage: item })),
       );
@@ -407,7 +408,7 @@ export class AgentProjectService {
     return {
       success: false,
       error: {
-        code: 'INTERNAL_ERROR',
+        code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
         message: error instanceof Error ? error.message : 'Unknown error',
       },
       timestamp: new Date().toISOString(),

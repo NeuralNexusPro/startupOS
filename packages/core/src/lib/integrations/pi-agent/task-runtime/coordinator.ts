@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../../types/chat-image';
 // AgentTaskRuntimeCoordinator 主类——host 生命周期、任务生命周期与续跑循环编排、状态机与持久化。
 
 import type { TaskHostState, TaskSessionHost, TaskSessionHostFactory, RuntimeAgentTool, AgentTaskRuntimeCoordinatorOptions } from "./coordinator-types";
@@ -310,12 +311,12 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 		return this.getSnapshot();
 	}
 
-	async submitUserReply(content: string): Promise<AgentTaskRuntimeSnapshotV1> {
+	async submitUserReply(content: string, images?: ChatImageReference[]): Promise<AgentTaskRuntimeSnapshotV1> {
 		await this.initialize();
 		if (this.state.execution.mode !== "task_running" || this.state.execution.status !== "waiting_user") {
 			throw new AgentTaskRuntimeConflictError("当前任务不处于等待用户输入状态");
 		}
-		if (!content.trim()) {
+		if (!content.trim() && !images?.length) {
 			throw new AgentTaskRuntimeProtocolError("任务答复不能为空");
 		}
 		const projection = this.state.execution.projection;
@@ -342,8 +343,8 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 		const baseline = createAgentTaskProgressFingerprint(projection);
 		try {
 			await this.options.agent.prompt(
-				[context, visibleUserMessage(content.trim())],
-				undefined,
+				[context, visibleUserMessage(content)],
+				images,
 				{ completionPolicy: "task_runtime", internalMessageIndexes: [0] },
 			);
 			if (generation !== this.continuationGeneration) {

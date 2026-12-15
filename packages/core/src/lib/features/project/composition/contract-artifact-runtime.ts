@@ -1,3 +1,4 @@
+import { readCollaborationRunImages } from '../../../../modules/collaboration-runtime/facade';
 // contract-bound WorkItem 的 artifact 执行运行时——目标目录解析、worker prompt 构建与 AgentManager 派发落盘。
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -387,6 +388,7 @@ export class AgentManagerContractRuntime implements ContractBoundAgentSkillRunti
     const startedAt = Date.now();
     const persisted = await this.recoverPersistedArtifact(request);
     if (persisted) {return persisted;}
+    const imageInput = await readCollaborationRunImages(request.projectId, request.runId);
     const workingDirectory = await resolveTargetDirectory(this.dataRoot, request);
     const projectRoot = path.join(this.dataRoot, 'projects', request.projectId);
     const filesBeforeExecution = await snapshotFiles(workingDirectory);
@@ -400,6 +402,7 @@ export class AgentManagerContractRuntime implements ContractBoundAgentSkillRunti
         systemPrompt,
         agentBaseDir: workingDirectory,
         isWindowBound: false,
+        ...(imageInput?.llmConfig ? { llmConfig: imageInput.llmConfig } : {}),
       },
     );
     const abort = (): void => agent.abort();
@@ -407,7 +410,8 @@ export class AgentManagerContractRuntime implements ContractBoundAgentSkillRunti
     try {
       if (signal.aborted) {throw new Error('WORKER_ABORTED');}
       const upstreamArtifacts = await loadUpstreamArtifacts(this.dataRoot, request);
-      await agent.prompt(buildWorkerPrompt(request, upstreamArtifacts), undefined, {
+      if (imageInput) agent.setChatImageRoot(imageInput.root);
+      await agent.prompt(buildWorkerPrompt(request, upstreamArtifacts), imageInput?.images, {
         completionPolicy: 'task_runtime',
       });
       if (signal.aborted) {throw new Error('WORKER_ABORTED');}

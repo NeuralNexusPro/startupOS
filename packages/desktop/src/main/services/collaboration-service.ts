@@ -1,8 +1,8 @@
+import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
 import { BrowserWindow, ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
 import { addElectronForwarder } from '@originos/core/modules/collaboration-runtime/facade/event-bus';
-import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
 import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
 import { loadProjectSolutionTopologyProjection } from '@originos/core/lib/features/solution';
 import { createOntologyCrossPackageService } from './ontology-cross-package-ipc';
@@ -228,9 +228,9 @@ export class CollaborationService {
 
     ipcMain.handle(
       IPC_CHANNELS.COLLAB_SESSION_MESSAGE_POST,
-      async (_event, request: { sessionId: string; message: string; workerId?: string; llmConfig?: unknown; intent?: 'auto' | 'new_objective' | 'continue_previous' | 'status_query' | 'hitl_response' }): Promise<IpcResponse<unknown>> => {
+      async (_event, request: { sessionId: string; message: string; images?: ChatImageReference[]; workerId?: string; llmConfig?: unknown; intent?: 'auto' | 'new_objective' | 'continue_previous' | 'status_query' | 'hitl_response' }): Promise<IpcResponse<unknown>> => {
         try {
-          if (!request.sessionId || !request.message) {
+          if (!request.sessionId || !hasChatMessage(request.message, request.images)) {
             return {
               success: false,
               error: { code: 'INVALID_REQUEST', message: 'sessionId and message are required' },
@@ -246,9 +246,8 @@ export class CollaborationService {
             messageChars: request.message.length,
             llmConfig: summarizeRuntimeLLMConfig(llmConfig),
           });
-          persistRuntimeLLMConfig(llmConfig);
           const f = await getFacade();
-          const result = await f.sendMessageToSupervisor(request.sessionId, request.message, request.workerId, llmConfig, request.intent);
+          const result = await f.sendMessageToSupervisor(request.sessionId, request.message, request.workerId, llmConfig, request.intent, request.images);
           logRuntime('ipc.message.result', {
             sessionId: request.sessionId,
             success: result.success,
@@ -396,7 +395,7 @@ export class CollaborationService {
     return {
       success: false,
       error: {
-        code: 'INTERNAL_ERROR',
+        code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
         message: error instanceof Error ? error.message : 'Unknown error',
       },
       timestamp: new Date().toISOString(),

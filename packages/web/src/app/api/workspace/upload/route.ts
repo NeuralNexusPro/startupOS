@@ -176,7 +176,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       );
     }
 
-    const uploadedFiles: Array<{ name: string; path: string; size: number }> = [];
+    const uploadedFiles: Array<{ name: string; path: string; size: number; mimeType?: string }> = [];
 
     for (const file of files) {
       if (!(file instanceof File)) {
@@ -213,6 +213,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         name: writtenFile.fileName,
         path: path.relative(resolvedBase, writtenFile.fullPath),
         size: buffer.length,
+        ...(fileType ? { mimeType: fileType } : {}),
       });
     }
 

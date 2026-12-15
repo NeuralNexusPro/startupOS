@@ -219,6 +219,7 @@ export interface UserLLMConfig {
   apiKey?: string | null;
   baseUrl?: string | null;
   model?: string;
+  supportsVision?: boolean;
   maxTokens?: number;
   thinkingLevel?: RuntimeLLMConfig["thinkingLevel"];
   mapping?: Record<string, string>;
@@ -228,19 +229,19 @@ export interface UserPreferencesConfig {
   language?: string;
 }
 
-export async function getUserConfig(): Promise<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>> {
+export async function getUserConfig(): Promise<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>> {
   if (isElectron()) {
-    return getIpcRenderer().invoke<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>>(
+    return getIpcRenderer().invoke<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>>(
       IPC_CHANNELS.USER_CONFIG_GET
     );
   }
   const response = await fetch('/api/user-config');
-  return readJsonResponse<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>>(response);
+  return readJsonResponse<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>>(response);
 }
 
-export async function setUserConfig(config: { llm?: UserLLMConfig; preferences?: UserPreferencesConfig }): Promise<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>> {
+export async function setUserConfig(config: { llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }): Promise<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>> {
   if (isElectron()) {
-    return getIpcRenderer().invoke<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>>(
+    return getIpcRenderer().invoke<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>>(
       IPC_CHANNELS.USER_CONFIG_SET,
       config
     );
@@ -250,7 +251,7 @@ export async function setUserConfig(config: { llm?: UserLLMConfig; preferences?:
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
   });
-  return readJsonResponse<IpcResponse<{ llm?: UserLLMConfig; preferences?: UserPreferencesConfig }>>(response);
+  return readJsonResponse<IpcResponse<{ llm?: UserLLMConfig; llmProviders?: Record<string, UserLLMConfig>; preferences?: UserPreferencesConfig }>>(response);
 }
 
 // ── Debug ───────────────────────────────────────────────────────

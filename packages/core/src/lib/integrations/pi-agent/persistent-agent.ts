@@ -1,3 +1,4 @@
+import type { ChatImageReference } from '../../../types/chat-image';
 import type { AgentSession, CreateSessionRequest, UpdateSessionRequest } from '../../../types/agent';
 /**
  * Persistent Agent - 持久化 Agent 实例
@@ -221,6 +222,7 @@ export interface PersistentAgentConfig {
  * Agent 状态
  */
 export interface AgentStatus {
+  modelCapability?: import("../../../types/chat-image").ChatModelCapability;
 	projectId: string;
 	isRunning: boolean;
 	agentType: string;
@@ -305,6 +307,7 @@ export class PersistentAgent {
 			},
 			llmConfig,
 		});
+		this.agent.setChatImageRoot(this.workingDirectory);
 		const cognitiveManager = this.cognitiveManager;
 		if (cognitiveManager) {
 			this.agent.setTurnContextProvider((query) => cognitiveManager.prefetchContext(query));
@@ -467,7 +470,14 @@ export class PersistentAgent {
 	/**
 	 * 处理消息
 	 */
-	async handleMessage(message: string, _sessionId?: string): Promise<void> {
+	async prepareChatImages(images: unknown): Promise<ChatImageReference[]> {
+		if (!this.agent) throw new Error('Agent is not initialized');
+		return this.agent.prepareChatImages(images);
+	}
+
+	getChatModelCapability() { return this.agent?.getChatModelCapability(); }
+
+	async handleMessage(message: string, _sessionId?: string, images?: ChatImageReference[]): Promise<void> {
 		if (!this.isRunning || !this.agent) {
 			throw new Error('Agent is not running');
 		}
@@ -476,6 +486,10 @@ export class PersistentAgent {
 		// follow-up 队列，它会在当前 turn 完成后按顺序执行。
 		if (this.processingPromise) {
 			console.info(`[PersistentAgent] Queueing follow-up message for project ${this.projectId}`);
+			if (images?.length) {
+				await this.processingPromise;
+				return this.handleMessage(message, _sessionId, images);
+			}
 			this.agent.queueFollowUp(message);
 			return this.processingPromise;
 		}
@@ -484,7 +498,7 @@ export class PersistentAgent {
 		this.processingPromise = new Promise<void>(r => { resolve = r; });
 
 		try {
-			await this.agent.prompt(message);
+			await this.agent.prompt(message, images);
 			console.log(`[PersistentAgent] prompt() completed successfully`);
 		} catch (err) {
 			console.error(`[PersistentAgent] prompt() threw error:`, err);
@@ -610,6 +624,7 @@ export class PersistentAgent {
 			agentType: this.agentDefinition.agentType,
 			version: this.agentDefinition.version,
 			startedAt: this.startedAt,
+			modelCapability: this.getChatModelCapability(),
 		};
 	}
 

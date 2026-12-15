@@ -47,6 +47,7 @@ describe('user-config LLM backfill', () => {
     process.env['LLM_PROVIDER'] = 'anthropic';
 
     expect(readUserConfigWithProductDefaults().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicAuthToken: 'tp-product-token',
@@ -70,6 +71,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfigWithProductDefaults().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicApiKey: 'sk-user',
@@ -90,6 +92,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfig().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'anthropic',
       anthropicAuthToken: 'tp-test-token',
@@ -142,6 +145,7 @@ describe('user-config LLM backfill', () => {
     });
 
     expect(readUserConfig().llm).toEqual({
+      supportsVision: false,
       enabled: true,
       provider: 'openai-compatible',
       apiKey: 'sk-openai',
@@ -170,4 +174,10 @@ describe('shared user config storage', () => {
     expect(readUserConfig()).toEqual(config);
     expect(JSON.parse(readFileSync(path.join(dataRoot, 'user-config.json'), 'utf-8'))).toEqual(config);
   });
+});
+
+it.each([true, false])('runtime snapshots cannot overwrite the latest supportsVision=%s', supportsVision => {
+  writeUserConfig({ llm: { provider: 'openai-compatible', model: 'vision', enabled: true, supportsVision } });
+  persistRuntimeLLMConfig({ provider: 'openai', model: 'vision', apiKey: 'test', supportsVision: !supportsVision });
+  expect(readUserConfig().llm?.supportsVision).toBe(supportsVision);
 });

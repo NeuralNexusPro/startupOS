@@ -4,6 +4,8 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
+import type { ChatImageReference } from '../../../../types/chat-image';
+
 import type { Dispatch, SetStateAction } from "react";
 import type { ProjectContext } from "../types";
 import type { ClientAgentEvent, ClientHookMessage } from "./types";
@@ -27,7 +29,7 @@ export interface SendMessageDeps {
 /**
  * 非流式发送流程主体（原 sendMessage useCallback 函数体外移）
  */
-export async function runSendMessage(deps: SendMessageDeps, message: string): Promise<void> {
+export async function runSendMessage(deps: SendMessageDeps, message: string, images?: ChatImageReference[]): Promise<void> {
 		const {
 			sessionIdRef,
 			projectContextRef,
@@ -61,6 +63,7 @@ export async function runSendMessage(deps: SendMessageDeps, message: string): Pr
 				id: userMessageId,
 				role: "user" as const,
 				content: message,
+				images,
 				timestamp: Date.now(),
 			}];
 			console.log('[usePiAgent] Added user message, total:', newMessages.length);
@@ -76,6 +79,7 @@ export async function runSendMessage(deps: SendMessageDeps, message: string): Pr
 				operationSessionId,
 				message,
 				operationProjectContext,
+				images,
 			);
 			if (!isCurrentOperation()) return;
 			console.log('[usePiAgent] API result:', result);
@@ -113,11 +117,13 @@ export async function runSendMessage(deps: SendMessageDeps, message: string): Pr
 
 			emitEvent({ type: "agent_end" });
 		} catch (err) {
-			if (!isCurrentOperation()) return;
+			if (!isCurrentOperation()) throw err;
 			const msg = err instanceof Error ? err.message : "发送消息失败";
 			console.error('[usePiAgent] Error:', msg);
 			setErrorMessage(msg);
 			emitEvent({ type: "agent_error", error: { message: msg } });
+			setMessages(prev => prev.filter(item => item.id !== userMessageId));
+			throw err;
 		} finally {
 			if (isCurrentOperation()) {
 				setIsThinking(false);
