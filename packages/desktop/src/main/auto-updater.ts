@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import type { MessageBoxOptions } from 'electron';
 import { IPC_CHANNELS } from './ipc-protocol';
+import { getMacUpdateBlockReason, MAC_UPDATE_LOCATION_HELP } from './mac-update-location';
 
 export type UpdateStatus =
   | 'idle'
@@ -91,6 +92,7 @@ export class AutoUpdaterManager {
   private mainWindow: BrowserWindow | null = null;
   private updater: UpdaterModule['autoUpdater'] | null = null;
   private isChecking = false;
+  private locationBlocked = false;
   private installInProgress = false;
   private handlersRegistered = false;
   private lastCheckWasManual = false;
@@ -111,6 +113,8 @@ export class AutoUpdaterManager {
       this.emitState();
       return;
     }
+
+    if (this.blockUnsafeLocation()) return;
 
     const updaterModule = await this.loadOptionalModule<UpdaterModule>('electron-updater');
     if (!updaterModule?.autoUpdater) {
@@ -152,12 +156,15 @@ export class AutoUpdaterManager {
       return;
     }
 
+    if (this.blockUnsafeLocation()) return;
+
     setTimeout(() => {
       void this.checkForUpdates({ manual: false });
     }, delayMs).unref?.();
   }
 
   async checkForUpdates(options: UpdateActionOptions = {}): Promise<UpdateState> {
+    if (this.blockUnsafeLocation()) return this.getState();
     if (!app.isPackaged) {
       return this.setState({
         status: 'unsupported',
@@ -191,8 +198,8 @@ export class AutoUpdaterManager {
     try {
       await this.updater.checkForUpdates();
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to check for updates';
-      console.warn('[auto-updater] Check failed (this is expected if no publish config):', errorMessage);
+      console.warn('[auto-updater] Check failed (this is expected if no publish config):', error);
+      if (this.blockUnsafeLocation(error)) return this.getState();
       // Don't show error to user for missing publish config (404 errors)
       this.setState({
         status: 'not-available',
@@ -207,6 +214,7 @@ export class AutoUpdaterManager {
   }
 
   async downloadUpdate(options: UpdateActionOptions = {}): Promise<UpdateState> {
+    if (this.blockUnsafeLocation()) return this.getState();
     if (!this.updater) {
       return this.setState({
         status: 'unsupported',
@@ -221,6 +229,7 @@ export class AutoUpdaterManager {
       });
     }
 
+    const info = this.state.updateInfo;
     this.lastDownloadWasManual = options.manual === true;
     this.setState({
       status: 'downloading',
@@ -229,8 +238,12 @@ export class AutoUpdaterManager {
 
     try {
       await this.updater.downloadUpdate();
+      // MacUpdater emits update-downloaded before Squirrel checks the volume.
+      // Its promise rejects on a read-only volume before the ZIP can be served.
+      if (this.platform === 'darwin' && this.state.status === 'downloading') this.markDownloaded(info);
     } catch (error) {
       console.error('[auto-updater] Download failed:', error);
+      if (this.blockUnsafeLocation(error)) return this.getState();
       this.setState({
         status: 'error',
         error: error instanceof Error ? error.message : 'Failed to download update',
@@ -241,6 +254,7 @@ export class AutoUpdaterManager {
   }
 
   installDownloadedUpdate(): UpdateState {
+    if (this.blockUnsafeLocation()) return this.getState();
     if (!this.updater || this.state.status !== 'downloaded') {
       return this.setState({
         status: 'error',
@@ -254,15 +268,38 @@ export class AutoUpdaterManager {
     setImmediate(() => {
       void (async () => {
         if (this.platform === 'win32') await this.prepareForInstall();
-        this.updater?.quitAndInstall(false, true);
+        if (!this.locationBlocked) this.updater?.quitAndInstall(false, true);
       })().catch((error: unknown) => {
         this.installInProgress = false;
-        console.error('[auto-updater] Failed to prepare Windows update install', error);
+        console.error('[auto-updater] Failed to install update', error);
+        if (this.blockUnsafeLocation(error)) return;
         this.setState({ status: 'error', error: '更新安装前未能安全停止应用，请退出 OriginOS CE 后重试安装。' });
       });
     });
 
     return this.getState();
+  }
+
+  // The running bundle cannot change location until restart. Keep late native
+  // callbacks from replacing the recovery instructions with a stale install prompt.
+  private blockUnsafeLocation(error?: unknown): boolean {
+    if (!app.isPackaged || this.platform !== 'darwin') return false;
+    if (this.locationBlocked) return true;
+
+    const message = error instanceof Error ? error.message : String(error ?? '');
+    const reason = getMacUpdateBlockReason() ?? (/read[ -]only volume/i.test(message) ? MAC_UPDATE_LOCATION_HELP : undefined);
+    if (!reason) return false;
+
+    this.locationBlocked = true;
+    if (this.updater) this.updater.autoInstallOnAppQuit = false;
+    this.setState({
+      status: 'unsupported',
+      available: false,
+      updateInfo: undefined,
+      progress: undefined,
+      error: reason,
+    });
+    return true;
   }
 
   private registerIpcHandlers(): void {
@@ -283,7 +320,7 @@ export class AutoUpdaterManager {
     ipcMain.removeHandler(IPC_CHANNELS.UPDATE_INSTALL);
     ipcMain.handle(IPC_CHANNELS.UPDATE_INSTALL, async () => {
       const state = this.installDownloadedUpdate();
-      if (state.status === 'error') {
+      if (state.status === 'error' || state.status === 'unsupported') {
         return fail<UpdateState>('UPDATE_NOT_READY', state.error ?? 'No downloaded update is ready to install.');
       }
       return ok(state);
@@ -296,6 +333,7 @@ export class AutoUpdaterManager {
     }
 
     this.updater.on('checking-for-update', () => {
+      if (this.locationBlocked) return;
       this.setState({
         status: 'checking',
         error: undefined,
@@ -304,6 +342,7 @@ export class AutoUpdaterManager {
     });
 
     this.updater.on('update-available', (...args: unknown[]) => {
+      if (this.locationBlocked) return;
       const info = (args[0] ?? {}) as UpdateInfo;
       this.setState({
         status: 'available',
@@ -319,6 +358,7 @@ export class AutoUpdaterManager {
     });
 
     this.updater.on('update-not-available', (...args: unknown[]) => {
+      if (this.locationBlocked) return;
       const info = (args[0] ?? {}) as UpdateInfo;
       this.setState({
         status: 'not-available',
@@ -330,6 +370,7 @@ export class AutoUpdaterManager {
     });
 
     this.updater.on('download-progress', (progress: unknown) => {
+      if (this.locationBlocked) return;
       this.setState({
         status: 'downloading',
         progress: progress as UpdateProgress,
@@ -338,29 +379,31 @@ export class AutoUpdaterManager {
     });
 
     this.updater.on('update-downloaded', (...args: unknown[]) => {
-      const info = (args[0] ?? this.state.updateInfo ?? {}) as UpdateInfo;
-      this.setState({
-        status: 'downloaded',
-        available: true,
-        updateInfo: info,
-        progress: undefined,
-        error: undefined,
-      });
-
-      if (!this.lastDownloadWasManual) {
-        void this.promptInstall(info);
-      }
-      this.lastDownloadWasManual = false;
+      if (this.locationBlocked || this.platform === 'darwin') return;
+      this.markDownloaded((args[0] ?? this.state.updateInfo ?? {}) as UpdateInfo);
     });
 
     this.updater.on('error', (error: unknown) => {
       this.installInProgress = false;
       console.error('[auto-updater] Runtime error:', error);
+      if (this.blockUnsafeLocation(error)) return;
       this.setState({
         status: 'error',
         error: error instanceof Error ? error.message : 'Auto updater error',
       });
     });
+  }
+
+  private markDownloaded(info: UpdateInfo): void {
+    this.setState({
+      status: 'downloaded',
+      available: true,
+      updateInfo: info,
+      progress: undefined,
+      error: undefined,
+    });
+    if (!this.lastDownloadWasManual) void this.promptInstall(info);
+    this.lastDownloadWasManual = false;
   }
 
   private async promptDownload(info: UpdateInfo): Promise<void> {
