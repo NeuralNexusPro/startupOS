@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { PluginNotificationDeliveryService, type PerceptionPluginHost } from '../plugins';
+import { PluginNotificationDeliveryService, type PerceptionPluginHost } from '../index';
 
 const request = { id: 'hitl-1', recipientId: 'user-1', summary: '待验收', boardUrl: '/desktop' };
 

@@ -18,4 +18,6 @@ export * from './rules';
 export * from './routing';
 export * from './operations';
 export * from './plugins';
+// Notification persistence is host-only; the plugin SDK must not pull in the channel runtime.
+export { PluginNotificationDeliveryService } from './plugins/notification-delivery';
 export * from './decision';
