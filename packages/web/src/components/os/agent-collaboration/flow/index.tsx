@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Background, getViewportForBounds, getNodesBounds, MarkerType, ReactFlow, ReactFlowProvider, useReactFlow, useOnViewportChange, type Edge, type XYPosition, type Viewport } from '@xyflow/react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Background, getViewportForBounds, getNodesBounds, MarkerType, ReactFlow, ReactFlowProvider, useReactFlow, useOnViewportChange, type Edge, type OnNodeDrag, type ReactFlowProps, type XYPosition, type Viewport } from '@xyflow/react';
 import { AlertCircle, Bot, List, Maximize, Minus, Network, Plus, Trash2, Unlink, X } from 'lucide-react';
 import type { CollaborationDelivery as Delivery, CollaborationEditorLayout as Layout, CollaborationValidationIssue } from '@originos/core/lib/features/agent-collaboration/types';
 import { connectionError, cycleIds, removeDelivery } from '@originos/core/lib/features/agent-collaboration/editor';
@@ -31,6 +31,22 @@ export function CollaborationFlow(props: Props) {
   return <ReactFlowProvider><Canvas {...props} /></ReactFlowProvider>;
 }
 
+// Keep pointer updates below the editor: unchanged nodes, their data and all
+// edges retain their identity until the final drop changes the draft.
+function DragSurface({ nodes, onNodeDragStop, ...props }: ReactFlowProps<DeliveryNode> & { nodes: DeliveryNode[] }) {
+  const [drag, setDrag] = useState<Pick<DeliveryNode, 'id' | 'position'>>();
+  const preview = useCallback<OnNodeDrag<DeliveryNode>>((_, { id, position }) => setDrag({ id, position }), []);
+  const finish = useCallback<OnNodeDrag<DeliveryNode>>((event, node, moving) => {
+    setDrag(undefined);
+    onNodeDragStop?.(event, node, moving);
+  }, [onNodeDragStop]);
+  const visible = drag && props.nodesDraggable
+    ? nodes.map(node => node.id === drag.id ? { ...node, position: drag.position } : node)
+    : nodes;
+  return <ReactFlow<DeliveryNode> {...props} nodes={visible} onNodeDrag={preview} onNodeDragStop={finish}
+    selectNodesOnDrag={false} autoPanOnNodeDrag={false} />;
+}
+
 function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, onChange, onManageAgents }: Props) {
   const flow = useReactFlow<DeliveryNode>();
   const theme = useThemeStore(state => state.theme);
@@ -55,7 +71,6 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
   const [pendingFocus, setPendingFocus] = useState<{ id: string; field: string }>();
   const [selectedEdge, setSelectedEdge] = useState<string>();
   const [notice, setNotice] = useState('');
-  const [drag, setDrag] = useState<{id:string; position:XYPosition}>();
   const [zoom, setZoom] = useState(editorLayout?.viewport.zoom ?? 1);
   const task = deliveries.find(item => item.id === selected);
   // React Flow only reads defaultViewport on mount; undo/redo replaces the
@@ -173,7 +188,10 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
     setNotice(`已移除任务，${count} 个交接受影响 · 可撤销`); close();
   };
   const nodes: DeliveryNode[] = deliveries.map((item, index) => ({
-    id: item.id, type: 'delivery', position: drag?.id === item.id ? drag.position : positions[item.id]!, selected: selected === item.id,
+    id: item.id, type: 'delivery', position: positions[item.id]!, selected: selected === item.id,
+    // DeliveryNodeCard is fixed-size. Without dimensions React Flow hides a
+    // changed node and drops its handle bounds until ResizeObserver runs again.
+    measured: { width: WIDTH, height: HEIGHT },
     ariaLabel: `${taskName(item)}，交付${outputName(item)}`,
     domAttributes: { 'aria-current': selected === item.id, 'aria-invalid': issues.some(issue => issue.path.startsWith(`deliveries[${index}].`)) },
     data: { task: item, agent: agents.find(agent => agent.id === item.agentId), locked, cyclic: cycle.includes(item.id),
@@ -230,7 +248,7 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
         if (node) { event.preventDefault(); event.stopPropagation(); select(node, 'title'); }
       }
     }}>
-    <ReactFlow<DeliveryNode> colorMode={theme} nodes={nodes} edges={edges} nodeTypes={nodeTypes}
+    <DragSurface colorMode={theme} nodes={nodes} edges={edges} nodeTypes={nodeTypes}
       className="!bg-transparent [--xy-edge-stroke-width:2px] [--xy-edge-stroke:hsl(var(--muted-foreground))] [--xy-edge-stroke-selected:hsl(var(--primary))] [--xy-edge-label-color:hsl(var(--foreground))] [--xy-edge-label-background-color:hsl(var(--card))] [&_text]:!text-xs [&_rect]:!fill-opacity-100 [&_[data-id]:focus-visible]:!rounded-xl [&_[data-id]:focus-visible]:!outline [&_[data-id]:focus-visible]:!outline-ring"
       onNodeClick={(event, node) => {
         // Opening details can shift even a fully visible node between the two clicks.
@@ -242,13 +260,17 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
         select(node.id);
       }} onPaneClick={close} onEdgeClick={(_, item) => showEdge(item.id)}
       onConnect={link => connect(link.source, link.target)} nodesConnectable={!locked} nodesDraggable={!locked}
-      onNodeDrag={(_, node) => setDrag({ id: node.id, position: node.position })}
-      onNodeDragStop={(_, node) => { setDrag(undefined); commit(deliveries, { ...positions, [node.id]: node.position }); }}
+      onNodeDragStop={(_, { id, position }) => {
+        const previous = positions[id];
+        if (previous && (position.x !== previous.x || position.y !== previous.y)) {
+          commit(deliveries, { ...positions, [id]: position });
+        }
+      }}
       onMoveEnd={(event, view) => { if (event && deliveries.length) persistView(view); }}
       defaultViewport={editorLayout?.viewport} fitView={!editorLayout && deliveries.length > 0} fitViewOptions={fitOptions}
       deleteKeyCode={null} multiSelectionKeyCode={null} minZoom={0.2} maxZoom={2} zoomOnDoubleClick={false}>
       <Background gap={20} size={1.2} color="hsl(var(--border))" />
-    </ReactFlow>
+    </DragSurface>
     {!deliveries.length && !picker && <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-5 text-center">
       <Network className="mb-2 text-muted-foreground" size={32} strokeWidth={1.5} />
       <h3 className="text-base font-semibold">{locked ? '暂无交付任务' : '从一位助手开始'}</h3>
