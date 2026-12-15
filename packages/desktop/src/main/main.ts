@@ -10,6 +10,7 @@ import { LocalAgentBridge } from './local-agent-bridge';
 import { TrayManager } from './tray-manager';
 import { ShortcutManager } from './shortcuts';
 import { AutoUpdaterManager } from './auto-updater';
+import { guideMacInstallation } from './mac-update-location';
 import { SkillService } from './services/skill-service';
 import { ProjectService } from './services/project-service';
 import { OntologyService } from './services/ontology-service';
@@ -402,6 +403,7 @@ app.whenReady().then(() => {
     return;
   }
   void (async () => {
+  if (await guideMacInstallation()) return;
   // 防止热重载时重复初始化 IPC handlers（globalThis 跨模块重载保持不变）
   const g = globalThis as Record<string, unknown>;
   if (g['__ipcHandlersRegistered']) return;
