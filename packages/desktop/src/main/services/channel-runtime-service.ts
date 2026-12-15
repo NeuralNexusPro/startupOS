@@ -55,17 +55,19 @@ export async function createDefaultDesktopChannelRuntime(
     getOrRestoreRuntime: async (session) => {
       const agent = await manager.agentManager.getOrRestoreAgentRuntime(session);
       return {
-        prompt: (message) => agent.prompt(message),
+        prompt: (message, images) => agent.prompt(message, images),
+        prepareChatImages: (images) => agent.prepareChatImages(images),
         subscribe: (listener) => agent.subscribe((event) => listener(event)),
         abort: () => agent.abort(),
       };
     },
     ...(taskRuntimeIpc ? {
-      executeMessage: async (session, content, promptChat) => {
+      executeMessage: async (session, content, promptChat, images) => {
         await routeAgentSessionUserMessage({
           controller: taskRuntimeIpc,
           session,
           content,
+          images,
           promptChat: async () => {
             taskRuntimeIpc.setUserMessagePending(session.sessionId, true);
             try {

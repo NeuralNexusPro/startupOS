@@ -127,3 +127,5 @@ export {
   type SupervisorTaskDataChange,
   type SupervisorTaskFailure,
 } from './task-board-projection';
+
+export { prepareWorkerChatImages, readCollaborationRunImages } from './chat-images';

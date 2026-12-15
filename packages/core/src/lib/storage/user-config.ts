@@ -14,6 +14,7 @@ export interface UserLLMConfig {
   apiKey?: string | null;
   baseUrl?: string | null;
   model?: string;
+  supportsVision?: boolean;
   maxTokens?: number;
   thinkingLevel?: RuntimeThinkingLevel;
   mapping?: Record<string, string>;
@@ -26,6 +27,7 @@ export interface UserPreferencesConfig {
 
 export interface UserConfig {
   llm?: UserLLMConfig;
+  llmProviders?: Record<string, UserLLMConfig>;
   preferences?: UserPreferencesConfig;
 }
 

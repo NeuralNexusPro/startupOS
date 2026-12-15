@@ -1,3 +1,4 @@
+import { parseChatImages, type ChatImageReference } from '../../../types/chat-image';
 import type { RuntimeLLMConfig } from './llm-config';
 import { extractDisplayContent } from './display-content';
 import type { ProjectContext } from './types';
@@ -32,6 +33,7 @@ export interface RestoreDisplayMessage {
   id?: string;
   role: 'user' | 'assistant' | 'tool' | 'toolResult';
   content: string;
+  images?: ChatImageReference[];
   timestamp?: number;
   usage?: AgentTokenUsage;
   contextTokenEstimate?: AgentContextTokenEstimate;
@@ -46,6 +48,7 @@ export interface RestoreAgentSessionResult {
   workingDirectory?: string;
   outputDir?: string;
   llmConfig?: RuntimeLLMConfig;
+  modelCapability?: import("../../../types/chat-image").ChatModelCapability;
   runtime: {
     restored: boolean;
     resumable: boolean;
@@ -147,7 +150,8 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
   }
 
   const content = extractDisplayContent(rawContent);
-  if (!content || isInternalMessage(message, content)) {
+  const images = parseChatImages(isRecord(message['metadata']) ? message['metadata']['images'] : undefined);
+  if ((!content && !images.length) || isInternalMessage(message, content)) {
     return null;
   }
 
@@ -182,6 +186,7 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
     ...(normalizedId ? { id: normalizedId } : {}),
     role: role as RestoreDisplayMessage['role'],
     content,
+    ...(images.length ? { images } : {}),
     ...(typeof timestamp === 'number' ? { timestamp } : {}),
     ...(usage ? { usage } : {}),
     ...(normalizedContextTokenEstimate ? { contextTokenEstimate: normalizedContextTokenEstimate } : {}),
@@ -459,6 +464,7 @@ export function createRestoreAgentSessionResult(
     ...(projectContext.currentPath ? { workingDirectory: projectContext.currentPath } : {}),
     ...(projectContext.outputDir ? { outputDir: projectContext.outputDir } : {}),
     ...(llmConfig ? { llmConfig } : {}),
+    ...(isRecord(session["modelCapability"]) ? { modelCapability: session["modelCapability"] as unknown as import("../../../types/chat-image").ChatModelCapability } : {}),
     runtime: {
       restored: true,
       resumable: true,

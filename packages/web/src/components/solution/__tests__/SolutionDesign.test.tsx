@@ -5,8 +5,8 @@ const mocks = vi.hoisted(() => ({ initialize: vi.fn(), stream: vi.fn(), send: vi
 vi.mock('@originos/core/lib/integrations/electron/services/project', () => ({ initializeSolution: mocks.create, listSolutions: mocks.list, getSolution: mocks.get }));
 vi.mock('@originos/core/lib/integrations/pi-agent/client-hooks', () => ({ usePiAgent: () => ({ isThinking: false, isRunning: false, messages: [], artifactVersion: 0, initialize: mocks.initialize, sendMessage: mocks.send, sendMessageStream: mocks.stream, abort: vi.fn(), uiState: { errorMessage: mocks.error } }) }));
 vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({ normalizeRuntimeLLMConfig: () => ({}) }));
-vi.mock('@/store/settingsStore', () => { const get = () => ({}); return { useSettingsStore: () => get }; });
-vi.mock('@/components/interview/CUIDialogPanel', () => ({ CUIDialogPanel: ({ messages, onSendMessage }: { messages: { content: string }[]; onSendMessage: (text: string) => Promise<void> }) => <div>{messages.map((m, i) => <p key={i}>{m.content}</p>)}<button onClick={() => void onSendMessage('后续需求')}>发送</button></div> }));
+vi.mock('@/store/settingsStore', () => { const get = () => ({}); return { useSessionVision: () => undefined, useSettingsStore: () => get }; });
+vi.mock('@/components/interview/CUIDialogPanel', () => ({ CUIDialogPanel: ({ messages, onSendMessage }: { messages: { content: string }[]; onSendMessage: (text: string, images?: { path: string; mimeType: 'image/png' }[]) => Promise<void> }) => <div>{messages.map((m, i) => <p key={i}>{m.content}</p>)}<button onClick={() => void onSendMessage('后续需求').catch(() => {})}>发送</button><button onClick={() => void onSendMessage('', [{ path: 'a.png', mimeType: 'image/png' }])}>发送图片</button></div> }));
 vi.mock('../SolutionList', () => ({ SolutionList: ({ onSelect }: { onSelect: (version: string) => void }) => <button onClick={() => onSelect('v1')}>加载方案 v1</button> }));
 vi.mock('@/components/os/workspace', () => ({ WorkspaceWindow: () => null }));
 vi.mock('@/services/AppWindowManager', () => ({ AppWindowManager: {} }));
@@ -25,7 +25,7 @@ it('initializes explicit skill ownership and uses streaming for opening and late
   view.rerender(<SolutionDesign projectId="p1" projectName="项目" />);
   fireEvent.click(screen.getByText('发送'));
   await waitFor(() => expect(mocks.stream).toHaveBeenCalledTimes(2));
-  expect(mocks.stream).toHaveBeenLastCalledWith('后续需求');
+  expect(mocks.stream).toHaveBeenLastCalledWith('后续需求', undefined);
   expect(mocks.send).not.toHaveBeenCalled();
 });
 it('shows initialization failure and does not start a stale stored session', async () => {
@@ -112,4 +112,11 @@ it('keeps explicit team topology in the standalone solution viewer', async () =>
   fireEvent.click(await screen.findByRole('tab', { name: '团队' }));
   expect(screen.getByRole('button', { name: /技能：共享能力.*team-node/ })).toBeTruthy();
   expect(screen.getByText('方案版本：v2')).toBeTruthy();
+});
+
+it('forwards image-only messages from the solution panel', async () => {
+  render(<SolutionDesign projectId="p1" projectName="项目" />);
+  await waitFor(() => expect(mocks.stream).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('发送图片'));
+  await waitFor(() => expect(mocks.stream).toHaveBeenLastCalledWith('', [{ path: 'a.png', mimeType: 'image/png' }]));
 });

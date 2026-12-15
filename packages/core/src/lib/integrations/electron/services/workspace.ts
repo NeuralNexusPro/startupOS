@@ -13,7 +13,7 @@ async function readJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message =
       payload && typeof payload === 'object' && 'error' in payload
-        ? JSON.stringify((payload as { error: unknown }).error)
+        ? (payload as { error?: { message?: string } }).error?.message || response.statusText
         : response.statusText;
     throw new Error(message);
   }
@@ -111,7 +111,10 @@ export async function uploadWorkspaceFiles(request: WorkspaceUploadRequest): Pro
 
   const formData = new FormData();
   for (const file of request.files) {
-    formData.append('files', new Blob([file.content]), file.name);
+    const content = file.encoding === 'base64' && typeof file.content === 'string'
+      ? Uint8Array.from(atob(file.content), character => character.charCodeAt(0))
+      : file.content;
+    formData.append('files', new Blob([content], { type: file.mimeType }), file.name);
   }
 
   const response = await fetch(`/api/workspace/upload?basePath=${encodeURIComponent(request.basePath)}`, {

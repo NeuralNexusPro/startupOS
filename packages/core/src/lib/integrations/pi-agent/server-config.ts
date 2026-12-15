@@ -495,6 +495,8 @@ export function createRuntimeModel(
 		model = createAutoModel(modelId, options);
 	}
 
+	model = { ...model, input: llmConfig.supportsVision === true ? ["text", "image"] : ["text"] };
+
 	if (llmConfig.maxTokens) {
 		model.maxTokens = llmConfig.maxTokens;
 	}

@@ -13,6 +13,7 @@ export type ChannelRuntimeTarget =
   | { kind: 'project-multi-agent'; projectId: string; runtime: 'collaboration' };
 
 export interface ChannelMessageContent {
+  images?: import("../../types/chat-image").ChatImageReference[];
   text?: string;
   attachmentRefs?: string[];
 }
@@ -44,7 +45,7 @@ export type AgentOutputEvent =
   | { type: 'hitl_request'; requestId: string; summary: string }
   | { type: 'completed'; resultRef: string }
   | { type: 'cancelled' }
-  | { type: 'failed'; safeCode: string; diagnosticId?: string };
+  | { type: 'failed'; safeCode: string; message?: string; diagnosticId?: string };
 
 export type FlowPacketKind = 'data' | 'complete' | 'error' | 'control';
 

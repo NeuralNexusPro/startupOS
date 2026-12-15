@@ -44,6 +44,7 @@ interface SessionIndexEntry {
   createdAt: number;
   updatedAt: number;
   messageCount: number;
+  userMessageCount?: number;
   summary?: string;
   agentType?: string;
   fileMtimeMs: number;
@@ -286,7 +287,17 @@ export class AgentSessionService {
    * Delete session
    */
   async deleteSession(sessionId: string, projectId?: string): Promise<boolean> {
-    return this.store.delete(this.getSessionPath(sessionId, projectId));
+    const sessionPath = this.getSessionPath(sessionId, projectId);
+    const existed = await this.store.exists(sessionPath);
+    if (!existed) {
+      return false;
+    }
+
+    const deleted = await this.store.delete(sessionPath);
+    if (deleted) {
+      await this.removeIndexEntry(sessionId, sessionPath);
+    }
+    return deleted;
   }
 
   /**
@@ -481,6 +492,9 @@ export class AgentSessionService {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       messageCount: session.messages?.length ?? 0,
+      userMessageCount: (session.messages ?? []).filter((message) =>
+        message.role === 'user' && !userMessageText(message).startsWith(INTERNAL_ROLE_INTRO_PREFIX)
+      ).length,
       summary: sessionTitle(session.messages ?? []) || session.summary,
       agentType: session.agentType,
     };
@@ -563,7 +577,7 @@ export class AgentSessionService {
 
       const validated = await Promise.all(sessionIds.map(async (sessionId) => {
         const entry = entries.get(sessionId);
-        if (!entry) {
+        if (!entry || typeof entry.userMessageCount !== 'number') {
           return null;
         }
         const stat = await this.store.stat(`${sessionsDir}${sessionId}.json`);
@@ -679,6 +693,30 @@ export class AgentSessionService {
     }
   }
 
+  private async removeIndexEntry(sessionId: string, sessionPath: string): Promise<void> {
+    try {
+      const sessionsDir = sessionPath.slice(0, sessionPath.lastIndexOf('/') + 1);
+      const indexPath = this.getIndexPath(sessionsDir);
+      const indexData = await this.store.read<SessionIndexFile>(indexPath);
+      if (indexData?.data?.version !== '1' || !Array.isArray(indexData.data.entries)) {
+        return;
+      }
+
+      const next = indexData.data.entries.filter((entry) => entry.sessionId !== sessionId);
+      if (next.length === indexData.data.entries.length) {
+        return;
+      }
+
+      await this.store.write(indexPath, {
+        version: '1' as const,
+        updatedAt: new Date().toISOString(),
+        entries: next,
+      });
+    } catch (error) {
+      console.warn('[AgentSessionService] Failed to remove session index entry:', error);
+    }
+  }
+
   private indexEntryToListItem(entry: SessionIndexEntry): SessionListItem {
     return {
       sessionId: entry.sessionId,
@@ -688,6 +726,7 @@ export class AgentSessionService {
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
       messageCount: entry.messageCount,
+      userMessageCount: entry.userMessageCount,
       summary: entry.summary,
       agentType: entry.agentType,
     };

@@ -16,6 +16,7 @@ vi.mock('@originos/core/lib/integrations/electron/services/project', () => ({
   updateProject: vi.fn(),
 }));
 vi.mock('@/store/settingsStore', () => ({
+  useSessionVision: () => undefined,
   useSettingsStore: (selector: (store: { getEffectiveConfig: () => object }) => unknown) =>
     selector({ getEffectiveConfig: () => ({}) }),
 }));
@@ -53,13 +54,15 @@ vi.mock('../ResizableLayout', () => ({
 vi.mock('../CUIDialogPanel', () => ({
   CUIDialogPanel: ({
     interviewComplete,
+    onSendMessage,
     onOpenSolutionDesign,
   }: {
+    onSendMessage: (text: string, images?: { path: string; mimeType: 'image/png' }[]) => Promise<void>;
     interviewComplete?: boolean;
     onOpenSolutionDesign?: () => void;
   }) => interviewComplete ? (
     <button type="button" onClick={onOpenSolutionDesign}>进入解决方案设计</button>
-  ) : null,
+  ) : <button onClick={() => void onSendMessage('', [{ path: 'a.png', mimeType: 'image/png' }])}>发送图片</button>,
 }));
 vi.mock('../ArtifactDisplayPanel', () => ({ ArtifactDisplayPanel: () => null }));
 
@@ -171,4 +174,13 @@ describe('InterviewWindow solution handoff', () => {
     rerender(<InterviewWindow projectId="project-test" projectName="供应商项目" />);
     expect(await screen.findByRole('button', { name: '进入解决方案设计' })).toBeInTheDocument();
   });
+});
+
+it('forwards image-only interview messages to the persistent agent', async () => {
+  const send = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(usePersistentAgent).mockReturnValue({ isReady: true, isThinking: false, messages: [], toolExecutions: [], artifactVersion: 0, sendMessage: send, triggerGreeting: vi.fn().mockResolvedValue(undefined), abort: vi.fn() });
+  vi.mocked(loadProjectCanonicalOntology).mockResolvedValue({ entry: { kind: 'canonical', ontology: { ontologyId: 'ontology-test', ontologyVersion: '1.0.0', name: '项目', domainCount: 1, conceptCount: 1 } }, ontology: createOntology(false) });
+  render(<InterviewWindow projectId="images-project" projectName="项目" />);
+  fireEvent.click(await screen.findByText('发送图片'));
+  await waitFor(() => expect(send).toHaveBeenCalledWith('', [{ path: 'a.png', mimeType: 'image/png' }]));
 });
