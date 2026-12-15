@@ -39,6 +39,21 @@ function ledger(first: 'pending' | 'waiting_hitl' | 'completed', second: 'pendin
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('AgentCollaborationRunPanel', () => {
+  it('opens the selected historical run directly without writing a project', async () => {
+    const open = vi.fn();
+    const list = vi.fn(async () => ({ ok: true, json: async () => ({ data: [
+      ledger('pending', 'pending'), { ...ledger('completed', 'completed'), runId: 'older' },
+    ] }) }));
+    vi.stubGlobal('fetch', list);
+    render(<AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={open} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'older' } });
+    expect(screen.queryByRole('button', { name: /项目/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '在任务看板查看' }));
+    expect(open).toHaveBeenCalledWith('older');
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledWith('/api/agent-collaborations/runs?definitionId=collab-one');
+  });
+
   it('routes approval to the task board instead of approving in the builder', async () => {
     const onOpenTaskBoard = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async () => ({

@@ -1,66 +1,91 @@
-import { NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
 
+import { NextResponse } from 'next/server';
+
+import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
+import { resolveContractArtifactProjectPath } from '@originos/core/lib/features/project';
+import { getDataRoot } from '@originos/core/lib/paths';
 import {
   readSupervisorTaskBoard,
   synchronizeFormalRunSnapshot,
 } from '@originos/core/modules/collaboration-runtime/facade';
-import { resolveContractArtifactProjectPath } from '@originos/core/lib/features/project';
-import { getDataRoot } from '@originos/core/lib/paths';
+import { z } from 'zod';
+
 import { getProjectContractRuntimeComposition } from '@/services/ontologyCrossPackageService';
 
 export const dynamic = 'force-dynamic';
 
+const identifier = z.string().regex(collaborationIdPattern);
+const projectId = z.string().trim().min(1).refine((id) => !/[\/\\\0]/.test(id) && id !== '.' && id !== '..');
+const cursor = z.string().refine((value) => {
+  const [timestamp = '', definition, run, ...extra] = value.split('/');
+  const time = Date.parse(timestamp);
+  return Boolean(definition && run && !extra.length && collaborationIdPattern.test(definition)
+    && collaborationIdPattern.test(run) && Number.isFinite(time) && new Date(time).toISOString() === timestamp);
+});
+const boardQuery = z.union([
+  z.object({ projectId: projectId.optional() }).strict(),
+  z.object({ definitionId: identifier, runId: identifier }).strict(),
+  z.object({ cursor }).strict(),
+  z.object({ collaborationId: identifier, cursor: cursor.optional() }).strict(),
+]);
+
 export async function GET(request: Request): Promise<NextResponse> {
+  const params = new URL(request.url).searchParams;
+  const query = boardQuery.safeParse(Object.fromEntries(params));
+  if (!query.success || [...params.keys()].some((key) => params.getAll(key).length !== 1)) {
+    return NextResponse.json({ error: '看板查询参数无效' }, { status: 400 });
+  }
+  const scope = query.data;
   try {
-    const projectId = new URL(request.url).searchParams.get('projectId')?.trim() || undefined;
-    return NextResponse.json(await readSupervisorTaskBoard(undefined, projectId));
+    const projection = 'definitionId' in scope || 'cursor' in scope || 'collaborationId' in scope
+      ? await readSupervisorTaskBoard(undefined, undefined, scope)
+      : await readSupervisorTaskBoard(undefined, scope.projectId);
+    return NextResponse.json(projection);
   } catch (error) {
+    const missing = 'definitionId' in scope && ((error as NodeJS.ErrnoException)?.code === 'ENOENT'
+      || (error instanceof Error && error.message === '协作运行绑定不存在'));
     return NextResponse.json(
       { error: error instanceof Error ? error.message : '无法读取 Supervisor 任务看板' },
-      { status: 500 },
+      { status: missing ? 404 : 500 },
     );
   }
 }
 
-interface ResolveHitlBody {
-  action?: 'resolve-hitl' | 'resolve-artifact' | 'retry-run';
-  projectId?: string;
-  artifactRef?: string;
-  runId?: string;
-  requestId?: string;
-  attemptId?: string;
-  leaseEpoch?: number;
-  answer?: string;
-}
+const text = z.string().trim().min(1);
+const boardCommand = z.union([
+  z.object({ action: z.literal('resolve-artifact'), projectId, artifactRef: text }).strict(),
+  z.object({ action: z.literal('retry-run'), projectId, runId: text }).strict(),
+  z.object({
+    action: z.literal('resolve-hitl').optional(), projectId, runId: text, requestId: text, attemptId: text,
+    leaseEpoch: z.number().int().safe().nonnegative(), answer: text,
+    eventId: z.string().optional(), options: z.array(z.string()).optional(),
+  }).strict(),
+]);
 
 function hitlDecision(answer: string): 'approve' | 'reject' | 'edit' | null {
   const normalized = answer.trim().toLowerCase();
-  if (!normalized) return null;
-  if (['approve', '批准', '同意', '确认', '继续', '可以', 'yes', 'y'].includes(normalized)) return 'approve';
-  if (['reject', '拒绝', '不同意', '驳回', '停止', 'no', 'n'].includes(normalized)) return 'reject';
+  if (!normalized) {return null;}
+  if (['approve', '批准', '同意', '确认', '继续', '可以', 'yes', 'y'].includes(normalized)) {return 'approve';}
+  if (['reject', '拒绝', '不同意', '驳回', '停止', 'no', 'n'].includes(normalized)) {return 'reject';}
   return 'edit';
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
+  const parsed = boardCommand.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) {return NextResponse.json({ error: '看板操作或参数无效' }, { status: 400 });}
+  const body = parsed.data;
+  const { projectId } = body;
   try {
-    const body = await request.json() as ResolveHitlBody;
-    const projectId = body.projectId?.trim();
     if (body.action === 'resolve-artifact') {
-      const artifactRef = body.artifactRef?.trim();
-      if (!projectId || !artifactRef) {
-        return NextResponse.json({ error: '缺少项目或产物引用。' }, { status: 400 });
-      }
+      const { artifactRef } = body;
       return NextResponse.json({
         success: true,
         path: resolveContractArtifactProjectPath(getDataRoot(), projectId, artifactRef),
       });
     }
     if (body.action === 'retry-run') {
-      const runId = body.runId?.trim();
-      if (!projectId || !runId) {
-        return NextResponse.json({ error: '缺少项目或 Run。' }, { status: 400 });
-      }
+      const { runId } = body;
       const { executionPort, supervisorWorkItems } = getProjectContractRuntimeComposition();
       const current = await executionPort.inspect(runId);
       if (current.projectId !== projectId) {
@@ -73,12 +98,9 @@ export async function POST(request: Request): Promise<NextResponse> {
       await synchronizeFormalRunSnapshot(snapshot);
       return NextResponse.json({ success: true, data: snapshot });
     }
-    const runId = body.runId?.trim();
-    const requestId = body.requestId?.trim();
-    const attemptId = body.attemptId?.trim();
-    const answer = body.answer?.trim() ?? '';
+    const { runId, requestId, attemptId, answer } = body;
     const decision = hitlDecision(answer);
-    if (!projectId || !runId || !requestId || !attemptId || !Number.isInteger(body.leaseEpoch) || !decision) {
+    if (!decision) {
       return NextResponse.json({ error: '请选择“同意”“拒绝”，或填写具体修改意见。' }, { status: 400 });
     }
     const { executionPort, supervisorWorkItems } = getProjectContractRuntimeComposition();
@@ -93,7 +115,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       runId,
       requestId,
       attemptId,
-      leaseEpoch: body.leaseEpoch!,
+      leaseEpoch: body.leaseEpoch,
       decision,
       decisionRef: `task-board:${requestId}:${decision}${editedPayloadHash ? `:${editedPayloadHash}` : ''}`,
       ...(editedPayloadHash ? { editedPayloadHash } : {}),

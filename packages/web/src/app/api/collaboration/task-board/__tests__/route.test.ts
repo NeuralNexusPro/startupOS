@@ -19,7 +19,8 @@ vi.mock('@/services/ontologyCrossPackageService', () => ({
   }),
 }));
 
-const { POST } = await import('../route');
+const { GET, POST } = await import('../route');
+const { readSupervisorTaskBoard } = await import('@originos/core/modules/collaboration-runtime/facade');
 
 describe('POST /api/collaboration/task-board', () => {
   beforeEach(() => {
@@ -104,5 +105,62 @@ describe('POST /api/collaboration/task-board', () => {
     expect(await response.json()).toMatchObject({
       path: 'projects/proj-a/collaboration-artifacts/run-a/T1/attempt-a.json',
     });
+  });
+});
+
+const url = 'http://localhost/api/collaboration/task-board';
+const cursor = '2026-12-14T08:10:15.103Z/writing/run-a';
+const readBoard = vi.mocked(readSupervisorTaskBoard);
+const get = (query: string): Promise<Response> => GET(new Request(`${url}?${query}`));
+
+describe('task board scope', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it('routes global, project, run detail and paged projections without issuing commands', async () => {
+    const projection = { projects: [], standaloneRuns: [], taskCount: 0, generatedAt: new Date().toISOString(), nextCursor: cursor };
+    readBoard.mockResolvedValue(projection);
+    expect(await (await get('')).json()).toEqual(projection);
+    expect(readBoard).toHaveBeenLastCalledWith(undefined, undefined);
+    expect((await get('projectId=p')).status).toBe(200);
+    expect(readBoard).toHaveBeenLastCalledWith(undefined, 'p');
+    expect((await get('definitionId=writing&runId=run-a')).status).toBe(200);
+    expect(readBoard).toHaveBeenLastCalledWith(undefined, undefined, { definitionId: 'writing', runId: 'run-a' });
+    expect((await get(new URLSearchParams({ cursor }).toString())).status).toBe(200);
+    expect(readBoard).toHaveBeenLastCalledWith(undefined, undefined, { cursor });
+    expect((await get(`collaborationId=writing&cursor=${cursor}`)).status).toBe(200);
+    expect(readBoard).toHaveBeenLastCalledWith(undefined, undefined, { collaborationId: 'writing', cursor });
+    expect(advanceRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects mixed, duplicate and malformed scopes', async () => {
+    for (const query of [
+      'projectId=a&collaborationId=b', 'collaborationId=../a', 'collaborationId=a&runId=b',
+      'projectId=a&runId=b', 'projectId=a&definitionId=b&runId=c', `projectId=p&cursor=${cursor}`,
+      `definitionId=b&runId=c&cursor=${cursor}`, 'projectId=a&projectId=b', 'definitionId=a', 'runId=b', 'projectId=',
+      'cursor=not-a-page', 'cursor=2026-02-31T08:10:15.103Z/def/run', `cursor=${cursor}/more`,
+      'definitionId=a&runId=../b', 'requestId=123', 'cursor=2026-12-14T08:10:15.103Z/../bad',
+    ]) {expect((await get(query)).status).toBe(400);}
+    expect(readBoard).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes missing detail from corrupted projections', async () => {
+    const detail = 'definitionId=writing&runId=run-a';
+    readBoard.mockRejectedValueOnce(new Error('协作运行绑定不存在'))
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }))
+      .mockRejectedValueOnce(new Error('协作运行绑定已损坏'));
+    expect((await get(detail)).status).toBe(404);
+    expect((await get(detail)).status).toBe(404);
+    expect((await get(detail)).status).toBe(500);
+  });
+
+  it('never treats unknown actions as formal approvals and rejects cross-project requests', async () => {
+    const payload = { projectId: 'p', runId: 'r', requestId: 'q', attemptId: 'a', leaseEpoch: 1, answer: '同意' };
+    const post = (body: unknown): Promise<Response> => POST(new Request(url, { method: 'POST', body: JSON.stringify(body) }));
+    expect((await post({ ...payload, action: 'unknown' })).status).toBe(400);
+    expect((await post({ ...payload, runId: 1 })).status).toBe(400);
+    expect(inspect).not.toHaveBeenCalled();
+    inspect.mockResolvedValueOnce({ projectId: 'other' });
+    expect((await post(payload)).status).toBe(409);
+    expect(resolveHitl).not.toHaveBeenCalled();
   });
 });

@@ -20,12 +20,20 @@ export interface CollaborationDelivery {
   notificationConnectorIds: string[];
 }
 
+/** Optional presentation metadata. Never used to resolve execution order. */
+export interface CollaborationEditorLayout {
+  schemaVersion: 1;
+  nodes: Record<string, { x: number; y: number }>;
+  viewport: { x: number; y: number; zoom: number };
+}
+
 export interface AgentCollaborationDefinition {
   id: string;
   name: string;
   goal: string;
   finalDeliverable: string;
   deliveries: CollaborationDelivery[];
+  editorLayout?: CollaborationEditorLayout;
   version: number;
   status: 'draft' | 'published';
   createdAt: string;

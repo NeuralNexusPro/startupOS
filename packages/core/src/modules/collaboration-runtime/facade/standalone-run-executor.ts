@@ -19,12 +19,21 @@ const defaultPorts: StandaloneRunExecutionPorts = {
   resolveIdentity: (item) => resolveStandaloneWorkerIdentity(item),
 };
 
+interface StandaloneExecutionInput {
+  definitionId: string;
+  runId: string;
+  workItemId: string;
+  operationId: string;
+  /** An automatic advance may only claim the pending attempt it originally saw. */
+  pendingRevision?: number;
+}
+
 const activeExecutions = new Map<string, Promise<StandaloneRunLedger>>();
 
 /** Execute one ready delivery. The ledger, never the Worker reply, decides acceptance. */
 export function executeStandaloneWorkItem(
   store: CollaborationExecutionStore,
-  input: { definitionId: string; runId: string; workItemId: string; operationId: string },
+  input: StandaloneExecutionInput,
   root = getDataRoot(),
   ports: StandaloneRunExecutionPorts = defaultPorts,
 ): Promise<StandaloneRunLedger> {
@@ -41,7 +50,7 @@ export function executeStandaloneWorkItem(
 
 async function runStandaloneWorkItem(
   store: CollaborationExecutionStore,
-  input: { definitionId: string; runId: string; workItemId: string; operationId: string },
+  input: StandaloneExecutionInput,
   root: string,
   ports: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
@@ -50,6 +59,7 @@ async function runStandaloneWorkItem(
   const before = await store.inspectStandaloneRun(input.definitionId, input.runId);
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
+  if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
   const priorClaim = before.operations.find((operation) => operation.operationId === input.operationId);
   if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status !== 'running') {
     return before;
@@ -60,27 +70,30 @@ async function runStandaloneWorkItem(
   }
   const step = binding.plan.levels.flat().find((candidate) => candidate.deliveryId === item.deliveryId);
   if (!step) throw new Error('交付工作项不在冻结计划中');
-  const identity = await ports.resolveIdentity(item);
   const payloadHash = createHash('sha256').update(JSON.stringify({
-    definitionVersion: binding.definitionVersion, step, goal: binding.plan.goal,
+    definitionVersion: binding.definitionVersion, step, goal: binding.plan.goal, boardRequest: binding.boardRequest,
   })).digest('hex');
   const claimed = await store.claimStandaloneWorkItem({
-    ...input, payloadHash, expectedRunRevision: before.revision,
+    ...input, payloadHash, requireNewClaim: true, expectedRunRevision: before.revision,
     expectedWorkItemRevision: item.revision,
   });
   const active = claimed.workItems.find((candidate) => candidate.id === item.id)!;
   if (active.status !== 'running' || active.claimOperationId !== input.operationId) return claimed;
   try {
+    const identity = await ports.resolveIdentity(active);
     const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
-    const upstreamArtifacts = active.dependsOn.map((parent) => {
+    const upstreamArtifacts = await Promise.all(active.dependsOn.map(async (parent) => {
       const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
       if (!dependency || dependency.status !== 'completed') throw new Error('上游交付尚未验收通过');
       const relative = dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
-      return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined };
-    });
+      const evidence = binding.boardRequest && dependency.workerReceipt
+        ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
+      return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
+    }));
     const result = await ports.worker.execute({
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
+      ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
       artifactRoot, upstreamArtifacts, identity,
     });
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);

@@ -35,8 +35,9 @@ vi.mock('@originos/core/modules/collaboration-runtime/ui/TopologyGraph', () => (
   ),
 }));
 
-import type { SupervisorTaskBoardProject } from '@originos/core/modules/collaboration-runtime/facade';
 import { openTaskArtifact, resolveProjectArtifactPath, restoredConversationEvents, SupervisorTaskBoardWindow } from '../SupervisorTaskBoardWindow';
+
+import type { SupervisorTaskBoardProject } from '@originos/core/modules/collaboration-runtime/facade';
 
 const projection = {
   generatedAt: '2026-10-13T00:00:00.000Z',
@@ -135,7 +136,7 @@ describe('SupervisorTaskBoardWindow', () => {
     }));
     vi.stubGlobal('fetch', fetchMock);
     const opened = await openTaskArtifact(
-      projection.projects[0].tasks[0] as never,
+      projection.projects[0]?.tasks[0] as never,
       'artifact://collaboration/proj-a/run-a/T1/attempt-a',
     );
     expect(opened).toBe(true);
@@ -148,7 +149,7 @@ describe('SupervisorTaskBoardWindow', () => {
 
   it('lets the user submit approve, reject, or free-form review content from task detail', async (): Promise<void> => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      if (init?.method === 'POST') return { ok: true, json: async () => ({ success: true }) };
+      if (init?.method === 'POST') {return { ok: true, json: async () => ({ success: true }) };}
       return { ok: true, json: async () => projection };
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -170,25 +171,25 @@ describe('SupervisorTaskBoardWindow', () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => projection })));
     render(<SupervisorTaskBoardWindow />);
 
-    expect(await screen.findByRole('heading', { name: '采购项目' })).toBeInTheDocument();
-    expect(screen.getByText('计划中')).toBeInTheDocument();
-    expect(screen.getByText('待处理')).toBeInTheDocument();
-    expect(screen.getByText('进行中')).toBeInTheDocument();
-    expect(screen.getByText('待自动验证')).toBeInTheDocument();
-    expect(screen.getByText('待人工确认')).toBeInTheDocument();
-    expect(screen.getByText('待 Supervisor 验收')).toBeInTheDocument();
-    expect(screen.getByText('退回修改')).toBeInTheDocument();
-    expect(screen.getByText('受阻')).toBeInTheDocument();
-    expect(within(screen.getByLabelText('待自动验证任务')).getByText('自动核验供应商资料')).toBeInTheDocument();
-    const hitlColumn = within(screen.getByLabelText('待人工确认任务'));
+    await screen.findByText('供应商材料核验');
+    const pending = within(screen.getByLabelText('待执行任务'));
+    expect(pending.getByText('暂无任务')).toBeInTheDocument();
+    const running = within(screen.getByLabelText('进行中任务'));
+    expect(running.getByText('待自动验证')).toBeInTheDocument();
+    expect(running.getByText('自动核验供应商资料')).toBeInTheDocument();
+    const hitlColumn = within(screen.getByLabelText('待验收任务'));
     expect(hitlColumn.getByText('等待用户确认准入')).toBeInTheDocument();
     expect(hitlColumn.getByText('质量复核确认')).toBeInTheDocument();
     expect(hitlColumn.getByText('等待用户确认')).toBeInTheDocument();
     expect(hitlColumn.getByText('等待质量负责人确认')).toBeInTheDocument();
-    expect(within(screen.getByLabelText('退回修改任务')).getByText('修订供应商结论')).toBeInTheDocument();
-    expect(within(screen.getByLabelText('待 Supervisor 验收任务')).getByText('等待 Supervisor 验收')).toBeInTheDocument();
-    expect(within(screen.getByLabelText('待 Supervisor 验收任务')).queryByText('等待外部授权')).not.toBeInTheDocument();
-    expect(within(screen.getByLabelText('受阻任务')).getByText('等待外部授权')).toBeInTheDocument();
+    expect(hitlColumn.getByText('待 Supervisor 验收')).toBeInTheDocument();
+    expect(hitlColumn.getByText('等待 Supervisor 验收')).toBeInTheDocument();
+    expect(hitlColumn.queryByText('等待外部授权')).not.toBeInTheDocument();
+    const attention = within(screen.getByLabelText('需处理任务'));
+    expect(attention.getByText('修订供应商结论')).toBeInTheDocument();
+    expect(attention.getByText('退回修改')).toBeInTheDocument();
+    expect(attention.getByText('等待外部授权')).toBeInTheDocument();
+    expect(attention.getByText('受阻')).toBeInTheDocument();
     fireEvent.click(screen.getByText('供应商材料核验'));
     expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('任务输入');
     expect(screen.getByRole('complementary', { name: '任务详情' })).toHaveTextContent('核验材料');
@@ -206,7 +207,7 @@ describe('SupervisorTaskBoardWindow', () => {
     fireEvent.change(screen.getByLabelText('搜索任务'), { target: { value: '准入结论' } });
     await waitFor(() => expect(screen.queryByText('供应商材料核验')).not.toBeInTheDocument());
     expect(screen.getByText('供应商准入结论')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '采购项目' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /采购项目.*供应商准入结论/ })).toBeInTheDocument();
   });
 
   it('reviews converted collaboration work in the existing board', async (): Promise<void> => {
@@ -249,7 +250,9 @@ describe('SupervisorTaskBoardWindow', () => {
 
   it('renders a fallback for invalid historical task timestamps', async (): Promise<void> => {
     const invalidTimeProjection = JSON.parse(JSON.stringify(projection)) as typeof projection;
-    invalidTimeProjection.projects[0].tasks[0].createdAt = 'invalid-date';
+    const first = invalidTimeProjection.projects[0]?.tasks[0];
+    if (!first) {throw new Error('缺少任务样本');}
+    first.createdAt = 'invalid-date';
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => invalidTimeProjection })));
 
     render(<SupervisorTaskBoardWindow />);
@@ -292,7 +295,7 @@ describe('SupervisorTaskBoardWindow', () => {
     expect(screen.getByRole('region', { name: '多 Agent 协同图' })).toHaveTextContent('采购专员');
     expect(screen.getByRole('region', { name: '多 Agent 协同图' })).toHaveTextContent('执行中');
     expect(screen.getByRole('tab', { name: '协同图' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.queryByRole('heading', { name: '采购项目' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('交付看板')).not.toBeInTheDocument();
     expect(screen.getByRole('complementary', { name: '协作对话' })).toHaveTextContent('Supervisor 实时消息');
     const liveConversation = screen.getByRole('region', { name: 'Supervisor 实时会话' });
     expect(liveConversation).toHaveAttribute('data-conversation-only', 'true');

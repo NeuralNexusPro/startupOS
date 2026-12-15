@@ -143,6 +143,10 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   }
 
   async inspectStandaloneRun(definitionId: string, runId: string): Promise<StandaloneRunLedger> {
+    return (await this.inspectStandaloneRunWithBinding(definitionId, runId)).ledger;
+  }
+
+  async inspectStandaloneRunWithBinding(definitionId: string, runId: string) {
     const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
     if (!binding) throw new Error('协作运行绑定不存在');
     const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, binding.scope, runId);
@@ -161,7 +165,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         || item.requiresHitl && item.approvalReceipt?.decision !== 'approve'))) {
       throw new Error('独立协作账本缺少交付验收回执');
     }
-    return snapshot;
+    return { binding, ledger: snapshot };
   }
 
   async listStandaloneRuns(definitionId: string): Promise<StandaloneRunLedger[]> {
@@ -220,6 +224,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     expectedRunRevision: number;
     expectedWorkItemRevision: number;
     leaseMs?: number;
+    requireNewClaim?: boolean;
   }): Promise<StandaloneRunLedger> {
     identifier(input.operationId, 'operationId');
     nonEmpty(input.payloadHash, 'payloadHash');
@@ -233,6 +238,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       if (previous) {
         if (previous.kind !== 'claim' || previous.workItemId !== input.workItemId
           || previous.payloadHash !== input.payloadHash) throw new Error('协作操作 ID 与已有请求冲突');
+        if (input.requireNewClaim) throw new CollaborationMutationConflictError('交付工作项已被认领');
         return current;
       }
       const item = current.workItems.find((entry) => entry.id === input.workItemId);
@@ -254,7 +260,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         ...current, status: 'running', revision: current.revision + 1,
         workItems: current.workItems.map((entry) => entry.id === item.id ? {
           ...entry, status: 'running' as const, revision: entry.revision + 1,
-          claimOperationId: input.operationId,
+          claimOperationId: input.operationId, failureReason: undefined,
           leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString(),
         } : entry),
         operations: [...current.operations, {
@@ -320,6 +326,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       const now = this.now();
       const nextItems = current.workItems.map((entry) => entry.id === item.id ? {
           ...entry, status, revision: entry.revision + 1,
+          approvalReceipt: undefined,
           machineReceipt: { operationId: input.operationId, status: check.status,
             checkedAt: now, reason: check.status === 'rework' ? check.reason : undefined },
           workerReceipt: evidenceRef && evidenceHash ? {

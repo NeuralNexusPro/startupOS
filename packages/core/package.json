@@ -20,6 +20,7 @@
     "./lib/integrations/pi-agent/chat-images": "./src/lib/integrations/pi-agent/chat-images.ts",
     "./lib/features/agent": "./src/lib/features/agent/index.ts",
     "./lib/features/agent-collaboration": "./src/lib/features/agent-collaboration/index.ts",
+    "./lib/features/agent-collaboration/editor": "./src/lib/features/agent-collaboration/editor.ts",
     "./lib/features/agent-collaboration/types": "./src/lib/features/agent-collaboration/types.ts",
     "./lib/features/agent/cognitive/pattern": "./src/lib/features/agent/cognitive/pattern/index.ts",
     "./lib/features/agent/defaults": "./src/lib/features/agent/defaults.ts",

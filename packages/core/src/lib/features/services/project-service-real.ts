@@ -19,7 +19,6 @@ import type {
   ProjectQuery,
 } from '../../../types/project';
 import { CanonicalOntologyStore } from '../ontology';
-import { getPublishedAgentCollaboration, readAgentCollaborationRunBinding } from '../agent-collaboration';
 
 // ============================================================================
 // Configuration
@@ -88,6 +87,7 @@ export const projectService = {
    * Create a new project
    */
   async createProject(request: CreateProjectRequest): Promise<Project> {
+    if (request.type === 'agent-collaboration') throw new Error('Agent 协作不属于项目，请从任务看板查看运行');
     await ensureDataDir();
 
     const projectId = generateProjectId();
@@ -262,6 +262,9 @@ export const projectService = {
         const content = await readFile(projectPath, 'utf-8');
         const project = JSON.parse(content) as Project;
 
+        // Legacy collaboration links have their own run ledger, not a project workspace.
+        if (project.type === 'agent-collaboration') continue;
+
         // Skip malformed project files (missing id or name)
         if (!project.id || typeof project.id !== 'string') continue;
         if (!project.name || typeof project.name !== 'string') continue;
@@ -405,25 +408,3 @@ export const projectService = {
     };
   },
 };
-
-/** Explicitly materialize a frozen collaboration run as a project. Repeated requests return the same project. */
-export async function createProjectFromCollaborationRun(definitionId: string, runId: string): Promise<Project> {
-  const binding = await readAgentCollaborationRunBinding(definitionId, runId);
-  if (!binding) throw new Error('协作运行不存在');
-  const definition = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion);
-  if (!definition) throw new Error('已发布的协作契约不存在');
-  await ensureDataDir();
-  const entries = await readdir(DATA_DIR, { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const project = await projectService.getProject(entry.name);
-    if (project?.type === 'agent-collaboration'
-      && project.metadata?.['collaborationDefinitionId'] === definitionId
-      && project.metadata?.['collaborationRunId'] === runId) return project;
-  }
-  return projectService.createProject({
-    name: definition.name, description: definition.goal, domain: 'Agent 协作', type: 'agent-collaboration',
-    metadata: { collaborationDefinitionId: definitionId, collaborationRunId: runId,
-      collaborationVersion: binding.definitionVersion },
-  });
-}

@@ -40,6 +40,8 @@ export default function OSHomePage() {
     showSettings,
     setShowSettings,
     dockGuideHighlight,
+    agentsLoading,
+    agentLoadError,
     userAgents,
     userSkills,
     loadUserAgents,
@@ -85,6 +87,9 @@ export default function OSHomePage() {
       recentProject={recentProject}
       projects={projects as never}
       userAgents={userAgents}
+      agentsLoading={agentsLoading}
+      agentLoadError={agentLoadError}
+      reloadAgents={loadUserAgents}
       userSkills={userSkills}
       llmConfigured={llmConfigured}
       showDesktopOnboarding={showDesktopOnboarding}

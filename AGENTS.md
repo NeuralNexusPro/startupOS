@@ -1,7 +1,7 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.6
-**日期：** 2026-09-29
+**版本：** 2.6.8
+**日期：** 2026-12-15
 **状态：** 强制执行
 
 > **单一事实源声明：** 本文件是 OriginOS 唯一的架构规约。根目录 `CLAUDE.md` 仅为工具兼容指针（内容为 `@AGENTS.md` 导入），不承载任何规约内容。历史版本（≤ 2.6.2）中与本文冲突的描述一律以本文为准。
@@ -668,6 +668,13 @@ CognitiveManager
 
 ### 5. 多 Agent 协作运行时架构
 
+独立协作的 Flow 编辑和校验使用 `@originos/core/lib/features/agent-collaboration/editor` 纯模块。服务端通过 `@originos/core/lib/features/agent-collaboration` 处理本地存储和发布。依赖以交付任务 `dependsOn` 为准，定义中的可选 `editorLayout` 仅保存节点位置与视口，不参与执行和验收。
+
+看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
+
+- `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
+- 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
+
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
 
 - **Session 层**：事件存储（JSONL）、共享黑板（Blackboard + Provenance + Append-Only）
@@ -1284,5 +1291,7 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-09-30（v2.6.6：AG.11 完成——`packages/service` 空壳删除、`packages/web/data` 运行数据副本移出 git、`.teamai/docs` 快照移出 git（`.gitignore` 增 `.teamai/`）、knip dead-code 基线入库（`knip.json` + story AG.11 基线报告，只记录不阻塞）；目录树与数据存储章节同步）
+**最后更新：** 2026-12-15（v2.6.8：ACB.5 明确独立协作与项目目录的边界）
+
+**上次更新：** 2026-09-30（v2.6.6：AG.11 完成——`packages/service` 空壳删除、`packages/web/data` 运行数据副本移出 git、`.teamai/docs` 快照移出 git（`.gitignore` 增 `.teamai/`）、knip dead-code 基线入库（`knip.json` + story AG.11 基线报告，只记录不阻塞）；目录树与数据存储章节同步）
 **下次审查：** Story AG.10 / AG.11 完成后

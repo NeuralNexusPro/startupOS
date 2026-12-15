@@ -20,7 +20,23 @@ import { CollaborationExecutionStore } from '../contract-execution';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 
 describe('readSupervisorTaskBoard', () => {
-  it('projects a converted collaboration into the existing project columns', async () => {
+  it('lists empty projects once without creating tasks or treating orphan folders as projects', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'originos-empty-board-'));
+    const directory = path.join(root, 'projects');
+    await mkdir(path.join(directory, 'fresh'), { recursive: true });
+    await mkdir(path.join(directory, 'orphan'));
+    await writeFile(path.join(directory, 'fresh', 'project.json'), JSON.stringify({ id: 'fresh', name: '新项目' }));
+    await writeFile(path.join(directory, 'fresh.json'), JSON.stringify({ id: 'fresh', name: '旧名称' }));
+    await writeFile(path.join(directory, 'legacy.json'), JSON.stringify({ id: 'legacy', name: '旧项目' }));
+    const board = await readSupervisorTaskBoard(root);
+    expect(board.taskCount).toBe(0);
+    expect(board.projects.map(project => project.projectName)).toEqual(['新项目', '旧项目']);
+    expect((await readSupervisorTaskBoard(root, 'fresh')).projects).toMatchObject([
+      { projectId: 'fresh', source: 'supervisor', tasks: [], conversations: [], sessionCount: 0 },
+    ]);
+  });
+
+  it('shows a legacy collaboration as an independent run and preserves old deep links', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'originos-acb-board-'));
     await saveAgentCollaboration({ id: 'collab-one', name: '写作协作', goal: '完成短文', finalDeliverable: '短文', status: 'draft',
       deliveries: [
@@ -43,15 +59,17 @@ describe('readSupervisorTaskBoard', () => {
     await writeFile(path.join(project, 'project.json'), JSON.stringify({ id: 'proj-acb', name: '写作协作',
       type: 'agent-collaboration', metadata: { collaborationDefinitionId: 'collab-one', collaborationRunId: binding.runId } }));
     const board = await readSupervisorTaskBoard(root);
-    expect(board.projects[0]).toMatchObject({ projectId: 'proj-acb', projectName: '写作协作' });
-    expect(board.projects[0]?.tasks.map((task) => [task.title, task.status, task.source])).toEqual([
+    expect(board.projects).toEqual([]);
+    expect(board.standaloneRuns).toHaveLength(1);
+    expect(board.standaloneRuns?.[0]).toMatchObject({ runId: binding.runId, name: '写作协作' });
+    expect(board.standaloneRuns?.[0]?.tasks.map((task) => [task.title, task.status, task.source])).toEqual([
       ['提纲', 'pending', 'standalone'], ['正文', 'planned', 'standalone'],
     ]);
-    expect(board.projects[0]?.tasks[0]?.standalone).toMatchObject({
+    expect(board.standaloneRuns?.[0]?.tasks[0]?.standalone).toMatchObject({
       artifactName: '提纲', criteria: ['结构清晰'], upstream: [], downstream: ['正文'],
     });
     expect((await readSupervisorTaskBoard(root, 'proj-acb')).taskCount).toBe(2);
-    const first = board.projects[0]!.tasks[0]!;
+    const first = board.standaloneRuns![0]!.tasks[0]!;
     await store.claimStandaloneWorkItem({ definitionId: 'collab-one', runId: binding.runId,
       workItemId: first.id, operationId: 'claim-outline', payloadHash: 'claim-outline',
       expectedRunRevision: 0, expectedWorkItemRevision: 0 });
@@ -123,6 +141,24 @@ describe('readSupervisorTaskBoard', () => {
     const scopedProjection = await readSupervisorTaskBoard(root, 'proj-a');
     expect(scopedProjection.projects.map((item) => item.projectId)).toEqual(['proj-a']);
     expect((await readSupervisorTaskBoard(root, 'missing-project')).projects).toEqual([]);
+  });
+
+  it('separates requests within one session while preserving parallel subtasks and legacy orphans', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'originos-board-turns-'));
+    const session = path.join(root, 'projects', 'proj-a', 'collaboration-sessions', 's');
+    await mkdir(session, { recursive: true });
+    const timestamp = '2026-12-15T00:00:00.000Z';
+    const input = (message: string) => ({ type: 'USER_INPUT', source: 'user', payload: { message } });
+    const create = (id: string) => ({ type: 'TASK_CREATED', source: 'supervisor', payload: {
+      task: { id, description: id, status: 'pending', createdAt: timestamp },
+    } });
+    const events = [create('legacy'), input('准备材料'), create('a'), create('b'), input('复查结论'), create('c')];
+    await writeFile(path.join(session, 'events.jsonl'), events.map((event, seq) =>
+      JSON.stringify({ ...event, id: `e-${seq}`, timestamp, seq, sessionId: 's' })).join('\n'));
+    const board = await readSupervisorTaskBoard(root);
+    const tasks = board.projects[0]!.tasks;
+    expect(tasks.map(task => task.parentTask?.id)).toEqual([undefined, 'e-1', 'e-1', 'e-4']);
+    expect(tasks.at(-1)?.parentTask?.title).toBe('复查结论');
   });
 
   it('projects frozen contract statuses and the exact pending acceptance subject', async () => {
@@ -246,6 +282,7 @@ describe('readSupervisorTaskBoard', () => {
       mode: 'role', approverRole: 'reviewer-role', approverName: '质量负责人',
     });
     expect(tasks.every((task) => task.source === 'contract')).toBe(true);
+    expect(tasks.map(task => task.parentTask?.id)).toEqual(Array(4).fill('project-task-1'));
   });
 
   it('presents contract worker content and keeps internal receipt envelopes out of file products', async () => {

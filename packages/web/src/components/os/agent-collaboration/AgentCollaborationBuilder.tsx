@@ -1,175 +1,266 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Check, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 
-import type { AgentCollaborationDefinition, AgentCollaborationExecutionPlan, CollaborationDelivery, CollaborationValidationIssue, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration';
+import { validateAgentCollaboration } from '@originos/core/lib/features/agent-collaboration/editor';
+import { AlertCircle, Check, ChevronDown, ChevronUp, ListChecks, PanelLeft, Pencil, Play, Plus, Redo2, Undo2, X } from 'lucide-react';
+import { useStore } from 'zustand';
+
+import { definitions } from '@/services/agent-collaboration/definitions';
+import { createBuilderStore } from '@/store/agentCollaborationBuilderStore';
+
+import { Button } from '@/components/ui/button';
+
 import { AgentCollaborationRunPanel } from './AgentCollaborationRunPanel';
+import { CollaborationFlow } from './flow';
 
-interface AvailableAgent { id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }
+import type { AgentCollaborationExecutionPlan } from '@originos/core/lib/features/agent-collaboration';
+import type { AgentCollaborationDefinition as Definition, CollaborationValidationIssue as Issue } from '@originos/core/lib/features/agent-collaboration/types';
+
 interface Props {
-  agents: AvailableAgent[];
-  onOpenTaskBoard: (selection?: { definition: AgentCollaborationDefinition; runId: string }) => void;
+  agents: Array<{ id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }>;
+  leaveGuard?: MutableRefObject<((proceed: () => void) => void) | null>;
+  onOpenTaskBoard: (selection?: { definition: Definition; runId: string }) => void;
+  onManageAgents?: () => void;
+  agentsLoading?: boolean;
+  agentLoadError?: boolean;
+  reloadAgents?: () => void;
 }
 
-function emptyDelivery(agentId = ''): CollaborationDelivery {
-  return {
-    id: `delivery-${crypto.randomUUID()}`, agentId, title: '', artifactName: '',
-    artifactPath: '', externalInputs: [],
-    criteria: [{ id: `criterion-${crypto.randomUUID()}`, description: '', check: 'human' }],
-    dependsOn: [], requiresHitl: true, approverName: '', notificationConnectorIds: [],
-  };
-}
+type Panel = 'list' | 'goals' | 'issues' | 'runs' | null;
+const fields = { name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物' } as const;
+const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2 focus-visible:outline-ring';
 
-function issueLabel(issue: CollaborationValidationIssue): string {
-  const match = /^deliveries\[(\d+)\](?:\.(.*))?$/.exec(issue.path);
-  if (!match) return ({ name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物', deliveries: '交付任务' } as Record<string, string>)[issue.path] ?? issue.path;
-  const field = match[2] ?? '';
-  const label = ({ agentId: '负责助手', title: '任务名称', artifactName: '交付物名称', artifactPath: '产物相对路径', externalInputs: '外部输入', criteria: '完成标准', requiresHitl: '人工确认', approverName: '审批人', dependsOn: '上游交付' } as Record<string, string>)[field.split('[')[0] ?? ''] ?? field;
-  return `交付任务 ${Number(match[1]) + 1}${label ? ` · ${label}` : ''}`;
-}
-
-export function AgentCollaborationBuilder({ agents, onOpenTaskBoard }: Props): React.JSX.Element {
-  const [saved, setSaved] = useState<AgentCollaborationDefinition[]>([]);
-  const [id, setId] = useState<string>();
-  const [name, setName] = useState('');
-  const [goal, setGoal] = useState('');
-  const [finalDeliverable, setFinalDeliverable] = useState('');
-  const [deliveries, setDeliveries] = useState<CollaborationDelivery[]>([]);
-  const [busy, setBusy] = useState(false);
+const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & { definition: Definition }): React.JSX.Element => {
+  const [plan, setPlan] = useState<AgentCollaborationExecutionPlan>();
   const [error, setError] = useState('');
-  const [issues, setIssues] = useState<CollaborationValidationIssue[]>([]);
-  const [notice, setNotice] = useState('');
-  const [plan, setPlan] = useState<AgentCollaborationExecutionPlan | null>(null);
-  const selected = saved.find((item) => item.id === id);
+  useEffect(() => {
+    const controller = new AbortController();
+    void definitions.plan(definition, controller.signal).then(setPlan).catch((reason: unknown) => {
+      if (!controller.signal.aborted) {setError(reason instanceof Error ? reason.message : '无法预览执行顺序');}
+    });
+    return () => controller.abort();
+  }, [definition]);
+  const board = (runId: string): void => onOpenTaskBoard({ definition, runId });
+  return <>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {plan && <details className="mb-4 text-sm"><summary className="cursor-pointer font-medium">执行顺序 · {plan.levels.length} 个阶段</summary>
+      <ol className="mt-2 list-inside list-decimal space-y-1 text-muted-foreground">{plan.levels.map((level, i) => <li key={i}>{level.map(step => step.title).join('、')}</li>)}</ol>
+    </details>}
+    <AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={board} />
+  </>;
+}
 
-  const load = useCallback(async (): Promise<void> => {
-    try {
-      const response = await fetch('/api/agent-collaborations');
-      const result = await response.json() as { data?: AgentCollaborationDefinition[]; error?: string };
-      if (!response.ok) throw new Error(result.error || '无法读取协作');
-      setSaved(result.data ?? []);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法读取协作'); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
+export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAgents, leaveGuard, agentsLoading, agentLoadError, reloadAgents }: Props): React.JSX.Element => {
+  const [store] = useState(createBuilderStore);
+  const { definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history } = useStore(store);
+  const [panel, setPanel] = useState<Panel>(null);
+  const [focusIssue, setFocusIssue] = useState<Issue | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const goalEditor = useRef<HTMLDivElement>(null);
+  const sheet = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (panel) {
+      const focus = document.activeElement;
+      if (focus instanceof HTMLButtonElement && !sheet.current?.contains(focus)) {trigger.current = focus;}
+      sheet.current?.querySelector<HTMLElement>('input, button:not([disabled])')?.focus({ preventScroll: true });
+    } else {
+      trigger.current?.focus({ preventScroll: true });
+      trigger.current = null;
+    }
+  }, [panel]);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const next = useRef<(() => void) | null>(null);
+  const dirty = definition !== baseline;
+  const published = definition.status === 'published';
+  const busy = pending !== null;
+  const toggle = (value: Panel): void => setPanel(current => current === value ? null : value);
+  const waitingForAgents = agentsLoading || agentLoadError;
+  const agentIds = useMemo(() => new Set(agents.filter(a => a.agentType !== 'unknown').map(a => a.id)), [agents]);
+  const issues = useMemo(() => {
+    if (!initialized || published || waitingForAgents) {return [];}
+    const local = validateAgentCollaboration(definition, agentIds);
+    return [...local, ...serverIssues.filter(issue => !local.some(item => item.path === issue.path && item.message === issue.message))];
+  }, [definition, agentIds, serverIssues, initialized, published, waitingForAgents]);
 
-  const update = (deliveryId: string, patch: Partial<CollaborationDelivery>): void => {
-    setDeliveries((current) => current.map((item) => item.id === deliveryId ? { ...item, ...patch } : item));
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true); setListError(false);
+    const firstLoad = !store.getState().initialized;
+    void load(controller.signal).then(() => {
+      const { items: saved, definition: current } = store.getState();
+      if (!controller.signal.aborted && firstLoad && saved[0] === current) {setPanel('list');}
+    }).catch(() => {
+      if (!controller.signal.aborted) {setListError(true);}
+    }).finally(() => { if (!controller.signal.aborted) {setLoading(false);} });
+    return () => controller.abort();
+  }, [load, attempt, store]);
+
+  const guard = useCallback((proceed: () => void) => {
+    const state = store.getState();
+    if (state.pending) {return;}
+    if (state.definition === state.baseline) { proceed(); return; }
+    next.current = proceed;
+    dialog.current?.showModal();
+  }, [store]);
+  useLayoutEffect(() => {
+    if (!leaveGuard) {return;}
+    leaveGuard.current = guard;
+    return () => { leaveGuard.current = null; };
+  }, [guard, leaveGuard]);
+  useEffect(() => {
+    if (!dirty && !busy) {return;}
+    const protect = (event: BeforeUnloadEvent): void => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', protect);
+    return () => window.removeEventListener('beforeunload', protect);
+  }, [busy, dirty]);
+  const open = (item?: Definition): void => guard(() => {
+    select(item); setPanel(null); setFocusIssue(null);
+  });
+  const leave = async (save: boolean): Promise<void> => {
+    if (save && !await write('save')) {return;}
+    dialog.current?.close(); next.current?.(); next.current = null;
   };
-  const updateCriterion = (delivery: CollaborationDelivery, criterionId: string, patch: Partial<DeliveryCriterion>): void => {
-    const criteria = delivery.criteria.map((criterion) => criterion.id === criterionId ? { ...criterion, ...patch } : criterion);
-    update(delivery.id, { criteria, requiresHitl: criteria.some((criterion) => criterion.check === 'human') || delivery.requiresHitl });
+  const locate = (issue: Issue): void => {
+    if (Object.hasOwn(fields, issue.path)) {
+      setPanel('goals');
+      requestAnimationFrame(() => goalEditor.current?.querySelector<HTMLElement>(`[name="${issue.path}"]`)?.focus());
+    } else {
+      setPanel(null); setFocusIssue({ ...issue });
+    }
   };
-  const select = (item: AgentCollaborationDefinition): void => {
-    setId(item.id); setName(item.name); setGoal(item.goal);
-    setFinalDeliverable(item.finalDeliverable); setDeliveries(item.deliveries);
-    setNotice(''); setError(''); setIssues([]); setPlan(null);
+  const publish = async (): Promise<void> => {
+    if (issues.length) { setPanel('issues'); return; }
+    if (await write('publish')) { setPanel(null); setFocusIssue(null); }
+    else if (store.getState().serverIssues.length) {setPanel('issues');}
   };
-  const startNew = (): void => {
-    setId(undefined); setName(''); setGoal(''); setFinalDeliverable('');
-    setDeliveries([]); setNotice(''); setError(''); setIssues([]); setPlan(null);
-  };
-  const save = async (): Promise<void> => {
-    setBusy(true); setError(''); setIssues([]); setNotice('');
-    try {
-      const response = await fetch('/api/agent-collaborations', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id, name, goal, finalDeliverable, deliveries }),
-      });
-      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '保存失败');
-      setId(result.data.id); setNotice('协作草稿已保存');
-      await load();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败'); }
-    finally { setBusy(false); }
-  };
-  const changeVersion = async (action: 'publish' | 'revise'): Promise<void> => {
-    if (!id) return;
-    setBusy(true); setError(''); setIssues([]); setNotice('');
-    try {
-      if (action === 'publish') {
-        const saveResponse = await fetch('/api/agent-collaborations', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id, name, goal, finalDeliverable, deliveries }),
-        });
-        const saveResult = await saveResponse.json() as { error?: string };
-        if (!saveResponse.ok) throw new Error(saveResult.error || '保存草稿失败');
+  const name = definition.name || '未命名协作';
+  const showStatus = dirty || Boolean(definition.updatedAt);
+  const status = pending ? '正在提交…' : dirty ? '未保存' : `已保存 ${new Date(definition.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+  return <section aria-label="构建 Agent 协作" className="relative flex h-full min-h-0 min-w-0 flex-col bg-card text-sm"
+    onKeyDown={event => {
+      if (dialog.current?.open) {return;}
+      if (event.key === 'Escape') {setPanel(null);}
+      if (!initialized || published || !(event.ctrlKey || event.metaKey)) {return;}
+      if (event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        // Inline node text commits on blur; submit that value, not the previous draft.
+        if (event.target instanceof HTMLInputElement && event.target.closest('.react-flow__node')) event.target.blur();
+        void write('save');
       }
-      const response = await fetch('/api/agent-collaborations', {
-        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, action }),
-      });
-      const result = await response.json() as { data?: AgentCollaborationDefinition; error?: string; issues?: CollaborationValidationIssue[] };
-      if (!response.ok || !result.data) {
-        setIssues(result.issues ?? []);
-        throw new Error(result.error || '操作失败');
+      if (event.key.toLowerCase() === 'z' && !(event.target as HTMLElement).closest('input,textarea,[contenteditable]')) {
+        event.preventDefault(); history(event.shiftKey ? 'redo' : 'undo');
       }
-      select(result.data);
-      setNotice(action === 'publish' ? `协作契约 v${result.data.version} 已发布` : `已创建 v${result.data.version} 草稿`);
-      await load();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '操作失败'); }
-    finally { setBusy(false); }
-  };
-  const previewPlan = async (): Promise<void> => {
-    if (!selected || selected.status !== 'published') return;
-    setBusy(true); setError(''); setPlan(null);
-    try {
-      const query = new URLSearchParams({ view: 'plan', id: selected.id, version: String(selected.version) });
-      const response = await fetch(`/api/agent-collaborations?${query}`);
-      const result = await response.json() as { data?: AgentCollaborationExecutionPlan; error?: string };
-      if (!response.ok || !result.data) throw new Error(result.error || '无法生成执行计划');
-      setPlan(result.data);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法生成执行计划'); }
-    finally { setBusy(false); }
-  };
-
-  return <section aria-label="构建 Agent 协作" className="grid min-h-[34rem] gap-6 xl:grid-cols-[15rem_minmax(0,1fr)]">
-    <aside className="space-y-3 border-b border-border pb-5 xl:border-b-0 xl:border-r xl:pr-5">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-foreground">我的协作</h2>
-        <button type="button" onClick={startNew} className="rounded-lg p-2 text-primary hover:bg-primary/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" aria-label="新建协作"><Plus className="h-4 w-4" /></button>
-      </div>
-      {saved.length === 0 && <p className="text-sm leading-6 text-muted-foreground">先定义交付物，再安排助手协作。</p>}
-      {saved.map((item) => <button key={item.id} type="button" onClick={() => select(item)} aria-current={id === item.id ? 'true' : undefined} className={`w-full rounded-xl px-3 py-3 text-left text-sm ${id === item.id ? 'bg-primary/10 text-foreground' : 'text-muted-foreground hover:bg-secondary'}`}>
-        <span className="block font-medium">{item.name}</span><span className="mt-1 block text-xs">v{item.version} · {item.status === 'published' ? '已发布' : '草稿'} · {item.deliveries.length} 项交付任务</span>
-      </button>)}
-    </aside>
-    <div className="min-w-0 space-y-6">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="text-xl font-semibold text-foreground">定义协作交付</h2><p className="mt-1 text-sm text-muted-foreground">逐项写清谁交付什么、怎样算完成，以及是否需要你确认。</p></div>
-        <button type="button" onClick={() => onOpenTaskBoard()} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-foreground hover:bg-secondary">任务看板 <ArrowRight className="h-4 w-4" /></button>
-      </header>
-      {selected?.status === 'published' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-4 py-3 text-sm text-foreground"><span>v{selected.version} 已锁定。修改交付契约需创建新版本。</span><div className="flex gap-4"><button type="button" onClick={() => void previewPlan()} disabled={busy} className="font-medium text-primary disabled:opacity-50">预览执行顺序</button><button type="button" onClick={() => void changeVersion('revise')} disabled={busy} className="font-medium text-primary disabled:opacity-50">创建新版本</button></div></div>}
-      {issues.length > 0 && <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"><p className="font-medium">请修正以下交付契约内容：</p><ul className="mt-2 list-disc space-y-1 pl-5">{issues.map((issue, index) => <li key={`${issue.path}-${index}`}>{issueLabel(issue)}：{issue.message}</li>)}</ul></div>}
-      {plan && <section aria-label="执行计划预览" className="space-y-3 rounded-xl border border-border bg-card p-4"><h3 className="font-semibold">v{plan.definitionVersion} 执行顺序</h3><p className="text-sm text-muted-foreground">仅预览已发布契约；尚未启动协作。</p>{plan.levels.map((level, index) => <div key={index} className="space-y-1 border-t border-border pt-3"><h4 className="text-sm font-medium">第 {index + 1} 阶段</h4>{level.map((step) => <p key={step.deliveryId} className="text-sm text-muted-foreground">{step.title} → {step.artifactName}{step.requiresHitl ? ' · 需人工验收' : ''}</p>)}</div>)}</section>}
-      {selected?.status === 'published' && <AgentCollaborationRunPanel key={`${selected.id}:${selected.version}`} definition={selected} onOpenTaskBoard={(runId) => onOpenTaskBoard({ definition: selected, runId })} onProjectCreated={(runId) => onOpenTaskBoard({ definition: selected, runId })} />}
-      <fieldset disabled={selected?.status === 'published'} className="space-y-6 disabled:opacity-70">
-      <div className="grid gap-4 md:grid-cols-2">
-        <label className="space-y-1 text-sm font-medium">协作名称<input value={name} onChange={(event) => setName(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：产品发布准备" /></label>
-        <label className="space-y-1 text-sm font-medium">最终交付物<input value={finalDeliverable} onChange={(event) => setFinalDeliverable(event.target.value)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="例如：可审核的发布方案" /></label>
-        <label className="space-y-1 text-sm font-medium md:col-span-2">协作目标<textarea value={goal} onChange={(event) => setGoal(event.target.value)} className="min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2 font-normal" placeholder="描述希望完成的工作和结果" /></label>
-      </div>
-      <div className="space-y-3">
-        <div className="flex items-center justify-between"><h3 className="text-base font-semibold">成员交付任务</h3><button type="button" onClick={() => setDeliveries((current) => [...current, emptyDelivery(agents[0]?.id)])} disabled={agents.length === 0} className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50"><Plus className="h-4 w-4" />添加交付任务</button></div>
-        {agents.length === 0 && <p className="rounded-xl bg-secondary px-4 py-4 text-sm text-muted-foreground">还没有可用助手。先在“我的助手”创建助手或专家。</p>}
-        {deliveries.map((item, index) => <div key={item.id} className="space-y-4 rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center justify-between"><h4 className="font-medium">交付任务 {index + 1}</h4><button type="button" onClick={() => setDeliveries((current) => current.filter((entry) => entry.id !== item.id))} aria-label={`删除交付任务 ${index + 1}`} className="rounded-lg p-2 text-muted-foreground hover:bg-secondary hover:text-foreground"><Trash2 className="h-4 w-4" /></button></div>
-          <div className="grid gap-3 md:grid-cols-2">
-            <label className="space-y-1 text-sm">负责助手<select value={item.agentId} onChange={(event) => update(item.id, { agentId: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="">请选择</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-            <label className="space-y-1 text-sm">任务名称<input value={item.title} onChange={(event) => update(item.id, { title: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
-            <label className="space-y-1 text-sm md:col-span-2">交付物名称<input value={item.artifactName} onChange={(event) => update(item.id, { artifactName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" /></label>
-            <label className="space-y-1 text-sm md:col-span-2">外部输入<textarea value={(item.externalInputs ?? []).join('\n')} onChange={(event) => update(item.id, { externalInputs: event.target.value ? event.target.value.split('\n') : [] })} className="min-h-16 w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="每行一项；起始任务至少填写一项，下游可使用上游交付物" /></label>
-            {item.criteria.some((criterion) => criterion.check === 'artifact_exists') && <label className="space-y-1 text-sm md:col-span-2">产物相对路径<input value={item.artifactPath ?? ''} onChange={(event) => update(item.id, { artifactPath: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="例如：reports/summary.md" /></label>}
-            <div className="space-y-3 md:col-span-2"><div className="flex items-center justify-between"><span className="text-sm">完成标准</span><button type="button" onClick={() => update(item.id, { criteria: [...item.criteria, { id: `criterion-${crypto.randomUUID()}`, description: '', check: 'artifact_exists' }] })} className="text-sm font-medium text-primary">添加标准</button></div>{item.criteria.map((criterion, criterionIndex) => <div key={criterion.id} className="grid gap-2 rounded-lg bg-secondary/60 p-3 md:grid-cols-[minmax(0,1fr)_12rem_auto]"><label className="space-y-1 text-sm">标准 {criterionIndex + 1}<textarea value={criterion.description} onChange={(event) => updateCriterion(item, criterion.id, { description: event.target.value })} className="min-h-16 w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="明确可检查的结果和证据" /></label><label className="space-y-1 text-sm">类型<select value={criterion.check} onChange={(event) => updateCriterion(item, criterion.id, { check: event.target.value as DeliveryCriterion['check'] })} className="w-full rounded-lg border border-input bg-background px-3 py-2"><option value="human">需要人工判断</option><option value="artifact_exists">检查产物存在</option></select></label><button type="button" onClick={() => update(item.id, { criteria: item.criteria.filter((entry) => entry.id !== criterion.id) })} aria-label={`删除标准 ${criterionIndex + 1}`} className="self-end rounded-lg p-2 text-muted-foreground hover:bg-secondary hover:text-foreground"><Trash2 className="h-4 w-4" /></button></div>)}</div>
-            <label className="flex items-center gap-2 self-end rounded-lg bg-secondary px-3 py-2 text-sm"><input type="checkbox" checked={item.requiresHitl} onChange={(event) => update(item.id, { requiresHitl: event.target.checked })} />交付后需要人工确认</label>
-            {item.requiresHitl && <label className="space-y-1 text-sm">审批人<input value={item.approverName ?? ''} onChange={(event) => update(item.id, { approverName: event.target.value })} className="w-full rounded-lg border border-input bg-background px-3 py-2" placeholder="审批人名称" /></label>}
-            <div className="space-y-1 text-sm"><span>依赖的上游交付</span><div className="flex flex-wrap gap-2">{deliveries.filter((entry) => entry.id !== item.id).map((entry) => <label key={entry.id} className="flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs"><input type="checkbox" checked={item.dependsOn.includes(entry.id)} onChange={(event) => update(item.id, { dependsOn: event.target.checked ? [...item.dependsOn, entry.id] : item.dependsOn.filter((value) => value !== entry.id) })} />{entry.artifactName || entry.title || '未命名交付'}</label>)}</div></div>
+    }}>
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-3">
+      <div className="flex min-w-0 flex-[1_1_21rem] items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1">
+          <Button size="sm" variant={panel === 'list' ? 'secondary' : 'outline'} aria-label="我的协作" aria-expanded={panel === 'list'} className="gap-1.5 px-2" onClick={() => toggle('list')}>
+            <PanelLeft size={16} className="hidden sm:block" />我的协作
+            <span className="rounded bg-secondary px-1.5 text-xs tabular-nums text-secondary-foreground">{loading ? '…' : listError ? '—' : items.length}</span>
+          </Button>
+          <Button size="sm" variant="ghost" className="w-8 gap-1 px-0 xl:w-auto xl:px-2" aria-label="新建协作" title="新建协作" onClick={() => open()} disabled={busy}>
+            <Plus size={16}/><span className="hidden xl:inline">新建协作</span>
+          </Button>
+        </div>
+        {initialized && <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <button type="button" className="flex min-w-0 items-center gap-1 rounded text-base font-semibold hover:text-primary" aria-label={`${published ? '查看' : '编辑'}协作信息：${name}`} title={name} onClick={() => toggle('goals')}>
+              <span className="truncate">{name}</span>{!published && <Pencil size={13} className="shrink-0 text-muted-foreground" />}
+            </button>
+            <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs text-secondary-foreground">{published ? '已发布' : '草稿'} v{definition.version}</span>
           </div>
-        </div>)}
+          <button type="button" aria-expanded={panel === 'goals'} onClick={() => toggle('goals')} className="block w-full truncate rounded text-left text-xs leading-5 text-muted-foreground hover:text-foreground">
+            {definition.goal || '设置协作目标'} · {definition.finalDeliverable || '最终交付物'}
+          </button>
+        </div>}
       </div>
-      {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
-      {notice && <p role="status" className="flex items-center gap-2 text-sm text-primary"><Check className="h-4 w-4" />{notice}</p>}
-      <div className="flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => void save()} disabled={busy} className="rounded-lg border border-border px-5 py-2 text-sm font-medium disabled:opacity-50">{busy ? '正在保存…' : '保存草稿'}</button>{id && <button type="button" onClick={() => void changeVersion('publish')} disabled={busy} className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">发布交付契约</button>}</div>
-      </fieldset>
+      {initialized && <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
+        {published ? <>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => { setPanel(null); void write('revise'); }}>创建新版本</Button>
+          <Button size="sm" className="brand-gradient gap-1.5" onClick={() => toggle('runs')}><Play size={14} />运行与记录</Button>
+        </> : <>
+          {showStatus && <span role="status" className="mr-1 text-xs text-muted-foreground">{status}</span>}
+          <Button size="icon" variant="ghost" className="size-8" aria-label="撤销" title="撤销" disabled={busy || !past.length} onClick={() => history('undo')}><Undo2 size={16}/></Button>
+          <Button size="icon" variant="ghost" className="size-8" aria-label="重做" title="重做" disabled={busy || !future.length} onClick={() => history('redo')}><Redo2 size={16}/></Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void write('save')}>保存草稿</Button>
+          <Button size="sm" className="brand-gradient" disabled={busy || waitingForAgents} onClick={() => void publish()}>检查并发布</Button>
+        </>}
+      </div>}
+    </header>
+    {error && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
+    {listError && <p role="alert" className="px-4 py-2">无法读取协作列表。<button className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button></p>}
+    <div className="relative isolate flex min-h-0 flex-1 overflow-hidden [container-type:inline-size]">
+      <div className="relative min-w-0 flex-1">
+        {!initialized && loading && !waitingForAgents && <p role="status" className="flex h-full items-center justify-center text-muted-foreground">正在读取协作…</p>}
+        {waitingForAgents && <div className="flex h-full items-center justify-center gap-2 text-muted-foreground">
+          {agentsLoading ? <p role="status">正在读取助手…</p> : <>
+            <p role="alert">无法读取助手。</p>
+            <Button size="sm" variant="outline" onClick={reloadAgents}>重试</Button>
+          </>}
+        </div>}
+        {initialized && !waitingForAgents && <CollaborationFlow key={`${definition.id}:${definition.version}:${definition.status}`} agents={agents} deliveries={definition.deliveries}
+          editorLayout={definition.editorLayout} locked={published || busy} issues={issues} focusIssue={focusIssue} onManageAgents={onManageAgents}
+          onChange={(deliveries, editorLayout, group) => change({ deliveries, editorLayout }, group, group === 'viewport')} />}
+      </div>
+      {panel && <div className={`absolute inset-0 z-30 flex bg-foreground/5 ${panel === 'list' ? '[@container_(min-width:960px)]:static [@container_(min-width:960px)]:order-first' : ''}`} onClick={event => { if (event.target === event.currentTarget) {setPanel(null);} }}>
+        <aside ref={sheet} aria-label={{ list: '我的协作', goals: '协作信息', issues: '发布检查', runs: '运行与记录' }[panel]}
+          className={`flex max-w-full flex-col overflow-hidden bg-card shadow-xl ${panel === 'runs' ? 'ml-auto w-[32rem] border-l' : panel === 'goals' ? 'w-[28rem] self-start rounded-br-xl border-b border-r' : panel === 'issues' ? 'mt-auto max-h-full w-full border-t' : 'w-64 border-r [@container_(min-width:960px)]:w-56 [@container_(min-width:960px)]:shadow-none'} max-h-full border-border`}>
+          <div className="flex items-center justify-between px-4 py-2">
+            <h2 className="font-semibold">{{ list: '我的协作', goals: '协作信息', issues: '发布检查', runs: '运行与记录' }[panel]}</h2>
+            <Button size="icon" variant="ghost" aria-label="关闭" className="size-8" onClick={() => setPanel(null)}><X size={16}/></Button>
+          </div>
+          <div className="min-h-0 overflow-y-auto px-4 pb-4">
+            {panel === 'list' && <>
+              {loading ? <p role="status">读取中…</p> : !items.length && !listError && <p className="text-muted-foreground">暂无已保存的协作</p>}
+              {items.map(item => <button key={item.id} disabled={busy} type="button" aria-current={item.id === definition.id} className="mb-1 block w-full rounded-lg border border-transparent p-2 text-left hover:bg-secondary aria-[current=true]:border-primary/20 aria-[current=true]:bg-primary/5" onClick={() => item.id === definition.id ? setPanel(null) : open(item)}>
+                <span title={item.name} className="block break-words font-medium">{item.name || '未命名协作'}</span>
+                <span className="text-xs text-muted-foreground">v{item.version} · {item.status === 'published' ? '已发布' : '草稿'} · {item.deliveries.length} 项任务</span>
+              </button>)}
+            </>}
+            {panel === 'goals' && <div className="space-y-3" ref={goalEditor}>
+              {(Object.keys(fields) as Array<keyof typeof fields>).map(field => <label className="block space-y-1" key={field}>
+                <span className="text-xs text-muted-foreground">{fields[field]}</span>
+                <input name={field} className={inputClass} value={definition[field]} readOnly={published || busy} onChange={event => change({ [field]: event.target.value }, field)}/>
+              </label>)}
+              <Button size="sm" onClick={() => setPanel(null)}>返回画布</Button>
+            </div>}
+            {panel === 'issues' && waitingForAgents && <p className="text-muted-foreground">读取助手后可继续检查。</p>}
+            {panel === 'issues' && issues.map(({ path, message }, index) => {
+              const task = /^deliveries\[(\d+)\]/.exec(path)?.[1];
+              return <button type="button" key={`${path}:${index}`} className="block w-full rounded-lg p-2 text-left hover:bg-secondary" onClick={() => locate({ path, message })}>
+                {task && <span className="mr-2 font-medium">{definition.deliveries[Number(task)]?.title || `任务 ${Number(task) + 1}`} ·</span>}{message}
+              </button>;
+            })}
+            {panel === 'runs' && published && <Runs definition={definition} onOpenTaskBoard={onOpenTaskBoard}/>}
+          </div>
+        </aside>
+      </div>}
     </div>
+    {initialized && <footer className="flex min-h-9 items-center gap-3 border-t border-border px-4 text-xs text-muted-foreground">
+      <ListChecks size={15}/>{definition.deliveries.length} 项任务 · {definition.deliveries.reduce((count, item) => count + item.dependsOn.length, 0)} 条交接
+      {published && <span className="ml-auto">只读</span>}
+      {!published && waitingForAgents && <span className="ml-auto">待检查</span>}
+      {!published && !waitingForAgents && !issues.length && <span className="ml-auto flex items-center gap-1"><Check size={14}/>可发布</span>}
+      {issues.length > 0 &&
+        <button type="button" onClick={() => toggle('issues')} className="ml-auto flex items-center gap-1 hover:text-foreground" aria-expanded={panel === 'issues'}>
+          <AlertCircle size={14}/>{issues.length} 项待完善{panel === 'issues' ? <ChevronDown size={14}/> : <ChevronUp size={14}/>}
+        </button>}
+    </footer>}
+    <dialog ref={dialog} className="m-auto w-[24rem] max-w-[95vw] rounded-2xl border border-border bg-card p-5 text-foreground shadow-xl backdrop:bg-foreground/20" aria-labelledby="discard-title"
+      onCancel={event => { if (busy) {event.preventDefault();} else {next.current = null;} }}>
+      <h2 id="discard-title" className="text-base font-semibold">保存未提交的修改？</h2>
+      <p className="mt-2 text-muted-foreground">直接离开将丢失本次修改。</p>
+      {error && <p role="alert" className="mt-2 text-destructive">{error}</p>}
+      <div className="mt-5 flex flex-wrap justify-end gap-2">
+        <Button size="sm" disabled={busy} variant="ghost" onClick={() => { next.current = null; dialog.current?.close(); }}>继续编辑</Button>
+        <Button size="sm" disabled={busy} variant="outline" onClick={() => void leave(false)}>放弃修改</Button>
+        <Button size="sm" disabled={busy} onClick={() => void leave(true)}>保存后离开</Button>
+      </div>
+    </dialog>
   </section>;
 }

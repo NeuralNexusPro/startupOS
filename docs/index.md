@@ -1,6 +1,6 @@
 # OriginOS 文档索引
 
-**最后更新:** 2026-09-18
+**最后更新:** 2026-12-14
 
 ---
 
@@ -13,7 +13,9 @@
 | **PRD v2.0** | [product/PRD-Main.md](./product/PRD-Main.md) | **核心 PRD - 融入 EEOIP/ECO 认知系统理论** |
 | 架构文档 | [design/os-framework.md](./design/os-framework.md) | OS 框架设计 |
 | 项目语义执行规划 | [主线与实施路线](./specs/epic-ONT/project-semantic-execution-plan.md) | 访谈→上下文契约→任务协作→看板→恢复，Planning |
-| 构建 Agent 协作 | [Epic ACB](./specs/epic-ACB/README.md) | 从已有助手构建交付契约、可选 HITL、通知与任务看板，Planning |
+| 构建 Agent 协作 | [Epic ACB](./specs/epic-ACB/README.md) | Epic In Progress；ACB.2 Flow 画布构建待验收，保留交付契约与运行能力 |
+| Flow 协作构建 Story | [ACB.2](./specs/epic-ACB/story-ACB.2/README.md) | 画布添加助手任务、产物交接连线、就地验收配置；Review |
+| 看板会话发起任务 | [ACB.5](./specs/epic-ACB/story-ACB.5/README.md) | 选择已发布的协作、发送单次要求、验收和恢复运行 |
 | Epic 索引 | [specs/](./specs/) | Epic 索引 |
 
 ### 规约文档

@@ -4,6 +4,7 @@ import path from "node:path";
 import { getDataRoot } from "../../../lib/paths";
 import { getPublishedAgentCollaboration } from '../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../lib/features/solution';
+import { resolveCollaborationRunLedgerPath } from './contract-execution-ledger';
 import { CollaborationExecutionStore } from './contract-execution';
 
 import { Blackboard } from "../session/blackboard";
@@ -36,12 +37,21 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
   projectName: string;
   sessionId: string;
   sessionGoal?: string;
+  parentTask?: {
+    id: string;
+    title: string;
+    createdAt: string;
+    status?: 'running' | 'paused' | 'canceled' | 'completed' | 'failed';
+  };
   sessionStatus?: CollaborationSession["status"];
   agentName?: string;
   source: "supervisor" | "contract" | "standalone";
   runId?: string;
   standalone?: {
     definitionId: string;
+    requestId?: string;
+    failureReason?: string;
+    leaseExpiresAt?: string;
     runRevision: number;
     workItemRevision: number;
     artifactName: string;
@@ -81,7 +91,24 @@ export interface SupervisorTaskDataChange {
   details?: Record<string, unknown>;
 }
 
+export interface StandaloneTaskBoardRun {
+  definitionId: string;
+  definitionVersion: number;
+  runId: string;
+  name: string;
+  goal: string;
+  createdAt: string;
+  status: 'prepared' | 'running' | 'completed';
+  revision: number;
+  requestId?: string;
+  message?: string;
+  taskTitle?: string;
+  tasks: Omit<SupervisorTaskBoardTask, 'projectId'>[];
+}
+
 export interface SupervisorTaskBoardProject {
+  source?: 'supervisor' | 'standalone';
+  standaloneRun?: Omit<StandaloneTaskBoardRun, 'tasks'>;
   projectId: string;
   projectName: string;
   projectDescription?: string;
@@ -112,6 +139,8 @@ export interface SupervisorTaskBoardConversation {
 
 export interface SupervisorTaskBoardProjection {
   projects: SupervisorTaskBoardProject[];
+  standaloneRuns?: StandaloneTaskBoardRun[];
+  nextCursor?: string;
   taskCount: number;
   generatedAt: string;
 }
@@ -124,21 +153,21 @@ interface ProjectMetadata {
   metadata?: { collaborationDefinitionId?: string; collaborationRunId?: string };
 }
 
-async function standaloneProjectGroup(dataRoot: string, projectId: string, project: ProjectMetadata): Promise<SupervisorTaskBoardProject | null> {
-  const definitionId = project.metadata?.collaborationDefinitionId;
-  const runId = project.metadata?.collaborationRunId;
-  if (!definitionId || !runId) return null;
+async function standaloneGroup(
+  dataRoot: string, definitionId: string, runId: string, detail: boolean, projectName?: string,
+): Promise<StandaloneTaskBoardRun> {
   const contracts = new SolutionExecutionContractStore(dataRoot);
   const store = new CollaborationExecutionStore({
     load: (input) => contracts.load(input),
     verifyIntegrity: async (contract) => contracts.verifyIntegrity(contract),
   }, dataRoot);
-  const run = await store.inspectStandaloneRun(definitionId, runId);
+  const { binding, ledger: run } = await store.inspectStandaloneRunWithBinding(definitionId, runId);
+  const request = binding.boardRequest;
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
-  if (!definition) return null;
-  const name = project.name ?? definition.name;
+  if (!definition) throw new Error('已发布的协作版本不存在');
+  const name = projectName ?? definition.name;
   const completedIds = new Set(run.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
-  const tasks: SupervisorTaskBoardTask[] = await Promise.all(run.workItems.map(async (item) => {
+  const tasks: StandaloneTaskBoardRun['tasks'] = await Promise.all(run.workItems.map(async (item) => {
     const delivery = definition.deliveries.find((entry) => entry.id === item.deliveryId);
     const upstream = item.dependsOn.map((id) => {
       const source = run.workItems.find((entry) => entry.id === id);
@@ -148,7 +177,7 @@ async function standaloneProjectGroup(dataRoot: string, projectId: string, proje
       .map((candidate) => definition.deliveries.find((entry) => entry.id === candidate.deliveryId)?.title ?? candidate.deliveryId);
     let evidence: string | undefined;
     let evidenceFailure: string | undefined;
-    if (item.workerReceipt) {
+    if (detail && item.workerReceipt) {
       try { evidence = await store.readStandaloneEvidence(definitionId, runId, item.id); }
       catch (error) { evidenceFailure = error instanceof Error ? error.message : '交付证据无法读取'; }
     }
@@ -160,9 +189,12 @@ async function standaloneProjectGroup(dataRoot: string, projectId: string, proje
       input: { external: item.externalInputs, upstream: item.inputArtifactRefs },
       output: evidence ?? (evidenceFailure || item.failureReason), createdAt: run.createdAt,
       ...(item.approvalReceipt?.decidedAt ? { completedAt: item.approvalReceipt.decidedAt } : {}),
-      projectId, projectName: name, sessionId: runId, sessionGoal: definition.goal,
+      projectName: name, sessionId: runId, sessionGoal: definition.goal,
       agentName: item.assignedAgentId, source: 'standalone' as const, runId,
       standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
+        ...(request ? { requestId: request.requestId } : {}),
+        ...(item.leaseExpiresAt ? { leaseExpiresAt: item.leaseExpiresAt } : {}),
+        ...(item.failureReason || item.machineReceipt?.reason ? { failureReason: item.failureReason ?? item.machineReceipt?.reason } : {}),
         artifactName: delivery?.artifactName ?? item.deliveryId,
         criteria: item.criteria.map((criterion) => criterion.description), upstream, downstream,
         ...(item.workerReceipt ? { evidenceHash: item.workerReceipt.evidenceHash } : {}),
@@ -179,8 +211,13 @@ async function standaloneProjectGroup(dataRoot: string, projectId: string, proje
       artifacts: [], dataChanges: [],
     };
   }));
-  return { projectId, projectName: name, projectDescription: definition.goal,
-    tasks, conversations: [], sessionCount: 1, updatedAt: run.createdAt };
+  return {
+    definitionId, runId, definitionVersion: run.definitionVersion, name, goal: definition.goal,
+    createdAt: run.createdAt, status: run.status, revision: run.revision, tasks,
+    taskTitle: deriveTaskTitle(request?.message ?? definition.goal),
+    ...(request ? { requestId: request.requestId } : {}),
+    ...(request && detail ? { message: request.message } : {}),
+  };
 }
 
 interface SessionStateFile {
@@ -672,6 +709,12 @@ async function contractRunTasks(
           ?? item.assignedAgentId,
         source: "contract",
         runId: run.runId,
+        parentTask: {
+          id: run.binding.parentTaskId,
+          title: collaborationSession?.globalGoal ? deriveTaskTitle(collaborationSession.globalGoal) : `项目任务 · ${run.binding.parentTaskId}`,
+          createdAt: run.createdAt,
+          status: run.terminalStatus ?? run.status,
+        },
         designNodeId: item.designNodeId,
         ...(failure ? { failure } : {}),
         ...(acceptance ? { acceptance } : {}),
@@ -689,17 +732,37 @@ async function contractRunTasks(
   return projectedRuns.flat();
 }
 
-async function projectTaskGroup(dataRoot: string, projectId: string): Promise<SupervisorTaskBoardProject | null> {
+// Older Supervisor tasks have no formal binding. Only associate a creation
+// event with the user turn that preceded it; do not group by session alone.
+function legacyParents(events: RuntimeEvent[]) {
+  type Parent = NonNullable<SupervisorTaskBoardTask['parentTask']>;
+  const parents = new Map<string, Parent>();
+  let current: Parent | undefined;
+  for (const event of events) {
+    if (event.type === 'USER_INPUT' && event.source === 'user') {
+      const message = event.payload['message'];
+      current = typeof message === 'string' && message.trim()
+        ? { id: event.id, title: deriveTaskTitle(message), createdAt: event.timestamp } : undefined;
+    } else if (event.type === 'TASK_CREATED' && current) {
+      const task = event.payload['task'];
+      if (task && typeof task === 'object' && 'id' in task && typeof task.id === 'string' && !parents.has(task.id)) {
+        parents.set(task.id, current);
+      }
+    }
+  }
+  return parents;
+}
+
+async function projectTaskGroup(dataRoot: string, projectId: string, metadata?: ProjectMetadata): Promise<SupervisorTaskBoardProject | null> {
   const projectDirectory = path.join(dataRoot, "projects", projectId);
   const sessionsDirectory = path.join(projectDirectory, "collaboration-sessions");
-  const [metadata, state, context, sessionIds] = await Promise.all([
-    readJson<ProjectMetadata>(path.join(projectDirectory, "project.json")),
+  const [state, context, sessionIds] = await Promise.all([
     readJson<SessionStateFile>(path.join(sessionsDirectory, "collaboration-sessions.state.json")),
     readJson<CollaborationContext>(path.join(projectDirectory, "project-collaboration-context.json")),
     listDirectories(sessionsDirectory),
   ]);
-  if (metadata?.type === 'agent-collaboration') return standaloneProjectGroup(dataRoot, projectId, metadata);
-  const projectName = metadata?.name?.trim() || projectId;
+  const name = typeof metadata?.name === 'string' ? metadata.name.trim() : '';
+  const projectName = name || projectId;
   const sessions = new Map((state?.sessions ?? []).map((session) => [session.id, session]));
   const collaborationSessionByRunId = new Map(
     [...sessions.values()].flatMap((session) => session.formalExecution?.runId
@@ -740,6 +803,7 @@ async function projectTaskGroup(dataRoot: string, projectId: string): Promise<Su
     const legacyTasks = session?.formalExecution?.runId
       ? []
       : [...tasksById.values()];
+    const parents = legacyParents(events);
     const tasks = legacyTasks.map((task): SupervisorTaskBoardTask => {
       const { failure: legacyFailure, ...taskProjection } = task;
       const products = extractTaskProducts(task.output);
@@ -757,6 +821,7 @@ async function projectTaskGroup(dataRoot: string, projectId: string): Promise<Su
         projectName,
         sessionId,
         source: "supervisor",
+        parentTask: parents.get(task.id),
         ...(failure ? { failure } : {}),
         ...(session?.globalGoal ? { sessionGoal: session.globalGoal } : {}),
         ...(session?.status ? { sessionStatus: session.status } : {}),
@@ -793,10 +858,12 @@ async function projectTaskGroup(dataRoot: string, projectId: string): Promise<Su
   const conversations = sessionProjections
     .flatMap((item) => item.conversation ? [item.conversation] : [])
     .sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""));
-  if (tasks.length === 0 && conversations.length === 0) {
+  // A newly created project is selectable before its first Supervisor session.
+  if (!tasks.length && !conversations.length && (!name || metadata?.id !== projectId)) {
     return null;
   }
   return {
+    source: 'supervisor',
     projectId,
     projectName,
     ...(metadata?.description ? { projectDescription: metadata.description } : {}),
@@ -807,24 +874,93 @@ async function projectTaskGroup(dataRoot: string, projectId: string): Promise<Su
   };
 }
 
-/** Read-only projection for the global or project-scoped Supervisor task board. */
+function runKey(definitionId: string, runId: string) {
+  return `${definitionId}/${runId}`;
+}
+
+/** Only fetch bindings for the requested page; the ledger owns creation time. */
+async function standalonePage(dataRoot: string, cursor?: string, collaborationId?: string) {
+  const directory = path.join(dataRoot, 'agent-collaborations');
+  const candidates: { key: string; definitionId: string; runId: string }[] = [];
+  for (const definitionId of await listDirectories(directory)) {
+    if (collaborationId && definitionId !== collaborationId) continue;
+    const ids = await listDirectories(path.join(directory, definitionId, 'runs'));
+    for (let start = 0; start < ids.length; start += 50) {
+      await Promise.all(ids.slice(start, start + 50).map(async (runId) => {
+        const id = runKey(definitionId, runId);
+        try {
+          const file = resolveCollaborationRunLedgerPath(dataRoot, { kind: 'agent-collaboration', definitionId }, runId);
+          const snapshot = await readJson<{ createdAt?: string }>(file);
+          if (!snapshot?.createdAt || !Number.isFinite(Date.parse(snapshot.createdAt))) return;
+          const key = `${snapshot.createdAt}/${id}`;
+          if (!cursor || key < cursor) candidates.push({ key, definitionId, runId });
+        } catch { /* A malformed run directory must not hide other runs. */ }
+      }));
+    }
+  }
+  candidates.sort((a, b) => a.key < b.key ? 1 : a.key > b.key ? -1 : 0);
+  const standaloneRuns: StandaloneTaskBoardRun[] = [];
+  let offset = 0;
+  while (standaloneRuns.length < 50 && offset < candidates.length) {
+    const batch = candidates.slice(offset, offset + 50 - standaloneRuns.length);
+    const groups = await Promise.allSettled(batch.map(({ definitionId, runId }) => standaloneGroup(dataRoot, definitionId, runId, false)));
+    for (const group of groups) if (group.status === 'fulfilled') standaloneRuns.push(group.value);
+    offset += batch.length;
+  }
+  return { standaloneRuns, ...(offset < candidates.length ? { nextCursor: candidates[offset - 1]!.key } : {}) };
+}
+
+/** Project scope stays isolated; an explicit run locator may cross the project boundary. */
 export async function readSupervisorTaskBoard(
   dataRoot = getDataRoot(),
   projectId?: string,
+  options: { definitionId?: string; runId?: string; cursor?: string; collaborationId?: string } = {},
 ): Promise<SupervisorTaskBoardProjection> {
-  const availableProjectIds = await listDirectories(path.join(dataRoot, "projects"));
-  const projectIds = projectId && availableProjectIds.includes(projectId)
-    ? [projectId]
-    : projectId
-      ? []
-      : availableProjectIds;
-  const groups = await Promise.all(projectIds.map((projectId) => projectTaskGroup(dataRoot, projectId)));
-  const projects = groups
-    .filter((group): group is SupervisorTaskBoardProject => group !== null)
-    .sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""));
+  const { definitionId, runId, cursor, collaborationId } = options;
+  if (Boolean(definitionId) !== Boolean(runId)) throw new TypeError('必须同时指定协作与运行');
+  if (definitionId && runId) {
+    const run = await standaloneGroup(dataRoot, definitionId, runId, true);
+    return { projects: [], standaloneRuns: [run], taskCount: run.tasks.length, generatedAt: new Date().toISOString() };
+  }
+  if (cursor || collaborationId) {
+    const page = await standalonePage(dataRoot, cursor, collaborationId);
+    const taskCount = page.standaloneRuns.reduce((count, run) => count + run.tasks.length, 0);
+    return { projects: [], ...page, taskCount, generatedAt: new Date().toISOString() };
+  }
+  const directory = path.join(dataRoot, 'projects');
+  const [folders, files] = await Promise.all([listDirectories(directory), listJsonFiles(directory)]);
+  const legacy = new Set(files.map(file => file.slice(0, -5)).filter(id => id && id !== '.' && id !== '..'));
+  const ids = [...new Set([...folders, ...legacy])].filter(id => !projectId || id === projectId).sort();
+  const metadata = await Promise.all(ids.map(async id => {
+    const project = await readJson<ProjectMetadata>(path.join(directory, id, 'project.json'));
+    if (project || !legacy.has(id)) return project;
+    const fallback = await readJson<ProjectMetadata>(path.join(directory, id + '.json'));
+    return fallback?.id === id ? fallback : undefined;
+  }));
+  const groups = await Promise.all(ids.map(async (id, index): Promise<SupervisorTaskBoardProject | null> => {
+    const project = metadata[index];
+    if (project?.type !== 'agent-collaboration') {
+      return projectTaskGroup(dataRoot, id, project);
+    }
+    // Only an old project deep link may resolve the legacy alias. Discovery and
+    // notification lookup always read the original standalone ledger directly.
+    if (!projectId) return null;
+    const definition = project.metadata?.collaborationDefinitionId;
+    const run = project.metadata?.collaborationRunId;
+    if (!definition || !run) return null;
+    const { tasks, ...standaloneRun } = await standaloneGroup(dataRoot, definition, run, true, project.name);
+    return {
+      source: 'standalone', standaloneRun, projectId: id, projectName: standaloneRun.name,
+      projectDescription: standaloneRun.goal, updatedAt: standaloneRun.createdAt,
+      tasks: tasks.map((task) => ({ ...task, projectId: id })), conversations: [], sessionCount: 1,
+    };
+  }));
+  const projects = groups.filter((group): group is SupervisorTaskBoardProject => group !== null)
+    .sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''));
+  const page = projectId ? { standaloneRuns: [] } : await standalonePage(dataRoot);
   return {
-    projects,
-    taskCount: projects.reduce((total, project) => total + project.tasks.length, 0),
+    projects, ...page,
+    taskCount: [...projects, ...page.standaloneRuns].reduce((total, group) => total + group.tasks.length, 0),
     generatedAt: new Date().toISOString(),
   };
 }

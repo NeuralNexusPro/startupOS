@@ -107,6 +107,8 @@ export function useHomeState(input: { projects: ProjectListItem[] }) {
   }, []);
 
   // User-created agents, skills
+  const [agentLoadStatus, setAgentLoadStatus] = React.useState<'loading' | 'ready' | 'error'>('loading');
+  const agentLoadSequence = React.useRef(0);
   const [userAgents, setUserAgents] = React.useState<UserAgent[]>([]);
   const [userSkills, setUserSkills] = React.useState<Array<{
     id: string;
@@ -119,11 +121,18 @@ export function useHomeState(input: { projects: ProjectListItem[] }) {
 
   // Load user agents and skills (extracted for re-fetch after delete)
   const loadUserAgents = React.useCallback(() => {
+    const request = ++agentLoadSequence.current;
+    // Creator windows refresh every two seconds. Keep a ready canvas mounted during background refresh.
+    setAgentLoadStatus(status => status === 'ready' ? status : 'loading');
     listUserAgents()
       .then(result => {
-        if (result.success) setUserAgents(result.data as UserAgent[]);
+        if (request !== agentLoadSequence.current) {return;}
+        setAgentLoadStatus(result.success ? 'ready' : 'error');
+        if (result.success) {setUserAgents(result.data as UserAgent[]);}
       })
-      .catch(() => {});
+      .catch(() => {
+        if (request === agentLoadSequence.current) {setAgentLoadStatus('error');}
+      });
   }, []);
 
   const loadUserSkills = React.useCallback(() => {
@@ -164,6 +173,8 @@ export function useHomeState(input: { projects: ProjectListItem[] }) {
     showSettings,
     setShowSettings,
     dockGuideHighlight,
+    agentsLoading: agentLoadStatus === 'loading',
+    agentLoadError: agentLoadStatus === 'error',
     userAgents,
     userSkills,
     loadUserAgents,

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AgentCollaborationValidationError, getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
 import { buildAgentCollaborationExecutionPlan, getPublishedAgentCollaborationExecutionPlan } from '../execution-plan';
 import { getAgentCollaborationRunDirectory, prepareAgentCollaborationRun, readAgentCollaborationRunBinding } from '../run-binding';
-import type { AgentCollaborationDefinition } from '../types';
+import { connectionError, cycleIds, removeDelivery } from '../editor';
+import type { AgentCollaborationDefinition, CollaborationEditorLayout } from '../types';
 
 const roots: string[] = [];
 afterEach(() => { roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })); });
@@ -137,5 +138,89 @@ describe('agent collaboration definition', () => {
     expect(plan.finalDeliverable).toBe('发布方案');
     expect(plan.levels.map((level) => level.map((step) => step.deliveryId))).toEqual([['research'], ['plan']]);
     expect(existsSync(path.join(dataRoot, 'projects'))).toBe(false);
+  });
+});
+
+describe('Flow delivery graph', () => {
+  it('accepts fan-out and fan-in, refuses invalid links, and identifies the cycle without its downstream tasks', () => {
+    const [a, b] = definition().deliveries;
+    const c = { ...b!, id: 'summary', dependsOn: ['plan'] };
+    const graph = [c, b!, a!];
+    expect(connectionError(graph, 'research', 'summary')).toBeUndefined();
+    expect(connectionError(graph, 'plan', 'summary')).toBeTruthy();
+    expect(connectionError(graph, 'summary', 'summary')).toBeTruthy();
+    expect(connectionError(graph, 'missing', 'summary')).toBeTruthy();
+    expect(connectionError(graph, 'summary', 'research')).toContain('循环');
+    expect(cycleIds(graph)).toEqual([]);
+    a!.dependsOn.push('plan');
+    expect(cycleIds(graph).sort()).toEqual(['plan', 'research']);
+  });
+
+  it('removes only incident links, leaving a restorable original and no implicit bypass', () => {
+    const { deliveries } = definition();
+    deliveries.push({ ...deliveries[1]!, id: 'summary', dependsOn: ['plan'] });
+    const next = removeDelivery(deliveries, 'plan');
+    expect(next.map(({ id, dependsOn }) => [id, dependsOn])).toEqual([['research', []], ['summary', []]]);
+    expect(deliveries[2]?.dependsOn).toEqual(['plan']);
+    expect(validateAgentCollaboration({ ...definition(), deliveries: next }, new Set(['agent-a', 'agent-b'])))
+      .toContainEqual({ path: 'deliveries[1].externalInputs', message: '起始任务需要定义外部输入' });
+  });
+
+  it.each(['', '/absolute.md', '../escape.md', 'a/./b', 'a//b', 'a\\b', 'C:/plans/file'])('rejects unsafe path %s', (artifactPath) => {
+    const value = definition();
+    value.deliveries[1]!.artifactPath = artifactPath;
+    expect(validateAgentCollaboration(value, new Set(['agent-a', 'agent-b'])))
+      .toContainEqual({ path: 'deliveries[1].artifactPath', message: '自动检查需要安全的产物相对路径' });
+  });
+
+  it('rejects case-insensitive path collisions between outputs', () => {
+    const value = definition();
+    value.deliveries[0]!.criteria[0]!.check = 'artifact_exists';
+    value.deliveries[0]!.artifactPath = 'Plans/Release.md';
+    expect(validateAgentCollaboration(value, new Set(['agent-a', 'agent-b'])))
+      .toContainEqual({ path: 'deliveries[1].artifactPath', message: '产物路径不能与其他交付任务重复' });
+  });
+});
+
+describe('Flow layout persistence', () => {
+  const layout: CollaborationEditorLayout = {
+    schemaVersion: 1, viewport: { x: -40, y: 180, zoom: 0.7 },
+    nodes: { research: { x: 500, y: -300 }, plan: { x: 50, y: 20 } },
+  };
+
+  it('carries layout through publication and revision, never using positions to order deliveries', async () => {
+    const dataRoot = root();
+    const agents = [{ id: 'agent-a', agentType: 'assistant' as const }, { id: 'agent-b', agentType: 'role-agent' as const }];
+    const { id } = await saveAgentCollaboration({ ...definition(), editorLayout: layout }, dataRoot);
+    await publishAgentCollaboration(id, dataRoot, new Set(agents.map((agent) => agent.id)));
+    const draft = await reviseAgentCollaboration(id, dataRoot);
+    expect(draft.editorLayout).toEqual(layout);
+    await saveAgentCollaboration({ ...draft, editorLayout: { ...layout, nodes: {} } }, dataRoot);
+    expect((await getPublishedAgentCollaboration(id, 1, dataRoot))?.editorLayout).toEqual(layout);
+    const plan = await getPublishedAgentCollaborationExecutionPlan(id, 1, dataRoot, agents);
+    expect(plan.levels.flat().map((step) => step.deliveryId)).toEqual(['research', 'plan']);
+    expect(plan).not.toHaveProperty('editorLayout');
+  });
+
+  it('keeps surviving positions when an older client omits layout and removes a delivery', async () => {
+    const dataRoot = root();
+    await saveAgentCollaboration({ ...definition(), editorLayout: layout }, dataRoot);
+    await saveAgentCollaboration({ ...definition(), deliveries: definition().deliveries.slice(0, 1) }, dataRoot);
+    expect((await listAgentCollaborations(dataRoot))[0]?.editorLayout)
+      .toEqual({ ...layout, nodes: { research: layout.nodes['research'] } });
+  });
+
+  it('filters invalid positions and ignores malformed stored viewports without rewriting the source', async () => {
+    const dataRoot = root();
+    const editorLayout = { ...layout, nodes: { ...layout.nodes, stale: { x: 0, y: 0 }, plan: { x: NaN, y: Infinity } } };
+    const saved = await saveAgentCollaboration({ ...definition(), editorLayout }, dataRoot);
+    expect(saved.editorLayout?.nodes).toEqual({ research: layout.nodes['research'] });
+    const file = path.join(dataRoot, 'agent-collaborations', `${saved.id}.json`);
+    const damaged = JSON.stringify({ ...saved, editorLayout: { ...layout, viewport: { ...layout.viewport, zoom: -2 } } });
+    writeFileSync(file, damaged);
+    const reopened = await getAgentCollaboration(saved.id, dataRoot);
+    expect(reopened?.deliveries).toEqual(saved.deliveries);
+    expect(reopened?.editorLayout).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe(damaged);
   });
 });

@@ -55,6 +55,7 @@ import { HOME_APPS } from '@/config/homeApps';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
+import useDockStore from '@/store/dockStore';
 import { AgentCollaborationBuilder } from '@/components/os/agent-collaboration/AgentCollaborationBuilder';
 import { usePerceptionStore } from '@/store/perceptionStore';
 import { useSpotlightStore } from '@/store/spotlightStore';
@@ -64,13 +65,28 @@ import { useThemeStore } from '@/store/themeStore';
 // Component: Top Menu Bar
 // ============================================================================
 
+type HomeSection = 'projects' | 'apps' | 'agents' | 'skills' | 'memory' | 'agent-collaboration' | 'task-board' | 'sense-center' | 'automation';
+
+const homeItems: Array<{ id: Exclude<HomeSection, 'task-board' | 'sense-center' | 'automation'>; label: string; icon: typeof FolderKanban }> = [
+  { id: 'projects', label: '项目', icon: FolderKanban },
+  { id: 'apps', label: '应用', icon: Library },
+  { id: 'agents', label: '我的助手（角色）', icon: Bot },
+  { id: 'agent-collaboration', label: '构建 Agent 协作', icon: Network },
+  { id: 'skills', label: '自定义技能', icon: Wand2 },
+  { id: 'memory', label: '我的记忆', icon: BrainCircuit },
+];
+
 function TopMenuBar({
+  activeSection,
+  onNavigate,
   onOpenGuide,
   onOpenSenseCenter,
   onOpenSettings,
   isSidebarCollapsed,
   isMacElectron,
 }: {
+  activeSection: HomeSection;
+  onNavigate: (section: HomeSection) => void;
   onOpenGuide: () => void;
   onOpenSenseCenter: () => void;
   onOpenSettings: () => void;
@@ -115,33 +131,44 @@ function TopMenuBar({
 
   return (
     <>
-    <div className={`native-drag-region fixed top-0 right-0 z-40 flex h-14 items-center justify-between border-b border-border bg-background/95 px-5 backdrop-blur-xl transition-[left] duration-200 ${isMacElectron ? 'pl-20 lg:pl-5' : ''} ${isSidebarCollapsed ? 'left-0 lg:left-20' : 'left-0 lg:left-64'}`}>
+    <div className={`native-drag-region fixed top-0 right-0 z-40 flex h-14 items-center justify-between border-b border-border bg-background/95 px-2 sm:px-5 backdrop-blur-xl transition-[left] duration-200 ${isMacElectron ? 'pl-20 lg:pl-5' : ''} ${isSidebarCollapsed ? 'left-0 lg:left-20' : 'left-0 lg:left-64'}`}>
       {/* Left side */}
-      <div className="flex items-center gap-4">
+      <div className="flex items-center gap-2 lg:gap-4">
         <div className="flex items-center gap-2" aria-label="OriginOS">
           <span className="originos-mark h-6 w-6" aria-hidden="true"><img src={originosIcon.src} alt="" /></span>
-          <span className="originos-wordmark">OriginOS</span>
+          <span className="originos-wordmark hidden sm:inline">OriginOS</span>
         </div>
-        <div className="hidden items-center gap-2 text-xs text-muted-foreground md:flex">
+        <select
+          aria-label="首页导航"
+          value={activeSection}
+          onChange={(event) => onNavigate(event.currentTarget.value as HomeSection)}
+          className="native-no-drag h-9 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring lg:hidden"
+        >
+          {homeItems.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          <option value="task-board">任务看板</option>
+          <option value="sense-center">感知与连接</option>
+          <option value="automation">自动化</option>
+        </select>
+        <div className="hidden items-center gap-2 text-xs text-muted-foreground lg:flex">
           <Layers className="h-3.5 w-3.5" />
           工作台
         </div>
       </div>
 
       {/* Right side */}
-      <div className="native-no-drag flex items-center gap-4">
+      <div className="native-no-drag flex items-center gap-1 sm:gap-2 lg:gap-4">
         <button
           type="button"
           onClick={openSpotlight}
           title={isMacElectron ? '打开 Spotlight (⌘K)' : '打开 Spotlight (Ctrl+K)'}
-          className="hidden cursor-pointer items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-secondary/70 hover:text-foreground md:flex"
+          className="hidden cursor-pointer items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-secondary/70 hover:text-foreground lg:flex"
         >
           <Search className="h-3.5 w-3.5" />
           Spotlight
         </button>
         {/* Network status */}
         <div
-          className={`topbar-status-icon ${isOnline ? 'text-muted-foreground' : 'text-amber-500'}`}
+          className={`topbar-status-icon hidden sm:inline-flex ${isOnline ? 'text-muted-foreground' : 'text-amber-500'}`}
           title={isOnline ? '网络已连接' : '网络已离线'}
           aria-label={isOnline ? '网络已连接' : '网络已离线'}
         >
@@ -149,7 +176,7 @@ function TopMenuBar({
         </div>
 
         {/* Time */}
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="hidden items-center gap-2 text-xs text-muted-foreground md:flex">
           <Clock3 className="h-3.5 w-3.5" />
           <span>{currentTime ? currentTime.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' }) : '--/--'}</span>
           <span>{currentTime ? currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '--:--'}</span>
@@ -182,8 +209,6 @@ function TopMenuBar({
   );
 }
 
-type HomeSection = 'projects' | 'apps' | 'agents' | 'skills' | 'memory' | 'agent-collaboration' | 'task-board' | 'sense-center' | 'automation';
-
 function HomeSidebar({
   activeSection,
   isCollapsed,
@@ -199,15 +224,6 @@ function HomeSidebar({
   onNavigate: (section: HomeSection) => void;
   onToggle: () => void;
 }) {
-  const items: Array<{ id: Exclude<HomeSection, 'task-board' | 'sense-center' | 'automation'>; label: string; icon: typeof FolderKanban }> = [
-    { id: 'projects', label: '项目', icon: FolderKanban },
-    { id: 'apps', label: '应用', icon: Library },
-    { id: 'agents', label: '我的助手（角色）', icon: Bot },
-    { id: 'agent-collaboration', label: '构建 Agent 协作', icon: Network },
-    { id: 'skills', label: '自定义技能', icon: Wand2 },
-    { id: 'memory', label: '我的记忆', icon: BrainCircuit },
-  ];
-
   return (
     <aside className={`fixed inset-y-0 left-0 z-50 hidden flex-col overflow-hidden border-r border-border bg-secondary/45 px-3 pb-4 text-foreground transition-[width] duration-200 lg:flex ${isMacElectron ? 'pt-12' : 'pt-4'} ${isCollapsed ? 'w-20' : 'w-64'}`}>
       {isMacElectron && (
@@ -229,7 +245,7 @@ function HomeSidebar({
       </button>
 
       <nav className="space-y-1" aria-label="首页导航">
-        {items.map((item) => {
+        {homeItems.map((item) => {
           const Icon = item.icon;
           const active = item.id === activeSection;
           return (
@@ -311,6 +327,9 @@ export function DesktopLayout(input: {
   draftProjectCount: number;
   recentProject?: { id: string; name: string; lastModified: number };
   projects: Array<ProjectCardProps & { id: string }>;
+  agentsLoading?: boolean;
+  agentLoadError?: boolean;
+  reloadAgents?: () => void;
   userAgents: Array<{ id: string; name: string; description: string; agentType: 'assistant' | 'role-agent' | 'unknown' }>;
   userSkills: Array<{ id: string; name: string; description: string; icon: string; color: string; skillName: string }>;
   llmConfigured: boolean;
@@ -363,20 +382,22 @@ export function DesktopLayout(input: {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<HomeSection>('projects');
   const isMacElectron = isElectronEnv && typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
-  const [taskBoardProjectId, setTaskBoardProjectId] = React.useState<string | undefined>();
+  const [taskBoardRun, setTaskBoardRun] = React.useState<{ definitionId: string; runId: string }>();
 
-  const openCollaborationNotification = React.useCallback(async (target: { entryId: string; runId?: string }) => {
-    if (!target.runId) return;
-    const response = await fetch('/api/agent-collaborations/projects', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ definitionId: target.entryId, runId: target.runId }),
-    });
-    if (!response.ok) return;
-    const { data: project } = await response.json() as { data?: { id: string } };
-    if (!project) return;
-    setTaskBoardProjectId(project.id);
-    setActiveSection('task-board');
+  const collaborationLeave = React.useRef<((proceed: () => void) => void) | null>(null);
+  const afterLeaving = React.useCallback((proceed: () => void) => {
+    if (collaborationLeave.current) collaborationLeave.current(proceed);
+    else proceed();
   }, []);
+
+  const openCollaborationNotification = React.useCallback((target: { entryId: string; runId?: string }) => {
+    const { entryId: definitionId, runId } = target;
+    if (!runId) return;
+    afterLeaving(() => {
+      setTaskBoardRun({ definitionId, runId });
+      setActiveSection('task-board');
+    });
+  }, [afterLeaving]);
 
   React.useEffect(() => {
     const activate = (event: Event) => {
@@ -393,9 +414,18 @@ export function DesktopLayout(input: {
   }, [openCollaborationNotification]);
 
   const navigateToSection = React.useCallback((section: HomeSection) => {
-    if (section === 'task-board') setTaskBoardProjectId(undefined);
-    setActiveSection(section);
-  }, []);
+    if (section === 'agent-collaboration' && section === activeSection) return;
+    afterLeaving(() => {
+      if (section === 'task-board') setTaskBoardRun(undefined);
+      setActiveSection(section);
+    });
+  }, [activeSection, afterLeaving]);
+  const building = activeSection === 'agent-collaboration';
+  const dockSide = useDockStore(state => state.dockSide);
+  const board = activeSection === 'task-board';
+  const reserveDock = (building || board) && !isElectronEnv && dockSide !== 'bottom';
+  const inset = reserveDock && dockSide === 'right' ? 'pl-4 pr-16 md:pl-8'
+    : reserveDock ? 'pl-16 pr-4 md:pr-8 lg:pr-10' : 'px-4 md:px-8 lg:pr-10';
 
   const sectionCopy: Record<HomeSection, { title: string; description: string }> = {
     projects: {
@@ -424,7 +454,7 @@ export function DesktopLayout(input: {
     },
     'task-board': {
       title: '任务看板',
-      description: '集中查看 Supervisor 在各项目中派发给 Agent 的任务、进展与产出。',
+      description: '发起协作任务，跟进项目进展，查看并验收交付物。',
     },
     'sense-center': {
       title: '感知与连接',
@@ -448,18 +478,20 @@ export function DesktopLayout(input: {
       />
       {/* Top Menu Bar */}
       <TopMenuBar
+        activeSection={activeSection}
+        onNavigate={navigateToSection}
         onOpenGuide={() => setShowDesktopOnboarding(true)}
-        onOpenSenseCenter={() => setActiveSection('sense-center')}
+        onOpenSenseCenter={() => navigateToSection('sense-center')}
         onOpenSettings={() => setShowSettings(true)}
         isSidebarCollapsed={isSidebarCollapsed}
         isMacElectron={isMacElectron}
       />
 
       {/* Main Content - a calm, navigable work surface */}
-      <div data-tour="main-content" className={`absolute inset-0 pt-14 transition-[padding] duration-200 ${isSidebarCollapsed ? 'lg:pl-20' : 'lg:pl-64'}`}>
+      <div data-tour="main-content" className={`absolute inset-0 ${inset} ${(building || board) && (isElectronEnv || reserveDock) ? 'pb-4' : isElectronEnv ? 'pb-10' : 'pb-24'} pt-16 transition-[padding] duration-200 ${isSidebarCollapsed ? 'lg:pl-28' : 'lg:pl-72'}`}>
         <div className="h-full overflow-y-auto">
-          <div className={`w-full px-4 pt-6 md:px-8 lg:px-8 ${isElectronEnv ? 'pb-10' : 'pb-24'}`}>
-            <section id={`home-${activeSection}`} data-tour="desktop-overview" className="mb-6">
+          <div className={board ? 'flex h-full w-full flex-col' : building ? 'h-full w-full pt-3' : 'w-full py-6'}>
+            <section id={`home-${activeSection}`} data-tour="desktop-overview" className={board ? 'mb-5 pt-3 [@media(max-height:620px)]:sr-only' : building ? 'sr-only' : 'mb-6'}>
               <div>
                 <h1 className="text-3xl font-semibold tracking-tight text-foreground md:text-4xl">{sectionCopy[activeSection].title}</h1>
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">{sectionCopy[activeSection].description}</p>
@@ -722,17 +754,20 @@ export function DesktopLayout(input: {
             {activeSection === 'memory' && <MemoryCenter />}
 
             {activeSection === 'agent-collaboration' && (
-              <section className="workspace-panel workspace-system-surface">
-                <AgentCollaborationBuilder agents={userAgents} onOpenTaskBoard={(selection) => {
+              <section className="workspace-panel h-full min-h-[27rem] overflow-hidden">
+                <AgentCollaborationBuilder agents={userAgents} leaveGuard={collaborationLeave}
+                  agentsLoading={input.agentsLoading} agentLoadError={input.agentLoadError} reloadAgents={input.reloadAgents}
+                  onManageAgents={() => navigateToSection('agents')} onOpenTaskBoard={(selection) => {
                   if (selection) void openCollaborationNotification({ entryId: selection.definition.id, runId: selection.runId });
-                  else { setTaskBoardProjectId(undefined); setActiveSection('task-board'); }
+                  else navigateToSection('task-board');
                 }} />
               </section>
             )}
 
             {activeSection === 'task-board' && (
-              <section className="workspace-panel workspace-system-surface">
-                <SupervisorTaskBoardWindow key={taskBoardProjectId ?? 'all'} initialProjectId={taskBoardProjectId} />
+              <section className="workspace-panel min-h-0 flex-1 overflow-hidden">
+                <SupervisorTaskBoardWindow key={taskBoardRun ? JSON.stringify(taskBoardRun) : 'all'} initialRun={taskBoardRun}
+                  onBuild={() => navigateToSection('agent-collaboration')} />
               </section>
             )}
 

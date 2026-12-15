@@ -78,6 +78,7 @@ export {
   CollaborationWorkItemHandoffError,
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
+export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
 export { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
 export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 export {
@@ -118,6 +119,7 @@ export async function createSession(input: CreateSessionInput): Promise<Collabor
 export { getSessionTaskSnapshot } from './protocol-snapshot';
 export {
   readSupervisorTaskBoard,
+  type StandaloneTaskBoardRun,
   type SupervisorTaskAcceptance,
   type SupervisorTaskArtifact,
   type SupervisorTaskBoardConversation,

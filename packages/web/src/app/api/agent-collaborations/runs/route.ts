@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 
 import { NextResponse } from 'next/server';
 
-import { prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
+import { AgentCollaborationValidationError, BoardRequestConflictError, boardRequestId, normalizeBoardRequest, prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '@originos/core/lib/features/solution';
-import { CollaborationExecutionStore, executeStandaloneWorkItem } from '@originos/core/modules/collaboration-runtime/facade';
+import { CollaborationExecutionStore, advanceStandaloneBoardRun, executeStandaloneWorkItem, findStandaloneBoardRun, launchStandaloneBoardRun } from '@originos/core/modules/collaboration-runtime/facade';
+
+import { launchRequest, prepareRequest, runCommand, runQuery } from './request';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,44 +19,83 @@ function store(): CollaborationExecutionStore {
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
-  const url = new URL(request.url);
-  const definitionId = url.searchParams.get('definitionId') ?? '';
-  const runId = url.searchParams.get('runId') ?? '';
-  if (!definitionId) {return NextResponse.json({ error: '协作运行标识无效' }, { status: 400 });}
+  const params = new URL(request.url).searchParams;
+  const query = runQuery.safeParse(Object.fromEntries(params));
+  if (!query.success || [...params.keys()].some((key) => params.getAll(key).length !== 1)) {
+    return NextResponse.json({ error: '协作运行查询无效' }, { status: 400 });
+  }
   try {
     const execution = store();
+    if ('requestId' in query.data) {
+      const ledger = await findStandaloneBoardRun(execution, boardRequestId(query.data.requestId));
+      return ledger ? NextResponse.json({ data: ledger })
+        : NextResponse.json({ error: '协作请求尚无可读取的运行' }, { status: 404 });
+    }
+    const { definitionId, runId, evidenceFor } = query.data;
     if (!runId) {return NextResponse.json({ data: await execution.listStandaloneRuns(definitionId) });}
-    const workItemId = url.searchParams.get('evidenceFor');
-    return NextResponse.json({ data: workItemId
-      ? await execution.readStandaloneEvidence(definitionId, runId, workItemId)
+    return NextResponse.json({ data: evidenceFor
+      ? await execution.readStandaloneEvidence(definitionId, runId, evidenceFor)
       : await execution.inspectStandaloneRun(definitionId, runId) });
+  } catch (error) {
+    // Request lookup's facade returns null for missing records. Thrown errors are faults.
+    const missing = !('requestId' in query.data) && (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+    return NextResponse.json({ error: error instanceof Error ? error.message : '无法读取协作运行' }, { status: missing ? 404 : 500 });
   }
-  catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '无法读取协作运行' }, { status: 404 }); }
+}
+
+// Only explicit pre-reservation failures are safe to report as not accepted.
+function launchFailureStatus(error: unknown): number {
+  if (error instanceof BoardRequestConflictError) {return 409;}
+  if (error instanceof AgentCollaborationValidationError) {return 400;}
+  if (error instanceof Error && (
+    error.message === '已发布的协作版本不存在' || error.message === '只能从已发布的交付契约启动协作'
+    || error.message.endsWith(' 的 Agent 类型不可运行') || error.message.includes('.agentId: 所选 Agent 不存在')
+  )) {return 400;}
+  return 500;
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
-  try {
-    const body = await request.json() as { definitionId?: string; version?: number };
-    if (!body.definitionId || !Number.isSafeInteger(body.version) || (body.version ?? 0) < 1) {
-      return NextResponse.json({ error: '已发布协作版本无效' }, { status: 400 });
+  let raw: unknown;
+  try { raw = await request.json(); }
+  catch { return NextResponse.json({ error: '协作运行请求格式无效' }, { status: 400 }); }
+  const launch = launchRequest.safeParse(raw);
+  if (launch.success) {
+    const { requestId, definitionId, version, message } = launch.data;
+    let input;
+    try { input = normalizeBoardRequest({ requestId, definitionId, version, message }); }
+    catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '任务要求无效' }, { status: 400 }); }
+    try {
+      const { ledger, replayed } = await launchStandaloneBoardRun(store(), input);
+      return NextResponse.json({ data: ledger }, { status: replayed ? 200 : 201 });
+    } catch (error) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : '无法发起协作任务' }, {
+        status: launchFailureStatus(error),
+      });
     }
-    const binding = await prepareAgentCollaborationRun(body.definitionId, body.version!);
-    return NextResponse.json({ data: await store().createStandaloneRunLedger(body.definitionId, binding.runId) }, { status: 201 });
+  }
+  const prepared = prepareRequest.safeParse(raw);
+  if (!prepared.success) {return NextResponse.json({ error: '协作运行请求格式或操作无效' }, { status: 400 });}
+  try {
+    const { definitionId, version } = prepared.data;
+    const binding = await prepareAgentCollaborationRun(definitionId, version);
+    return NextResponse.json({ data: await store().createStandaloneRunLedger(definitionId, binding.runId) }, { status: 201 });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : '无法准备协作运行' }, { status: 400 });
   }
 }
 
 export async function PATCH(request: Request): Promise<NextResponse> {
+  let raw: unknown;
+  try { raw = await request.json(); }
+  catch { return NextResponse.json({ error: '协作运行请求格式无效' }, { status: 400 }); }
+  const parsed = runCommand.safeParse(raw);
+  if (!parsed.success) {return NextResponse.json({ error: '协作运行请求或操作无效' }, { status: 400 });}
+  const body = parsed.data;
   try {
-    const body = await request.json() as {
-      action?: 'execute' | 'decide'; definitionId?: string; runId?: string; workItemId?: string;
-      operationId?: string;
-      decision?: 'approve' | 'reject' | 'revise'; note?: string;
-      expectedRunRevision?: number; expectedWorkItemRevision?: number;
-    };
-    if (!body.definitionId || !body.runId || !body.workItemId || !body.operationId) {
-      return NextResponse.json({ error: '协作运行请求无效' }, { status: 400 });
+    if (body.action === 'advance') {
+      return NextResponse.json({ data: await advanceStandaloneBoardRun(store(), {
+        definitionId: body.definitionId, runId: body.runId,
+      }) });
     }
     if (body.action === 'execute') {
       return NextResponse.json({ data: await executeStandaloneWorkItem(store(), {
@@ -62,8 +103,7 @@ export async function PATCH(request: Request): Promise<NextResponse> {
         workItemId: body.workItemId, operationId: body.operationId,
       }) });
     }
-    if (body.action === 'decide' && body.decision && ['approve', 'reject', 'revise'].includes(body.decision)
-      && Number.isSafeInteger(body.expectedRunRevision) && Number.isSafeInteger(body.expectedWorkItemRevision)) {
+    if (body.action === 'decide') {
       const execution = store();
       const ledger = await execution.inspectStandaloneRun(body.definitionId, body.runId);
       const item = ledger.workItems.find((entry) => entry.id === body.workItemId);
@@ -76,11 +116,11 @@ export async function PATCH(request: Request): Promise<NextResponse> {
         definitionId: body.definitionId, runId: body.runId, workItemId: body.workItemId,
         operationId: body.operationId, payloadHash,
         approverName: reviewer, decision: body.decision, note: body.note,
-        expectedRunRevision: body.expectedRunRevision!, expectedWorkItemRevision: body.expectedWorkItemRevision!,
+        expectedRunRevision: body.expectedRunRevision, expectedWorkItemRevision: body.expectedWorkItemRevision,
       }) });
     }
     return NextResponse.json({ error: '协作运行操作无效' }, { status: 400 });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : '协作运行操作失败' }, { status: 409 });
+    return NextResponse.json({ error: error instanceof Error ? error.message : '协作运行操作失败' }, { status: body.action === 'advance' ? 500 : 409 });
   }
 }
