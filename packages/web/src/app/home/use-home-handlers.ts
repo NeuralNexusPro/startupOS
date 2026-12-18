@@ -286,7 +286,8 @@ export function useHomeHandlers(input: {
       if (detail.action === 'launch-agent' && detail.agentId) {
         const agentId = detail.agentId as string;
         const agentName = (detail.agentName as string) || agentId;
-        const agentType = (detail.agentType as string) || 'role-agent';
+        const requestedAgentType = (detail.agentType as string) || 'agent';
+        const agentType = requestedAgentType === 'unknown' ? 'agent' : requestedAgentType;
         const entryType = agentType === 'role-agent' ? 'role-agent' : 'agent';
         windowManager.openComponentWindow(
           `agent-dialog-${agentId}`,
@@ -458,7 +459,7 @@ export function useHomeHandlers(input: {
     const agent = userAgents.find((item) => item.id === target.entryId);
     const agentType = target.entryType === 'role-agent'
       ? 'role-agent'
-      : agent?.agentType ?? 'assistant';
+      : agent?.agentType === 'unknown' || !agent?.agentType ? 'agent' : agent.agentType;
     const agentName = target.title ?? agent?.name ?? target.entryId;
     const windowManager = AppWindowManager.getInstance();
     windowManager.openComponentWindow(
@@ -698,6 +699,20 @@ export function useHomeHandlers(input: {
           handleSkillLaunch(app.skillName, app.name);
           return;
         }
+        if (app.type === 'agent' && isNonEmptyString(app.agentId) && isNonEmptyString(app.agentType)) {
+          AppWindowManager.getInstance().openComponentWindow(
+            `agent-dialog-${app.agentId}`,
+            app.name,
+            AgentDialogContent,
+            { agentId: app.agentId, agentName: app.name, agentType: app.agentType },
+            {
+              position: { width: 1100, height: 720 },
+              constraints: { minWidth: 700, minHeight: 480 },
+              metadata: { entryType: 'agent', entryId: app.agentId, sessionId: app.agentId, projectId: app.agentId },
+            },
+          );
+          return;
+        }
         if (app.action === 'create-agent') {
           handleCreateProject();
           return;
@@ -748,7 +763,7 @@ export function useHomeHandlers(input: {
           `agent-dialog-${agent.id}`,
           agent.name,
           AgentDialogContent,
-          { agentId: agent.id, agentName: agent.name, agentType: agent.agentType },
+          { agentId: agent.id, agentName: agent.name, agentType: agent.agentType === 'role-agent' ? 'role-agent' : 'agent' },
           {
             position: { width: 1200, height: 800 },
             metadata: {

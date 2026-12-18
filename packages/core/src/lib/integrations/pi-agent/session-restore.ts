@@ -39,11 +39,20 @@ export interface RestoreDisplayMessage {
   contextTokenEstimate?: AgentContextTokenEstimate;
 }
 
+export interface RestoreToolExecution {
+  toolCallId: string;
+  toolName: string;
+  result: unknown;
+  isError: boolean;
+  timestamp?: number;
+}
+
 export interface RestoreAgentSessionResult {
   contractVersion: typeof AGENT_SESSION_RESTORE_CONTRACT_VERSION;
   sessionId: string;
   projectContext: ProjectContext;
   messages: RestoreDisplayMessage[];
+  toolExecutions?: RestoreToolExecution[];
   agentType?: string;
   workingDirectory?: string;
   outputDir?: string;
@@ -204,6 +213,58 @@ export function mapSessionDisplayMessages(messages: unknown): RestoreDisplayMess
   return messages
     .map(mapDisplayMessage)
     .filter((message): message is RestoreDisplayMessage => message !== null);
+}
+
+export function mapSessionToolExecutions(messages: unknown): RestoreToolExecution[] {
+  if (!Array.isArray(messages)) {
+    throw new RestoreAgentSessionError(
+      'CORRUPT_SESSION',
+      'Session messages are missing or invalid.',
+    );
+  }
+
+  const executions: RestoreToolExecution[] = [];
+  for (const message of messages) {
+    if (executions.length >= 50) break;
+    if (!isRecord(message) || message['role'] !== 'toolResult') continue;
+    const metadata = message['metadata'];
+    if (!isRecord(metadata) || metadata['presentationReceipt'] !== true) continue;
+    const toolCallId = message['toolCallId'];
+    const toolName = message['toolName'];
+    const toolResult = message['toolResult'];
+    if (
+      typeof toolCallId !== 'string'
+      || toolCallId.length === 0
+      || toolCallId.length > 128
+      || typeof toolName !== 'string'
+      || toolName.length === 0
+      || toolName.length > 128
+      || !isRecord(toolResult)
+      || (!isRecord(toolResult['presentationAction'])
+        && !(toolName === 'ask_user_question' && isRecord(toolResult['details'])
+          && toolResult['details']['type'] === 'ask_user_question'))
+    ) {
+      continue;
+    }
+    let serializedResult: string;
+    try {
+      serializedResult = JSON.stringify(toolName === 'ask_user_question'
+        ? { details: toolResult['details'] }
+        : { presentationAction: toolResult['presentationAction'] });
+    } catch {
+      continue;
+    }
+    if (serializedResult.length > 16_384) continue;
+    const timestamp = message['timestamp'];
+    executions.push({
+      toolCallId,
+      toolName,
+      result: JSON.parse(serializedResult) as unknown,
+      isError: message['isError'] === true,
+      ...(typeof timestamp === 'number' && Number.isFinite(timestamp) ? { timestamp } : {}),
+    });
+  }
+  return executions;
 }
 
 function expectedProjectId(request: RestoreAgentSessionRequest): string {
@@ -445,6 +506,7 @@ export function createRestoreAgentSessionResult(
     entryId: request.entryId,
   };
   const messages = mapSessionDisplayMessages(session['messages']);
+  const toolExecutions = mapSessionToolExecutions(session['messages']);
   const agentType = session['agentType'];
   if (agentType !== undefined && typeof agentType !== 'string') {
     throw new RestoreAgentSessionError(
@@ -460,6 +522,7 @@ export function createRestoreAgentSessionResult(
     sessionId,
     projectContext,
     messages,
+    toolExecutions,
     ...(normalizedAgentType ? { agentType: normalizedAgentType } : {}),
     ...(projectContext.currentPath ? { workingDirectory: projectContext.currentPath } : {}),
     ...(projectContext.outputDir ? { outputDir: projectContext.outputDir } : {}),

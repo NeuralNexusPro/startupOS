@@ -193,9 +193,9 @@ describe("ToolRegistry", () => {
 			expect(workerTools.some((tool) => tool.name === "get-system-info")).toBe(true);
 		});
 
-		it("filters ask_user_question from skill scope", () => {
+		it("keeps ask_user_question available for skill scope", () => {
 			const skillTools = getAgentToolsForScope("skill");
-			expect(skillTools.some((tool) => tool.name === "ask_user_question")).toBe(false);
+			expect(skillTools.some((tool) => tool.name === "ask_user_question")).toBe(true);
 			expect(skillTools.some((tool) => tool.name === "get-system-info")).toBe(true);
 		});
 

@@ -29,7 +29,7 @@ export default function CollaborationWindow({ projectId, projectName }: Collabor
 
   useEffect(() => {
     setMounted(true);
-    loadFromServer().then(() => setSettingsLoaded(true));
+    loadFromServer().then(setSettingsLoaded);
   }, [loadFromServer]);
 
   if (!mounted || !settingsLoaded) {

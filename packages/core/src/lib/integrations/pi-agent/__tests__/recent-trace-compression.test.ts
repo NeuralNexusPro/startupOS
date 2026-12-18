@@ -10,6 +10,17 @@ function textMessage(role: string, text: string): AgentMessage {
 }
 
 describe('compressRecentTrace', () => {
+  it('retains earlier parameters and validation feedback in the active task', () => {
+    const messages: AgentMessage[] = [textMessage('user', '完成当前多步骤任务')];
+    for (let index = 0; index < 20; index++) {
+      messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: `call-${index}`, name: 'example', arguments: { step: index } }] } as AgentMessage);
+      messages.push({ role: 'toolResult', toolCallId: `call-${index}`, toolName: 'example', content: [{ type: 'text', text: index === 0 ? '参数校验失败：修正 items 字段' : `step-${index}` }] } as AgentMessage);
+    }
+    const result = compressRecentTrace(messages);
+    expect(JSON.stringify(result.messages)).toContain('参数校验失败');
+    const bounded = compressRecentTrace(messages, { maxActiveTraceCharacters: 0 });
+    expect(JSON.stringify(bounded.messages)).not.toContain('参数校验失败');
+  });
   it('does not compress short histories', () => {
     const messages = Array.from({ length: 6 }, (_, index) =>
       textMessage(index % 2 === 0 ? 'user' : 'assistant', `message-${index}`),

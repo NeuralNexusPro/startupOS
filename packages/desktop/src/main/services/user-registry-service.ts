@@ -97,10 +97,10 @@ export class UserRegistryService {
       IPC_CHANNELS.USER_AGENT_DELETE,
       async (_event, id: string): Promise<IpcResponse<unknown>> => {
         try {
-          deleteUserAgentFromRegistry(id);
+          const deleted = deleteUserAgentFromRegistry(id);
           return {
             success: true,
-            data: { deleted: true },
+            data: { deleted },
             timestamp: new Date().toISOString(),
           };
         } catch (error) {

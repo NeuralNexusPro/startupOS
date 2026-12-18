@@ -15,6 +15,11 @@ export interface ToolExecutionContext {
 	 */
 	sessionId?: string;
 
+	/** Trusted runtime ownership. Tool parameters must never override these values. */
+	projectId?: string;
+	entryId?: string;
+	agentType?: string;
+
 	/**
 	 * 工具执行时的工作目录 — 唯一基准路径
 	 * 由 agent-manager 在创建会话时根据 agentType/agentBaseDir 统一解析

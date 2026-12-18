@@ -40,7 +40,9 @@ export type AgentOutputEvent =
   | { type: 'accepted'; sessionId: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'assistant_message'; content: string; usage?: AgentTokenUsage }
-  | { type: 'tool_status'; label: string; state: 'running' | 'completed' | 'failed' }
+  | { type: 'tool_status'; label: string; state: 'running' | 'completed' | 'failed'; toolCallId?: string; args?: unknown }
+  /** Host-local tool completion payload. Never dispatched to external connectors. */
+  | { type: 'tool_result'; toolName: string; toolCallId?: string; result?: unknown; isError?: boolean }
   | { type: 'artifact_changed'; filename: string; filePath: string; artifactType: 'solution' }
   | { type: 'hitl_request'; requestId: string; summary: string }
   | { type: 'completed'; resultRef: string }

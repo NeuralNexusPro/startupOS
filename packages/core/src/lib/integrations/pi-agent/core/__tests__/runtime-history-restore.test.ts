@@ -87,4 +87,13 @@ describe.each([
       actorId: 'trusted-user', sessionId: 'session-restored', messageId: 'platform-message', observedAt: '2026-09-14T00:00:00.000Z',
     });
   });
+
+  it('does not inject presentation receipts into the LLM runtime history', () => {
+    const messages = mapPersistedMessagesForRuntime([{
+      role: 'toolResult', content: '可在工作台重新打开', timestamp: 30,
+      metadata: { presentationReceipt: true },
+    }], model);
+
+    expect(messages).toEqual([]);
+  });
 });

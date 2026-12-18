@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@earendil-works/pi-agent-core@0.80.10':
-    hash: lc6gr4hsbygdn2e65qfs7ah7ky
+    hash: bam6tech5jxkslc5d7x7zzkhli
     path: patches/@earendil-works__pi-agent-core@0.80.10.patch
   '@earendil-works/pi-coding-agent@0.80.10':
     hash: kda4b4q6f5ho4ugdasgqzzrhkq
@@ -229,7 +229,7 @@ importers:
         version: 3.1048.0
       '@earendil-works/pi-agent-core':
         specifier: 0.80.10
-        version: 0.80.10(patch_hash=lc6gr4hsbygdn2e65qfs7ah7ky)(ws@8.21.1)(zod@3.25.76)
+        version: 0.80.10(patch_hash=bam6tech5jxkslc5d7x7zzkhli)(ws@8.21.1)(zod@3.25.76)
       '@earendil-works/pi-ai':
         specifier: 0.80.10
         version: 0.80.10(ws@8.21.1)(zod@3.25.76)
@@ -7063,7 +7063,7 @@ snapshots:
       react: 18.0.0
       tslib: 2.8.1
 
-  '@earendil-works/pi-agent-core@0.80.10(patch_hash=lc6gr4hsbygdn2e65qfs7ah7ky)(ws@8.21.1)(zod@3.25.76)':
+  '@earendil-works/pi-agent-core@0.80.10(patch_hash=bam6tech5jxkslc5d7x7zzkhli)(ws@8.21.1)(zod@3.25.76)':
     dependencies:
       '@earendil-works/pi-ai': 0.80.10(ws@8.21.1)(zod@3.25.76)
       ignore: 7.0.5
@@ -7100,7 +7100,7 @@ snapshots:
 
   '@earendil-works/pi-coding-agent@0.80.10(patch_hash=kda4b4q6f5ho4ugdasgqzzrhkq)(ws@8.21.1)(zod@3.25.76)':
     dependencies:
-      '@earendil-works/pi-agent-core': 0.80.10(patch_hash=lc6gr4hsbygdn2e65qfs7ah7ky)(ws@8.21.1)(zod@3.25.76)
+      '@earendil-works/pi-agent-core': 0.80.10(patch_hash=bam6tech5jxkslc5d7x7zzkhli)(ws@8.21.1)(zod@3.25.76)
       '@earendil-works/pi-ai': 0.80.10(ws@8.21.1)(zod@3.25.76)
       '@earendil-works/pi-tui': 0.80.10
       '@silvia-odwyer/photon-node': 0.3.4

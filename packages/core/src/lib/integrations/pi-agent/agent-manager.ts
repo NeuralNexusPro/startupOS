@@ -24,6 +24,7 @@ import {
   type AgentTaskReviewRequestV1,
 } from './task-runtime';
 import { loadFrozenSessionContext } from './session-prompt-context';
+import { loadAssetTools } from './tools/asset-runtime';
 
 type CognitiveSessionEndManager = {
   on_session_end: (messages: unknown[]) => Promise<void>;
@@ -35,6 +36,7 @@ export interface InProcessAgentOptions {
   systemPrompt?: string;
   sessionContext?: string;
   agentType?: string;
+  toolScopes?: readonly string[];
   agentBaseDir?: string;
   outputDir?: string;
   isWindowBound?: boolean;
@@ -109,7 +111,7 @@ function filterDisallowedToolsForAgentType(
   tools: ReturnType<typeof getAgentToolsForScope>,
   agentType?: string
 ): ReturnType<typeof getAgentToolsForScope> {
-  if (agentType === "worker" || agentType === "skill") {
+	if (agentType === "worker") {
     return tools.filter((tool) => tool.name !== "ask_user_question");
   }
   return tools;
@@ -177,6 +179,9 @@ export class AgentManager {
       // Always refresh tool context — working directory may change between calls
       const context: ToolExecutionContext = {
         sessionId,
+        projectId,
+        entryId: projectId,
+        agentType: options?.agentType,
         workingDirectory: options?.agentBaseDir,
       };
       setToolContext(sessionId, context);
@@ -204,6 +209,9 @@ export class AgentManager {
     // Set tool execution context so file tools resolve to the correct directory
     const context: ToolExecutionContext = {
       sessionId,
+      projectId,
+      entryId: projectId,
+      agentType: options?.agentType,
       workingDirectory: options?.agentBaseDir,
     };
     setToolContext(sessionId, context);
@@ -410,7 +418,8 @@ export class AgentManager {
     agent.setChatImageRoot(options?.agentBaseDir);
 
     // Register built-in tools on the agent, filtered by agent type scopes
-    const scopeTools = getAgentToolsForScope(options?.agentType);
+    const privateTools = await loadAssetTools(options?.agentBaseDir);
+    const scopeTools = [...getAgentToolsForScope(options?.agentType, options?.toolScopes), ...privateTools];
     const tools = bindToolsToSession(
       filterDisallowedToolsForAgentType(scopeTools, options?.agentType),
       sessionId
@@ -419,8 +428,9 @@ export class AgentManager {
     console.log(`[AgentManager] OriginOSAgent + ${tools.length} tools prepared in ${Date.now() - t0}ms`);
 
     // 接入 Memory Core（三层记忆 + CognitiveManager + 记忆工具）
-    const hasLegacyCognitiveOwner = Boolean(options?.agentBaseDir && options.agentType !== 'skill');
-    const hasExplicitCognitiveOwner = Boolean(options?.memoryOwnership);
+    const supportsCognitiveMemory = options?.agentType !== 'skill';
+    const hasLegacyCognitiveOwner = Boolean(options?.agentBaseDir && supportsCognitiveMemory);
+    const hasExplicitCognitiveOwner = Boolean(options?.memoryOwnership && supportsCognitiveMemory);
     if (hasLegacyCognitiveOwner || hasExplicitCognitiveOwner) {
       if (!options?.agentBaseDir) throw new Error('Cognitive integration requires agentBaseDir');
       if (options.memoryOwnership && !options.observationContext) throw new Error('Explicit memory ownership requires observationContext');

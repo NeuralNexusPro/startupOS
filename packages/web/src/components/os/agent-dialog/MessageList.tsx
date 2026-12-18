@@ -19,12 +19,13 @@ interface MessageListProps {
   messages: Message[];
   isLoading: boolean;
   toolExecutions?: ToolExecution[];
+  onOpenToolInWorkbench?: (execution: ToolExecution) => void;
   onQuestionAnswer?: (messageIndex: number | string, selectedLabels: string[]) => void;
   answeredQuestions?: Set<number | string>;
   taskContent?: ReactNode;
 }
 
-export default function MessageList({ messages, isLoading, toolExecutions, onQuestionAnswer, answeredQuestions, taskContent }: MessageListProps) {
+export default function MessageList({ messages, isLoading, toolExecutions, onOpenToolInWorkbench, onQuestionAnswer, answeredQuestions, taskContent }: MessageListProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ChatMessageList
@@ -32,6 +33,7 @@ export default function MessageList({ messages, isLoading, toolExecutions, onQue
         isLoading={isLoading}
         isThinking={isLoading}
         toolExecutions={toolExecutions}
+        onOpenToolInWorkbench={onOpenToolInWorkbench}
         onQuestionAnswer={onQuestionAnswer}
         answeredQuestions={answeredQuestions}
         footerContent={taskContent}

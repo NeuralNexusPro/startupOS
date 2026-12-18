@@ -12,10 +12,12 @@ export interface ToolExecution {
   args?: unknown;
   result?: unknown;
   timestamp: number;
+  canOpenInWorkbench?: boolean;
 }
 
 interface ToolExecutionFrameProps {
   executions: ToolExecution[];
+  onOpenInWorkbench?: (execution: ToolExecution) => void;
 }
 
 /**
@@ -42,7 +44,7 @@ const TOOL_NAME_CN: Record<string, string> = {
  * ToolExecutionFrame - 工具执行帧组件
  * 在对话流中以友好的方式展示工具调用过程
  */
-export default function ToolExecutionFrame({ executions }: ToolExecutionFrameProps) {
+export default function ToolExecutionFrame({ executions, onOpenInWorkbench }: ToolExecutionFrameProps) {
   if (executions.length === 0) return null;
 
   return (
@@ -56,25 +58,20 @@ export default function ToolExecutionFrame({ executions }: ToolExecutionFramePro
         return (
           <div
             key={tool.id}
-            className="relative flex items-center gap-2 px-3 py-2 rounded-lg bg-white/40 border border-white/30 text-xs"
+            className="relative rounded-lg border border-white/30 bg-white/40 px-3 py-2 text-xs"
           >
-            {/* 状态图标 */}
-            {isRunning && (
-              <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />
-            )}
-            {isCompleted && (
-              <CheckCircle className="w-3.5 h-3.5 text-teal-500 shrink-0" />
-            )}
-            {isError && (
-              <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
-            )}
-
-            {/* 工具名称 */}
-            <span className="text-gray-700 font-medium truncate">{cnName}</span>
-            {isRunning && (
-              <span className="text-gray-400 ml-auto shrink-0">执行中...</span>
-            )}
-
+            <div className="flex items-center gap-2">
+              {isRunning && <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />}
+              {isCompleted && <CheckCircle className="w-3.5 h-3.5 text-teal-500 shrink-0" />}
+              {isError && <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />}
+              <span className="text-gray-700 font-medium truncate">{cnName}</span>
+              {isRunning && <span className="text-gray-400 ml-auto shrink-0">执行中...</span>}
+              {tool.canOpenInWorkbench && onOpenInWorkbench && (
+                <button type="button" className="ml-auto shrink-0 rounded-md border border-primary/20 px-2 py-1 text-primary hover:bg-primary/10" onClick={() => onOpenInWorkbench(tool)}>
+                  在工作台重新打开
+                </button>
+              )}
+            </div>
             {/* 进度条（运行时） */}
             {isRunning && (
               <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-primary/30 to-transparent rounded-full" />

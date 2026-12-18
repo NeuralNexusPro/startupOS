@@ -11,10 +11,11 @@ import useDockStore from '@/store/dockStore';
 import { IPC_CHANNELS } from '@originos/core/lib/integrations/electron';
 import type { DockApp } from '@originos/core/types';
 
-export const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'project', 'solution', 'skill']);
+export const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'assistant', 'project', 'solution', 'skill']);
 const DOCK_AGENT_ENTRY_TYPES = new Set(['role-agent', 'agent', 'assistant', 'unknown']);
 
 export function resolveNativeWindowType(entryType: string | undefined, windowId: string): string {
+  if (entryType === 'assistant' || ((entryType === 'unknown' || !entryType) && windowId.startsWith('agent-dialog-'))) return 'agent';
   if (entryType === 'skill') {
     return 'skill';
   }

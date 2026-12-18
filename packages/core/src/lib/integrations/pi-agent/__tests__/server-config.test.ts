@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 const mockGetModel = vi.fn().mockReturnValue({
   id: 'glm-4.7-no-think',
@@ -38,6 +40,69 @@ vi.mock('../config', () => ({
 }));
 
 describe('createRuntimeModel', () => {
+  it('keeps image transport for unknown custom aliases, including throwing registry misses', async () => {
+    const { createRuntimeModel, createAzureChatModel } = await import('../server-config.js');
+    mockGetModel.mockImplementation(() => { throw new Error('Unknown model'); });
+    for (const provider of ['openai-compatible', 'anthropic', 'azure-openai']) {
+      expect(createRuntimeModel({ provider, model: 'custom-alias' }).input).toEqual(['text', 'image']);
+    }
+    expect(createAzureChatModel('custom-deployment').input).toEqual(['text', 'image']);
+    expect(createRuntimeModel({ provider: 'openai-compatible', model: 'custom-alias', supportsVision: false }).input).toEqual(['text']);
+  });
+
+  it('preserves exact registry text-only and image capabilities without mutating registry objects', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    for (const input of [['text'], ['text', 'image']] as const) {
+      const registered = { id: 'registered-model', input: [...input] };
+      mockGetModel.mockReturnValue(registered);
+      expect(createRuntimeModel({ provider: 'openai-compatible', model: 'registered-model' }).input).toEqual(input);
+      expect(createRuntimeModel({ provider: 'openai-compatible', model: 'registered-model', inputModalities: ['text'] }).input).toEqual(['text']);
+      expect(registered.input).toEqual(input);
+    }
+  });
+
+  it('does not borrow capability metadata from a different registry model', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    mockGetModel.mockReturnValue({ id: 'some-other-model', input: ['text'] });
+    expect(createRuntimeModel({ provider: 'openai-compatible', model: 'custom-alias' }).input).toEqual(['text', 'image']);
+  });
+
+  it('supports explicit image overrides for registered models without modifying shared metadata', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    const registered = { id: 'registered-model', input: ['text'] };
+    mockGetModel.mockReturnValue(registered);
+    const model = createRuntimeModel({ provider: 'anthropic', model: 'registered-model', inputModalities: ['text', 'image'] });
+    expect(model.input).toEqual(['text', 'image']);
+    expect(registered.input).toEqual(['text']);
+  });
+
+  it('serializes user images and tool images into actual OpenAI image_url blocks', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    mockGetModel.mockImplementation(() => { throw new Error('Unknown model'); });
+    // Resolve the adapter's actual pi-ai dependency: this intentionally exercises
+    // the real converter rather than a local mock of image serialization.
+    const require = createRequire(import.meta.url);
+    const adapterURL = pathToFileURL(require.resolve('@originos/pi-agent-adapter/ai'));
+    // pi-ai exposes this module only under the ESM import condition, not require.
+    const converterURL = new URL('./node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js', adapterURL).href;
+    const { convertMessages } = await import(/* @vite-ignore */ converterURL) as {
+      convertMessages: (model: unknown, context: unknown, compat: unknown) => unknown;
+    };
+    const model = createRuntimeModel({ provider: 'openai-compatible', model: 'custom-alias' });
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCu8AAAAASUVORK5CYII=';
+    const image = { type: 'image', mimeType: 'image/png', data };
+    const context = { messages: [
+      { role: 'user', content: [image], timestamp: 1 },
+      { role: 'assistant', api: model.api, provider: model.provider, model: model.id, content: [{ type: 'toolCall', id: 'call_image', name: 'render_image', arguments: {} }], stopReason: 'toolUse', timestamp: 2 },
+      { role: 'toolResult', toolCallId: 'call_image', toolName: 'render_image', content: [image], isError: false, timestamp: 3 },
+    ] };
+    const messages = JSON.stringify(convertMessages(model, context, {}));
+    expect(messages.split(`data:image/png;base64,${data}`)).toHaveLength(3);
+    expect(messages.match(/"type":"image_url"/g)).toHaveLength(2);
+    const textOnly = { ...model, input: ['text'] };
+    expect(JSON.stringify(convertMessages(textOnly, context, {}))).not.toContain(`data:image/png;base64,${data}`);
+  });
+
   it('maps anthropic auth token to bearer authToken field', async () => {
     mockGetModel.mockClear();
     const { createRuntimeModel } = await import('../server-config.js');

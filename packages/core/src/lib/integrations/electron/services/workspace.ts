@@ -112,9 +112,9 @@ export async function uploadWorkspaceFiles(request: WorkspaceUploadRequest): Pro
   const formData = new FormData();
   for (const file of request.files) {
     const content = file.encoding === 'base64' && typeof file.content === 'string'
-      ? Uint8Array.from(atob(file.content), character => character.charCodeAt(0))
+      ? Uint8Array.from(atob(file.content), (character) => character.charCodeAt(0))
       : file.content;
-    formData.append('files', new Blob([content], { type: file.mimeType }), file.name);
+    formData.append('files', new Blob([content], { type: file.mimeType ?? file.mediaType }), file.name);
   }
 
   const response = await fetch(`/api/workspace/upload?basePath=${encodeURIComponent(request.basePath)}`, {

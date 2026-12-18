@@ -8,7 +8,7 @@ import { cn } from '@originos/core/lib/utils';
 import { ChatComposerSpacer } from '../chat-composer-layout';
 import { sanitizeAgentDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import ToolExecutionFrame, { type ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
-import { MarkdownContent, normalizeAskUserQuestion, parseAskUserQuestion, removeYamlBlock, AskUserQuestionComponent, type ChatMessageData } from '@/components/ui/chat-message';
+import { MarkdownContent, extractAskUserQuestionPayload, parseAskUserQuestion, removeYamlBlock, AskUserQuestionComponent, type ChatMessageData } from '@/components/ui/chat-message';
 
 // ============================================================================
 // Types
@@ -28,6 +28,7 @@ export interface ChatMessageListProps {
   isThinking: boolean;
   /** Tool execution list (optional — some dialogs don't have tools) */
   toolExecutions?: ToolExecution[];
+  onOpenToolInWorkbench?: (execution: ToolExecution) => void;
   /** Callback for AskUserQuestion answers */
   onQuestionAnswer?: (messageIndex: number | string, selectedLabels: string[]) => void;
   /** Set of already-answered question indices */
@@ -65,8 +66,15 @@ function StreamingDots() {
 }
 
 function parseToolQuestion(toolExecution: ToolExecution) {
-  const fromArgs = normalizeAskUserQuestion((toolExecution.args ?? {}) as Record<string, unknown>);
+  const fromArgs = extractAskUserQuestionPayload(toolExecution.args);
   if (fromArgs) return fromArgs;
+
+  const fromResult = extractAskUserQuestionPayload(toolExecution.result);
+  if (fromResult) return fromResult;
+
+  if (typeof toolExecution.result === 'string') {
+    return parseAskUserQuestion(toolExecution.result);
+  }
 
   const result = toolExecution.result as { content?: Array<{ type?: string; text?: string }> } | undefined;
   const contentText = result?.content?.find((content) => content.type === 'text')?.text ?? '';
@@ -84,6 +92,7 @@ export function ChatMessageList({
   isLoading,
   isThinking,
   toolExecutions,
+  onOpenToolInWorkbench,
   onQuestionAnswer,
   answeredQuestions = new Set(),
   emptyState,
@@ -113,9 +122,12 @@ export function ChatMessageList({
   const scheduleScroll = (force = false) => {
     if (!force && !isNearBottomRef.current) return;
     const now = Date.now();
-    if (now - lastScrollTimeRef.current < SCROLL_THROTTLE_MS) return;
+    if (!force && now - lastScrollTimeRef.current < SCROLL_THROTTLE_MS) return;
     lastScrollTimeRef.current = now;
-    if (pendingScrollFrameRef.current !== null) return;
+    if (pendingScrollFrameRef.current !== null) {
+      if (!force) return;
+      cancelAnimationFrame(pendingScrollFrameRef.current);
+    }
     pendingScrollFrameRef.current = requestAnimationFrame(() => {
       pendingScrollFrameRef.current = null;
       const list = listRef.current;
@@ -169,6 +181,16 @@ export function ChatMessageList({
   useEffect(() => {
     scheduleScroll();
   }, [toolExecutions]);
+
+  // A question is an actionable turn boundary: bring its card into view even
+  // when earlier assistant content has moved the viewport away from the bottom.
+  const pendingQuestionKey = (toolExecutions ?? [])
+    .filter(tool => tool.name === 'ask_user_question' && tool.status !== 'error'
+      && !answeredQuestions.has(`tool-question-${tool.id}`) && parseToolQuestion(tool))
+    .map(tool => tool.id).join('|');
+  useEffect(() => {
+    if (pendingQuestionKey) scheduleScroll(true);
+  }, [pendingQuestionKey]);
 
   // Keep an interactive task form/card in view when it is opened or updated.
   const hasFooterContent = Boolean(footerContent);
@@ -310,7 +332,7 @@ export function ChatMessageList({
                 <Wrench className="w-3 h-3" />
                 <span className="font-medium">工具执行</span>
               </div>
-              <ToolExecutionFrame executions={toolExecutions} />
+              <ToolExecutionFrame executions={toolExecutions} onOpenInWorkbench={onOpenToolInWorkbench} />
               {/* AskUserQuestion tool args/results rendered as interactive cards */}
               {toolExecutions
                 .filter(t => t.name === 'ask_user_question')

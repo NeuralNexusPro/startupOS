@@ -28,6 +28,7 @@ export interface UploadedFileDisplay {
   name: string;
   path?: string;
   size: number;
+  inputArtifactId?: string;
   mimeType?: string;
 }
 

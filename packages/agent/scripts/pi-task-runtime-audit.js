@@ -16,7 +16,7 @@ const RUNTIME_PATCHES = Object.freeze([
   {
     name: '@earendil-works/pi-agent-core',
     file: 'patches/@earendil-works__pi-agent-core@0.80.10.patch',
-    sha256: '10bda90bbb3ff426f6057312464e2cdb470fe61acd4f9e37ffc8436755e644a6',
+    sha256: 'ad2019aa8f756bb4cc2fe3a00b56d96fdd5271d3335d18b261017942bb02eabe',
   },
   {
     name: '@earendil-works/pi-coding-agent',
@@ -25,7 +25,7 @@ const RUNTIME_PATCHES = Object.freeze([
   },
 ]);
 const RUNTIME_PATCH_SET_SHA256 =
-  '213b1f2db610720ca0dde1853abbe02975185ad37c95eb517031844631371674';
+  'a48a8c3b62832ffd75974333277efa22209e1e129785f0a80551026bcec5a615';
 const EXPECTED_TASK_EXPORTS = [
   'ORIGINOS_PI_TASKS_VERSION',
   'PI_TASK_CHECKPOINT_MAX_BYTES',

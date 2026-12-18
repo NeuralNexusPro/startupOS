@@ -2,7 +2,36 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
-import { listUserSkills } from '../index';
+import { deleteUserAgent, listUserAgents, listUserSkills } from '../index';
+
+describe('user registry agents', () => {
+  it('discovers and deletes an ordinary data-owned assistant', () => {
+    const originalDataRoot = process.env.DATA_ROOT;
+    const dataRoot = mkdtempSync(path.join(tmpdir(), 'originos-user-registry-'));
+    const agentDir = path.join(dataRoot, 'agents', 'sample-agent');
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(path.join(agentDir, 'Agent.md'), [
+      '---', 'agentId: sample-agent', 'agentType: assistant', 'name: 工业图纸三维建模 Agent', '---', '',
+      '# Sample Agent', '', '受控工业图纸建模助手。',
+    ].join('\n'), 'utf8');
+    try {
+      process.env.DATA_ROOT = dataRoot;
+      expect(listUserAgents()).toEqual([expect.objectContaining({
+        id: 'sample-agent', agentType: 'assistant', name: '工业图纸三维建模 Agent',
+      })]);
+
+      expect(deleteUserAgent('sample-agent/.')).toBe(false);
+      expect(deleteUserAgent('sample-agent/../sample-agent')).toBe(false);
+      expect(deleteUserAgent('../agents/sample-agent')).toBe(false);
+      expect(deleteUserAgent('sample-agent')).toBe(true);
+      expect(listUserAgents()).toHaveLength(0);
+    } finally {
+      if (originalDataRoot === undefined) delete process.env.DATA_ROOT;
+      else process.env.DATA_ROOT = originalDataRoot;
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('user registry skills', () => {
   it('filters materialized system skills from user skill list', () => {

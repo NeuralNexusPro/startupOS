@@ -4,11 +4,12 @@ import { AgentTaskCard } from '@/components/os/agent-dialog/AgentTaskCard';
 import { shouldShowAgentTaskPanel } from '@/components/os/agent-dialog/agent-task-panel-visibility';
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Loader2, Info, Play, X, Clock, Plus, FolderOpen } from 'lucide-react';
-import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/hooks';
+import { Loader2, Info, Play, X, Clock, Plus, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { ChatMessageList } from '@/components/ui/chat';
+import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import { v4 as uuidv4 } from 'uuid';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { WorkspaceWindow } from '@/components/os/workspace';
@@ -30,6 +31,14 @@ import {
 import { getAgentContent } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { isSkillExportAllowed } from './skill-export-policy';
 import type { AgentContextTokenEstimate, AgentTokenUsage } from '@originos/core/types';
+import { WorkbenchSidebar } from '@/components/workbench';
+import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+import {
+  consumePresentationToolEvent,
+  createConversationWorkbenchPolicy,
+  getReplayablePresentationToolEvents,
+  getPendingQuestionToolEvents,
+} from '@/services/conversation-workbench';
 
 export interface SkillMessage {
   role: 'user' | 'assistant' | 'system';
@@ -260,6 +269,7 @@ export function SkillDialog({
   // 稳定的会话 ID：组件创建时生成，避免 hook 重新初始化
   const stableSessionIdRef = useRef<string>(uuidv4());
   const currentStableSessionId = stableSessionIdRef.current;
+  const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
 
   // 关闭时派发事件，通知首页刷新 Agent 和技能列表
   useEffect(() => {
@@ -307,7 +317,49 @@ export function SkillDialog({
     restoreSession,
     sendMessageStream,
     abort,
+    subscribe,
   } = usePiAgent();
+
+  const workbenchSessionId = runtimeSessionId || activeSessionId || currentStableSessionId;
+  const workbenchState = useConversationWorkbenchStore((state) => state.sessions[workbenchSessionId]);
+  const openWorkbenchWorkspace = useConversationWorkbenchStore((state) => state.openWorkspace);
+  const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
+  const [restoredToolExecutions, setRestoredToolExecutions] = useState<ToolExecution[]>([]);
+  const createSkillWorkbenchPolicy = useCallback((targetSessionId: string) => (
+    createConversationWorkbenchPolicy({
+      currentOrigin: window.location.origin,
+      workspace: { entryType: 'session', entryId: targetSessionId },
+    })
+  ), []);
+
+  useEffect(() => {
+    const unsubscribe = subscribe((event: ClientAgentEvent) => {
+      if (event.type !== 'tool_execution_end') return;
+      consumePresentationToolEvent({
+        host: 'skill',
+        sessionId: workbenchSessionId,
+        event,
+        policy: createSkillWorkbenchPolicy(workbenchSessionId),
+      });
+    });
+    return unsubscribe || undefined;
+  }, [createSkillWorkbenchPolicy, subscribe, workbenchSessionId]);
+
+  const handleOpenToolInWorkbench = useCallback((tool: ToolExecution) => {
+    if (!tool.canOpenInWorkbench) return;
+    consumePresentationToolEvent({
+      host: 'skill',
+      sessionId: workbenchSessionId,
+      event: {
+        type: 'tool_execution_end',
+        toolCallId: tool.id,
+        toolName: tool.name,
+        result: tool.result,
+        isError: tool.status === 'error',
+      },
+      policy: createSkillWorkbenchPolicy(workbenchSessionId),
+    });
+  }, [createSkillWorkbenchPolicy, workbenchSessionId]);
 
   const taskRuntime = useAgentTaskRuntime({ sessionId: runtimeSessionId || '', enabled: isInitialized && !isRestoring && !switchingSessionId });
 
@@ -378,6 +430,7 @@ export function SkillDialog({
       skill: currentSkill,
     };
     hasAutoStartedRef.current = false;
+    setRestoredToolExecutions([]);
     setSwitchingSessionId(newSessionId);
     setActiveSessionId(newSessionId);
     setShowHistory(false);
@@ -411,6 +464,19 @@ export function SkillDialog({
       if (!restored || !transitionGuardRef.current.isCurrent(restoreToken)) return;
       restoredSessionIdRef.current = selectedSessionId;
       lastInitRef.current = { skill: currentSkill, session: selectedSessionId };
+      const replayableEvents = getReplayablePresentationToolEvents({
+        host: 'skill',
+        restoredSession: restored,
+        policy: createSkillWorkbenchPolicy(selectedSessionId),
+      });
+      setRestoredToolExecutions([...replayableEvents, ...getPendingQuestionToolEvents(restored)].map(({ event, timestamp }) => ({
+        id: event.toolCallId!,
+        name: event.toolName,
+        status: 'completed',
+        result: event.result,
+        timestamp: timestamp ?? Date.now(),
+        canOpenInWorkbench: event.toolName !== 'ask_user_question',
+      })));
       setActiveSessionId(selectedSessionId);
       setShowHistory(false);
     } catch (error) {
@@ -419,7 +485,7 @@ export function SkillDialog({
     } finally {
       setSwitchingSessionId((current) => current === selectedSessionId ? null : current);
     }
-  }, [activeSessionId, currentSkill, loadSessionHistory, restoreSession, runtimeSessionId]);
+  }, [activeSessionId, createSkillWorkbenchPolicy, currentSkill, loadSessionHistory, restoreSession, runtimeSessionId]);
 
   // 当 currentSkill 或 activeSessionId 变化时初始化 Agent
   useEffect(() => {
@@ -654,7 +720,7 @@ export function SkillDialog({
 
   const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
     setAnsweredQuestions(prev => new Set(prev).add(messageIndex));
-    void handleSendMessage(selectedLabels.join(', ')).catch(console.error);
+    void handleSendMessage(`已回答上一个问题：${selectedLabels.join('、')}。请基于这个选择继续执行，不要重复提问。`).catch(console.error);
   }, [handleSendMessage]);
 
   const handleSkillSelect = (skillName: string) => {
@@ -662,6 +728,7 @@ export function SkillDialog({
     pendingNewSessionRef.current = null;
     setSwitchingSessionId(null);
     setCurrentSkillSystemManaged(null);
+    setRestoredToolExecutions([]);
     setActiveSessionId(null);
     hasAutoStartedRef.current = false;
     lastInitRef.current = { skill: undefined, session: undefined };
@@ -713,6 +780,19 @@ export function SkillDialog({
       }
     );
   }, [currentSkill, displaySkillName]);
+
+  const handleToggleWorkbench = useCallback(() => {
+    if (workbenchState?.isOpen) {
+      closeWorkbench(workbenchSessionId);
+      return;
+    }
+    openWorkbenchWorkspace(workbenchSessionId, {
+      viewId: `workspace-skill-${currentSkill ?? 'unknown'}`,
+      kind: 'workspace',
+      title: `技能目录: ${displaySkillName}`,
+      workspace: { entryType: 'session', entryId: workbenchSessionId },
+    });
+  }, [closeWorkbench, currentSkill, displaySkillName, openWorkbenchWorkspace, workbenchSessionId, workbenchState?.isOpen]);
 
   const attachments = useChatAttachments(workingDirectory ?? '', runtimeSessionId ?? currentSkill ?? 'skill');
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
@@ -863,11 +943,21 @@ export function SkillDialog({
             <EntryExportButton entryType="skill" entryId={currentSkill} />
           )}
           <button
-            onClick={handleOpenDirectory}
-            className="p-1.5 rounded-lg hover:bg-gray-100 transition-colors"
-            title="打开技能目录"
+            ref={workbenchTriggerRef}
+            onClick={handleToggleWorkbench}
+            className="relative rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-800"
+            title={workbenchState?.isOpen ? '关闭 Sidebar' : '打开 Sidebar'}
+            aria-label={`${workbenchState?.isOpen ? '关闭' : '打开'} Sidebar${workbenchState?.views.length ? `，${workbenchState.views.length} 个视图` : ''}`}
+            aria-pressed={Boolean(workbenchState?.isOpen)}
           >
-            <FolderOpen className="w-4 h-4 text-gray-600" />
+            {workbenchState?.isOpen
+              ? <PanelRightClose className="h-5 w-5" />
+              : <PanelRightOpen className="h-5 w-5" />}
+            {Boolean(workbenchState?.views.length) && (
+              <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-sky-500 px-1 text-center text-[10px] leading-4 text-white">
+                {workbenchState?.views.length}
+              </span>
+            )}
           </button>
           <button
             className="p-1.5 rounded-lg hover:bg-gray-100 transition-colors"
@@ -887,66 +977,68 @@ export function SkillDialog({
         </div>
       </div>
 
-      {/* Messages Area */}
-      <ChatComposerLayout composer={
-        <ChatInputBar
-          draftKey={runtimeSessionId ?? currentSkill}
-          supportsVision={supportsVision}
-          onPasteFiles={attachments.handleUpload}
-          onSubmit={wrappedSendMessage}
-          disabled={!isInitialized || isThinking || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
-          placeholder="输入你的指令..."
-          onUpload={attachments.handleUpload}
-          onStop={isThinking && !taskRuntime.blocksChat ? handleStop : undefined}
-          isGenerating={isThinking}
-          lightBg
-          uploadedFiles={attachments.uploadedFiles}
-          onRemoveFile={attachments.onRemoveFile}
-          uploadError={attachments.uploadError}
-          uploading={attachments.uploading}
-        />
-      }>
-        <div className="relative min-h-0 flex-1 overflow-hidden">
-          {!isInitialized ? (
-            <div className="flex items-center justify-center h-full">
-              <div className="text-center text-gray-500">
-                <Loader2 className="w-8 h-8 mx-auto mb-2 animate-spin" />
-                <p className="text-sm">正在初始化技能...</p>
-              </div>
-            </div>
-          ) : (
-            <ChatMessageList
-              footerContent={shouldShowAgentTaskPanel(taskRuntime.snapshot, taskRuntime.hasActiveTask) ? (
-                <AgentTaskCard snapshot={taskRuntime.snapshot!} error={taskRuntime.error} pendingAction={taskRuntime.pendingAction} onControl={(action) => void taskRuntime.control(action)} />
-              ) : undefined}
-              messages={skillMessages.filter(m => m.role !== 'system') as import('@/components/ui/chat').ChatMessageItem[]}
-              isLoading={!isInitialized}
-              isThinking={isThinking}
-              onQuestionAnswer={handleQuestionAnswer}
-              answeredQuestions={answeredQuestions}
-              skipIndices={initialMessageIndex >= 0 ? new Set([initialMessageIndex]) : new Set()}
-              className="h-full"
-              emptyState={
+      <div className="relative flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Messages Area */}
+          <ChatComposerLayout composer={
+            <ChatInputBar
+              draftKey={runtimeSessionId ?? currentSkill}
+              supportsVision={supportsVision}
+              onPasteFiles={attachments.handleUpload}
+              onSubmit={wrappedSendMessage}
+              disabled={!isInitialized || isThinking || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
+              placeholder="输入你的指令..."
+              onUpload={attachments.handleUpload}
+              onStop={isThinking && !taskRuntime.blocksChat ? handleStop : undefined}
+              isGenerating={isThinking}
+              lightBg
+              uploadedFiles={attachments.uploadedFiles}
+              onRemoveFile={attachments.onRemoveFile}
+              uploadError={attachments.uploadError}
+              uploading={attachments.uploading}
+            />
+          }>
+            <div className="relative min-h-0 flex-1 overflow-hidden">
+              {!isInitialized ? (
                 <div className="flex items-center justify-center h-full">
                   <div className="text-center text-gray-500">
-                    <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-gray-200 flex items-center justify-center">
-                      <Play className="w-6 h-6 text-gray-500" />
-                    </div>
-                    <p className="text-sm">开始与 {currentSkill} 对话</p>
+                    <Loader2 className="w-8 h-8 mx-auto mb-2 animate-spin" />
+                    <p className="text-sm">正在初始化技能...</p>
                   </div>
                 </div>
-              }
-            />
-          )}
+              ) : (
+                <ChatMessageList
+                  toolExecutions={restoredToolExecutions}
+                  onOpenToolInWorkbench={handleOpenToolInWorkbench}
+                  footerContent={shouldShowAgentTaskPanel(taskRuntime.snapshot, taskRuntime.hasActiveTask) ? (
+                    <AgentTaskCard snapshot={taskRuntime.snapshot!} error={taskRuntime.error} pendingAction={taskRuntime.pendingAction} onControl={(action) => void taskRuntime.control(action)} />
+                  ) : undefined}
+                  messages={skillMessages.filter(m => m.role !== 'system') as import('@/components/ui/chat').ChatMessageItem[]}
+                  isLoading={!isInitialized}
+                  isThinking={isThinking}
+                  onQuestionAnswer={handleQuestionAnswer}
+                  answeredQuestions={answeredQuestions}
+                  skipIndices={initialMessageIndex >= 0 ? new Set([initialMessageIndex]) : new Set()}
+                  className="h-full"
+                  emptyState={
+                    <div className="flex items-center justify-center h-full">
+                      <div className="text-center text-gray-500">
+                        <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-gray-200 flex items-center justify-center">
+                          <Play className="w-6 h-6 text-gray-500" />
+                        </div>
+                        <p className="text-sm">开始与 {currentSkill} 对话</p>
+                      </div>
+                    </div>
+                  }
+                />
+              )}
+            </div>
+          </ChatComposerLayout>
+          {taskRuntime.error && <div role="alert" className="px-4 py-2 text-sm text-red-600">任务功能暂不可用：{taskRuntime.error}</div>}
+          {uiState.errorMessage && <div className="px-4 py-2 text-sm text-red-500 bg-red-50">{uiState.errorMessage}</div>}
         </div>
-      </ChatComposerLayout>
-
-      {taskRuntime.error && <div role="alert" className="px-4 py-2 text-sm text-red-600">任务功能暂不可用：{taskRuntime.error}</div>}
-      {uiState.errorMessage && (
-        <div className="px-4 py-2 text-sm text-red-500 bg-red-50">
-          {uiState.errorMessage}
-        </div>
-      )}
+        <WorkbenchSidebar sessionId={workbenchSessionId} triggerRef={workbenchTriggerRef} onOpenLegacyWorkspace={() => void handleOpenDirectory()} />
+      </div>
     </div>
   );
 }

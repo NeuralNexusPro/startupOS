@@ -12,6 +12,10 @@ export interface PersistedRuntimeMessage {
   content: string;
   timestamp: number;
   metadata?: Record<string, unknown>;
+  toolCallId?: unknown;
+  toolName?: unknown;
+  details?: unknown;
+  runtimeTermination?: unknown;
 }
 
 export type RestorableRuntimeApi =
@@ -63,7 +67,7 @@ export function mapPersistedMessagesForRuntime(
   sessionId?: string,
 ): AgentMessage[] {
   return messages.flatMap((message): AgentMessage[] => {
-    if (message.role === 'system') {
+    if (message.role === 'system' || message.metadata?.['presentationReceipt'] === true) {
       return [];
     }
     if (message.role === 'user') {
@@ -91,12 +95,42 @@ export function mapPersistedMessagesForRuntime(
     }
 
     const label = message.role === 'toolResult' ? 'Tool result' : 'Tool output';
-    return [{
-      role: 'user',
+    const termination = persistedToolTermination(message);
+    const restoredToolMessage = {
+      role: 'user' as const,
       content: `[${label} from restored history]\n${message.content}`,
       timestamp: message.timestamp,
-    }];
+      runtimeRestoredToolResult: true,
+      ...(termination ? { runtimeTermination: termination } : {}),
+    };
+    return [restoredToolMessage];
   });
+}
+
+/** Preserve control metadata, never parse a tool body or user text as control. */
+function persistedToolTermination(message: PersistedRuntimeMessage): Record<string, unknown> | undefined {
+  if (message.role !== 'toolResult'
+    || typeof message.toolCallId !== 'string' || !message.toolCallId
+    || typeof message.toolName !== 'string' || !message.toolName) return undefined;
+  const details = message.details && typeof message.details === 'object' && !Array.isArray(message.details)
+    ? message.details as Record<string, unknown> : undefined;
+  const reasons = new Set(['tool_requested_stop', 'repeated_preparation_failure', 'unchanged_tool_outcome', 'batch_cancelled']);
+  for (const value of [message.runtimeTermination, details?.['runtimeTermination']]) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const control = value as Record<string, unknown>;
+    if (!['schema', 'version', 'reason', 'toolCallId', 'toolName'].every((key) => Object.prototype.hasOwnProperty.call(control, key))
+      || control['schema'] !== 'originos-tool-termination-v1' || control['version'] !== 1
+      || typeof control['reason'] !== 'string' || !reasons.has(control['reason'])
+      || control['toolCallId'] !== message.toolCallId || control['toolName'] !== message.toolName
+      || (control['observations'] !== undefined && (typeof control['observations'] !== 'number'
+        || !Number.isSafeInteger(control['observations']) || control['observations'] <= 0))) continue;
+    return {
+      schema: control['schema'], version: 1, reason: control['reason'],
+      toolCallId: message.toolCallId, toolName: message.toolName,
+      ...(control['observations'] !== undefined ? { observations: control['observations'] } : {}),
+    };
+  }
+  return undefined;
 }
 
 function persistedCommunicationSource(message: PersistedRuntimeMessage, sessionId?: string): CommunicationSource | undefined {

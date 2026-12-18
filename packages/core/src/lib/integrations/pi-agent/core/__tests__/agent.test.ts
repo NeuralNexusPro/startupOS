@@ -200,6 +200,47 @@ describe("OriginOSAgent", () => {
 			expect(receivedEvents.some((event) => event.message?.completionFailure)).toBe(false);
 		});
 
+		it("continues partial length stops without treating the fragment as a final answer", async () => {
+			agent = new OriginOSAgent(basicConfig);
+			const runtime = agent["agent"]!;
+			const events: string[] = [];
+			agent.subscribe(event => events.push(event.type));
+			const prompts = vi.spyOn(runtime, "prompt")
+				.mockImplementationOnce(async () => emitAssistantStop(runtime, "已完成第一步，接下", "length"))
+				.mockImplementationOnce(async () => emitAssistantStop(runtime, "来完成了第二步。"));
+			vi.mocked(piAi.completeSimple).mockResolvedValueOnce({
+				role: "assistant", content: [{type: "text", text: '{"status":"complete","reason":"done"}'}],
+				stopReason: "stop",
+			} as Awaited<ReturnType<typeof piAi.completeSimple>>);
+			await agent.prompt("完成两步操作");
+			expect(prompts).toHaveBeenCalledTimes(2);
+			expect(JSON.stringify(prompts.mock.calls[1])).toContain("从断点继续");
+			expect(events.filter(type => type === "agent_end")).toHaveLength(1);
+		});
+
+		it("bounds consecutive partial length recoveries and reports the cutoff", async () => {
+			agent = new OriginOSAgent(basicConfig);
+			const runtime = agent["agent"]!;
+			const events: string[] = [];
+			agent.subscribe(event => events.push(JSON.stringify(event)));
+			const prompts = vi.spyOn(runtime, "prompt").mockImplementation(async () => {
+				emitAssistantStop(runtime, "部分结果", "length");
+			});
+			await agent.prompt("完成操作");
+			expect(prompts).toHaveBeenCalledTimes(3);
+			expect(events.join(" ")).toContain("自动续执行后输出仍被截断");
+		});
+
+		it("does not resume a length stop while a question awaits an answer", async () => {
+			agent = new OriginOSAgent(basicConfig);
+			const runtime = agent["agent"]!;
+			const prompts = vi.spyOn(runtime, "prompt").mockImplementation(async () => {
+				emitAssistantStop(runtime, "```yaml\nquestion: 请选择\noptions:\n  - label: 确认\n```", "length");
+			});
+			await agent.prompt("开始");
+			expect(prompts).toHaveBeenCalledTimes(1);
+		});
+
 		it("reports a recoverable failure when an empty length response repeats", async () => {
 			agent = new OriginOSAgent(basicConfig);
 			const internalAgent = (agent as any).agent;
@@ -1032,7 +1073,8 @@ describe("OriginOSAgent", () => {
 					role: "toolResult",
 					toolName: "read_file",
 					toolCallId: callId,
-					content: [{ type: "text", text: `evidence-${step}` }],
+					// Exercise actual active-trace compaction with realistic large tool results.
+					content: [{ type: "text", text: `evidence-${step}`.padEnd(30_000, "x") }],
 				});
 
 				const modelContext = await internalAgent.transformContext(history);

@@ -5,7 +5,7 @@
  * 统一配置 SKILL_APPS 和 BUILT_IN_APPS。
  */
 
-export type AppCardType = 'skill' | 'action';
+export type AppCardType = 'agent' | 'skill' | 'action';
 
 export interface HomeAppConfig {
   id: string;
@@ -16,6 +16,9 @@ export interface HomeAppConfig {
   type: AppCardType;
   // 用于 skill 类型：打开 SkillDialog 的技能名
   skillName?: string;
+  // 用于 agent 类型：通过现有 Agent Launcher 启动原生 Agent
+  agentId?: string;
+  agentType?: string;
   // 用于 action 类型：点击触发的操作
   action?: string;
 }

@@ -10,6 +10,7 @@ export * from './session-service';
 export * from './defaults';
 export * from './registry';
 export * from './project-agent';
+export * from './presentation';
 
 // Runtime managers (AG.9 B-batch1 facade completion): the agent/server deep
 // path remains available as a transitional entry, but these hot symbols are

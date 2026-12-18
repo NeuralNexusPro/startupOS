@@ -1,12 +1,6 @@
 'use strict';
 
 const { createJiti } = require('jiti');
+const { createGovernedLoader } = require('./scripts/create-governed-loader');
 
-const jiti = createJiti(__filename, {
-  interopDefault: false,
-  moduleCache: true,
-});
-
-module.exports = function loadRuntime(specifier) {
-  return jiti(specifier);
-};
+module.exports = createGovernedLoader(createJiti, __filename);

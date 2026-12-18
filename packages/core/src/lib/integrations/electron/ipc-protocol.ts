@@ -184,6 +184,7 @@ export interface WorkspaceUploadFileInput {
   name: string;
   content: ArrayBuffer | string;
   encoding?: 'arrayBuffer' | 'base64';
+  mediaType?: string;
 }
 
 export interface WorkspaceUploadRequest {
@@ -196,6 +197,9 @@ export interface WorkspaceUploadedFile {
   name: string;
   path: string;
   size: number;
+  inputArtifactId?: string;
+  mediaType?: string;
+  sha256?: string;
 }
 
 export interface WorkspaceUploadResponse {

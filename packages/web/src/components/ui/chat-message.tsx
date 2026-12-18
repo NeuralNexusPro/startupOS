@@ -44,6 +44,24 @@ interface StructuredQuestionLike {
   multiSelect?: unknown;
 }
 
+/** Extract the shared question payload from tool events/results. */
+export function extractAskUserQuestionPayload(input: unknown): ParsedQuestion | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const value = input as Record<string, unknown>;
+  const direct = normalizeAskUserQuestion(value);
+  if (direct) return direct;
+  const details = value['details'];
+  if (details && typeof details === 'object' && !Array.isArray(details)) {
+    const fromDetails = normalizeAskUserQuestion(details as StructuredQuestionLike);
+    if (fromDetails) return fromDetails;
+    const data = (details as Record<string, unknown>)['data'];
+    const fromData = normalizeAskUserQuestion((data ?? {}) as StructuredQuestionLike);
+    if (fromData) return fromData;
+  }
+  const data = value['data'];
+  return normalizeAskUserQuestion((data ?? {}) as StructuredQuestionLike);
+}
+
 export function normalizeAskUserQuestion(input: StructuredQuestionLike): ParsedQuestion | null {
   if (typeof input.question !== 'string' || input.question.trim().length === 0) return null;
   if (!Array.isArray(input.options) || input.options.length === 0) return null;
@@ -58,7 +76,7 @@ export function normalizeAskUserQuestion(input: StructuredQuestionLike): ParsedQ
       ? option.description.trim()
       : '';
 
-    if (!label || !description) return [];
+    if (!label) return [];
     return [{ label, description }];
   });
 

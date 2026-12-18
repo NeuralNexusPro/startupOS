@@ -101,4 +101,5 @@ describe('AgentManager cognitive registration', () => {
     expect(fs.existsSync(path.join(agentDir, 'knowledge'))).toBe(false);
     expect(fs.existsSync(path.join(agentDir, 'cognition'))).toBe(false);
   });
+
 });

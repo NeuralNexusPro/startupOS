@@ -27,39 +27,6 @@ const ALLOWED_BASES = [
 ];
 
 const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500MB
-
-const ALLOWED_MIME_TYPES = [
-  // Documents
-  'application/pdf',
-  'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  'text/plain',
-  'text/csv',
-  'application/json',
-  'text/markdown',
-  // Images
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/svg+xml',
-  'image/webp',
-  // Code / text files
-  'text/javascript',
-  'text/typescript',
-  'text/x-python',
-  'text/x-python-script',
-  'text/x-java',
-  'text/x-go',
-  'text/x-rust',
-  'text/html',
-  'text/css',
-  'text/xml',
-  'application/x-yaml',
-  'application/yaml',
-];
-
 // Simple in-memory rate limiter (20 requests per minute per IP)
 const uploadCounts = new Map<string, { count: number; resetAt: number }>();
 
@@ -90,15 +57,6 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function matchesMimeType(mimeType: string, patterns: string[]): boolean {
-  return patterns.some((pattern) => {
-    if (pattern.endsWith('/*')) {
-      return mimeType.startsWith(pattern.slice(0, -2));
-    }
-    return mimeType === pattern;
-  });
-}
-
 function resolveAndCheck(basePath: string): string {
   const norm = resolveWorkspaceBasePath(basePath, {
     dataRoot: getDataRoot(),
@@ -110,11 +68,17 @@ function resolveAndCheck(basePath: string): string {
   return norm;
 }
 
+function apiError(status: number, code: string, message: string): NextResponse {
+  return NextResponse.json(
+    { success: false, error: { code, message }, timestamp: new Date().toISOString() },
+    { status },
+  );
+}
+
 function uploadErrorResponse(err: NodeJS.ErrnoException): NextResponse {
   // eslint-disable-next-line no-console
   console.warn('[workspace-upload] rejected', {
     code: err.code,
-    message: err.message,
   });
   if (err.code === 'FORBIDDEN') {
     return NextResponse.json(
@@ -153,30 +117,26 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const formData = await req.formData();
+    const files = formData.getAll('files') as File[];
+    if (!files || files.length === 0) {
+      return apiError(400, 'INVALID_REQUEST', 'No files provided');
+    }
     const resolvedBase = resolveAndCheck(basePath);
-    // eslint-disable-next-line no-console
-    console.log('[workspace-upload] path resolved', {
-      basePath,
-      resolvedBase,
-      dataRoot: getDataRoot(),
-    });
-
     // Ensure directory exists
     await assertWorkspacePathCanBeCreated(resolvedBase, ALLOWED_BASES);
     await fs.mkdir(resolvedBase, { recursive: true });
     await assertRealPathWithin(resolvedBase, ALLOWED_BASES);
 
-    const formData = await req.formData();
-    const files = formData.getAll('files') as File[];
-
-    if (!files || files.length === 0) {
-      return NextResponse.json(
-        { success: false, error: { code: 'INVALID_REQUEST', message: 'No files provided' }, timestamp: new Date().toISOString() },
-        { status: 400 }
-      );
-    }
-
-    const uploadedFiles: Array<{ name: string; path: string; size: number; mimeType?: string }> = [];
+    const uploadedFiles: Array<{
+      name: string;
+      path: string;
+      size: number;
+      inputArtifactId?: string;
+      mediaType?: string;
+      mimeType?: string;
+      sha256?: string;
+    }> = [];
 
     for (const file of files) {
       if (!(file instanceof File)) {
@@ -184,21 +144,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       }
 
       const fileName = file.name;
+      const fileType = file.type;
       assertSafeWorkspaceFileName(fileName);
-      // File size validation
-      if (file.size > MAX_FILE_SIZE) {
+      const sizeLimit = MAX_FILE_SIZE;
+      if (file.size > sizeLimit) {
         return NextResponse.json(
-          { success: false, error: { code: 'FILE_TOO_LARGE', message: `文件 "${fileName}" 超过 ${formatFileSize(MAX_FILE_SIZE)} 大小限制` }, timestamp: new Date().toISOString() },
+          { success: false, error: { code: 'FILE_TOO_LARGE', message: `文件 "${fileName}" 超过 ${formatFileSize(sizeLimit)} 大小限制` }, timestamp: new Date().toISOString() },
           { status: 413 }
-        );
-      }
-
-      // File type validation (skip validation for empty mime types)
-      const fileType = (file as File).type;
-      if (fileType && !matchesMimeType(fileType, ALLOWED_MIME_TYPES)) {
-        return NextResponse.json(
-          { success: false, error: { code: 'UNSUPPORTED_FILE_TYPE', message: `文件 "${fileName}" 的类型 "${fileType}" 不被支持` }, timestamp: new Date().toISOString() },
-          { status: 415 }
         );
       }
 

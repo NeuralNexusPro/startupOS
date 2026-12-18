@@ -11,8 +11,8 @@
  */
 
 import { useEffect, useRef, useCallback, useState } from 'react';
-import { Loader2, Clock, Plus, ChevronDown, Trash2, FolderOpen } from 'lucide-react';
-import { usePiAgent } from '@originos/core/lib/integrations/pi-agent/hooks';
+import { Loader2, Clock, Plus, ChevronDown, Trash2, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { useAgentRegistryStore } from '@/store/agentRegistry';
 import { toast } from '@/store/toastStore';
@@ -47,6 +47,20 @@ import {
   createAgentTaskRequestId,
   type AgentTaskDraftInput,
 } from '@/services/agent-task-runtime';
+import { WorkbenchSidebar } from '@/components/workbench';
+import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+import {
+  consumePresentationToolEvent,
+  createConversationWorkbenchPolicy,
+  getReplayablePresentationToolEvents,
+  getPendingQuestionToolEvents,
+} from '@/services/conversation-workbench';
+import {
+  beginVisibleToolExecution,
+  clearActiveToolExecution,
+  finishVisibleToolExecution,
+  selectVisibleToolExecutions,
+} from './tool-execution-visibility';
 
 interface SessionHistoryItem {
   sessionId: string;
@@ -71,7 +85,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   // Resolve display name and type from props or registry
   const displayName = agentName || agent?.displayName || agent?.name || agentId;
-  const resolvedAgentType = propAgentType || agent?.type || 'role-agent';
+  const resolvedAgentType = propAgentType === 'unknown' ? 'agent' : (propAgentType || agent?.type || 'agent');
   let exportEntryType: 'agent' | 'role-agent' | null = 'agent';
   if (resolvedAgentType === 'role-agent') {
     exportEntryType = 'role-agent';
@@ -91,7 +105,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   const isInitializingSessionRef = useRef<string | null>(null);
 
   // Resolved on mount: reuse the latest empty session if present, otherwise create a fresh one
-  const sessionId = activeSessionId;
+  const sessionId = activeSessionId ?? '';
   const taskRuntimeSupported = supportsAgentTaskRuntime(resolvedAgentType);
 
   const {
@@ -112,6 +126,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const supportsVision = useSessionVision(modelCapability);
   const getEffectiveConfig = useSettingsStore((s) => s.getEffectiveConfig);
+  const loadSettingsFromServer = useSettingsStore((s) => s.loadFromServer);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   const taskRuntime = useAgentTaskRuntime({
     sessionId: sessionId || '',
     enabled: taskRuntimeSupported && isInitialized && !isRestoring && !switchingSessionId,
@@ -120,37 +137,84 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const hasAutoStartedRef = useRef(false);
 
+  // Native agent windows have their own renderer/localStorage. Hydrate the
+  // canonical user config before creating a session so they do not silently
+  // reuse a stale model selection from an earlier window.
+  useEffect(() => {
+    let active = true;
+    void loadSettingsFromServer().then((loaded) => {
+      if (!active) return;
+      setSettingsLoaded(loaded);
+      setSettingsLoadFailed(!loaded);
+    });
+    return () => { active = false; };
+  }, [loadSettingsFromServer]);
+
+
   // Track tool execution history via subscribe
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([]);
+  const visibleToolExecutions = selectVisibleToolExecutions(toolExecutions);
   const toolCallIdRef = useRef(0);
 
   useEffect(() => {
-    const unsubscribe = subscribe?.((event) => {
+    toolCallIdRef.current = 0;
+  }, [sessionId]);
+
+  const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
+  const workbenchState = useConversationWorkbenchStore((state) => state.sessions[sessionId]);
+  const openWorkbenchWorkspace = useConversationWorkbenchStore((state) => state.openWorkspace);
+  const openWorkbench = useConversationWorkbenchStore((state) => state.open);
+  const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
+  const clearWorkbenchSession = useConversationWorkbenchStore((state) => state.clearSession);
+  const createWorkbenchPolicy = useCallback(() => createConversationWorkbenchPolicy({
+    currentOrigin: window.location.origin,
+    workspace: {
+      entryType: resolvedAgentType === 'project' ? 'project' : 'agent',
+      entryId: agentId,
+    },
+  }), [agentId, resolvedAgentType]);
+
+  useEffect(() => {
+    const unsubscribe = subscribe?.((event: ClientAgentEvent) => {
       if (event.type === 'tool_execution_start') {
         const id = event.toolCallId || `tool-${Date.now()}-${++toolCallIdRef.current}`;
-        setToolExecutions(prev => [...prev, {
+        setToolExecutions(prev => beginVisibleToolExecution(prev, {
           id,
           name: event.toolName,
           status: 'running',
           args: event.args,
           timestamp: Date.now(),
-        }]);
+        }));
       } else if (event.type === 'tool_execution_end') {
-        setToolExecutions(prev => {
-          const runningTool = event.toolCallId
-            ? prev.find(t => t.id === event.toolCallId)
-            : [...prev].reverse().find(t => t.name === event.toolName && t.status === 'running');
-          if (!runningTool) return prev;
-          return prev.map(t =>
-            t.id === runningTool.id
-              ? { ...t, status: event.isError ? 'error' as const : 'completed' as const, result: event.result }
-              : t
-          );
+        consumePresentationToolEvent({
+          host: 'agent',
+          sessionId,
+          event,
+          policy: createWorkbenchPolicy(),
         });
+        setToolExecutions(prev => finishVisibleToolExecution(prev, event));
+      } else if (event.type === 'turn_end' || event.type === 'agent_end') {
+        setToolExecutions(clearActiveToolExecution);
       }
     });
     return unsubscribe || undefined;
-  }, [subscribe]);
+  }, [createWorkbenchPolicy, sessionId, subscribe]);
+
+  const handleOpenToolInWorkbench = useCallback((tool: ToolExecution) => {
+    if (!tool.canOpenInWorkbench) return;
+    consumePresentationToolEvent({
+      host: 'agent',
+      sessionId,
+      event: {
+        type: 'tool_execution_end',
+        toolCallId: tool.id,
+        toolName: tool.name,
+        result: tool.result,
+        isError: tool.status === 'error',
+      },
+      policy: createWorkbenchPolicy(),
+    });
+  }, [createWorkbenchPolicy, sessionId]);
 
   const messages: Message[] = agentMessages
     ?.map((msg, idx: number) => ({
@@ -277,6 +341,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     pendingNewSessionRef.current = null;
     isInitializingSessionRef.current = null;
     setSwitchingSessionId(selectedSessionId);
+    setToolExecutions([]);
+
     try {
       const entryType = resolvedAgentType === 'role-agent'
         ? 'role-agent'
@@ -298,14 +364,26 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       initializedSessionRef.current = selectedSessionId;
       setActiveSessionId(selectedSessionId);
       setShowHistory(false);
-      setToolExecutions([]);
+      const replayableEvents = getReplayablePresentationToolEvents({
+        host: 'agent',
+        restoredSession: restored,
+        policy: createWorkbenchPolicy(),
+      });
+      setToolExecutions([...replayableEvents, ...getPendingQuestionToolEvents(restored)].map(({ event, timestamp }) => ({
+        id: event.toolCallId!,
+        name: event.toolName,
+        status: 'completed',
+        result: event.result,
+        timestamp: timestamp ?? Date.now(),
+        canOpenInWorkbench: event.toolName !== 'ask_user_question',
+      })));
     } catch (error) {
       console.error('[AgentDialogContent] Failed to restore session:', error);
       await loadSessionHistory();
     } finally {
       setSwitchingSessionId((current) => current === selectedSessionId ? null : current);
     }
-  }, [activeSessionId, agentId, loadSessionHistory, resolvedAgentType, restoreSession]);
+  }, [activeSessionId, agentId, createWorkbenchPolicy, loadSessionHistory, resolvedAgentType, restoreSession]);
 
   // Create a new session, reusing an already-empty current or latest session unless forced
   const createNewSession = useCallback((options?: { force?: boolean; excludeSessionId?: string }) => {
@@ -331,6 +409,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       previous: activeSessionId ?? initializedSessionRef.current,
     };
     setSwitchingSessionId(newId);
+    setToolExecutions([]);
+    toolCallIdRef.current = 0;
     setActiveSessionId(newId);
     setShowHistory(false);
     hasAutoStartedRef.current = false;
@@ -342,6 +422,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     try {
       const response = await deleteAgentSession(sessionIdToDelete, agentId);
       if (response.success) {
+        clearWorkbenchSession(sessionIdToDelete);
         // Remove from history list
         setSessionHistory(prev => prev.filter(s => s.sessionId !== sessionIdToDelete));
         // If the deleted session is currently active, switch to another empty session or start a new one
@@ -352,12 +433,13 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     } catch (error) {
       console.error('Failed to delete session:', error);
     }
-  }, [agentId, activeSessionId, createNewSession]);
+  }, [activeSessionId, clearWorkbenchSession, createNewSession]);
 
   // Initialize agent via Launcher API
   useEffect(() => {
     if (
       !sessionId
+      || !settingsLoaded
       || isInitializingSessionRef.current === sessionId
       || (isInitialized && initializedSessionRef.current === sessionId)
     ) return;
@@ -393,18 +475,27 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           throw new Error(launchResult.error?.message || 'Failed to launch agent');
         }
 
-        const { systemPrompt = '', baseDir } = launchResult.data as { systemPrompt?: string; baseDir?: string };
+        const launchFacts = launchResult.data as {
+          sessionId?: string;
+          agentType?: string;
+          projectId?: string;
+          entryType?: string;
+          entryId?: string;
+          systemPrompt?: string;
+          baseDir?: string;
+        };
+        const { systemPrompt = '', baseDir } = launchFacts;
 
         const llmConfig = normalizeRuntimeLLMConfig(getEffectiveConfig());
 
         await initialize(
           sessionId,
           {
-            projectId: agentId,
+            projectId: launchFacts.projectId || agentId,
             projectName: displayName,
           },
           {
-            agentType: resolvedAgentType,
+            agentType: typeof launchFacts.agentType === 'string' ? launchFacts.agentType : resolvedAgentType,
             systemPrompt,
             ...(baseDir ? { agentBaseDir: baseDir } : {}),
           },
@@ -419,6 +510,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           if (!transitionGuardRef.current.isCurrent(initializationToken)) return;
         }
         initializedSessionRef.current = sessionId;
+
         setActiveSessionId(sessionId);
         const pendingNewSession = pendingNewSessionRef.current;
         if (pendingNewSession?.target === sessionId) {
@@ -430,6 +522,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           return;
         }
         console.error('[AgentDialogContent] Failed to initialize agent:', error);
+
         setAgentStatus(agentId, AgentStatus.ERROR);
         const pendingNewSession = pendingNewSessionRef.current;
         if (pendingNewSession?.target === sessionId) {
@@ -445,7 +538,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     };
 
     initAgent();
-  }, [sessionId, isInitialized, initialize, setAgentStatus, agentId, resolvedAgentType, displayName, getEffectiveConfig]);
+  }, [sessionId, settingsLoaded, isInitialized, initialize, setAgentStatus, agentId, resolvedAgentType, displayName, getEffectiveConfig]);
 
   useEffect(() => {
     if (
@@ -480,7 +573,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     switchingSessionId,
   ]);
 
-  // For role agents with no history, trigger dynamic welcome message generation
+  // Assistants use the presentation-only greeting above.
   useEffect(() => {
     if (
       initialMessage?.trim()
@@ -521,18 +614,22 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const handleSendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
     if (!isInitialized || switchingSessionId || isRestoring || (!content.trim() && !images?.length)) return false;
-    setToolExecutions([]);
-    await sendMessageStream(content, images);
+    setToolExecutions(clearActiveToolExecution);
+    try {
+      await sendMessageStream(content, images);
+    } finally {
+      setToolExecutions(clearActiveToolExecution);
+    }
     return true;
   }, [isInitialized, isRestoring, sendMessageStream, switchingSessionId]);
 
-  const attachments = useChatAttachments(workingDirectory ?? '', sessionId ?? agentId);
+  const attachments = useChatAttachments(workingDirectory ?? '', sessionId || agentId);
 
   const [answeredQuestions, setAnsweredQuestions] = useState<Set<number | string>>(new Set());
 
   const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
     setAnsweredQuestions(prev => new Set([...prev, messageIndex]));
-    void handleSendMessage(selectedLabels.join('、')).catch(console.error);
+    void handleSendMessage(`已回答上一个问题：${selectedLabels.join('、')}。请基于这个选择继续执行，不要重复提问。`).catch(console.error);
   }, [handleSendMessage]);
 
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
@@ -557,6 +654,27 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         },
       }
     );
+  };
+
+  const handleOpenWorkspaceInWorkbench = () => {
+    openWorkbenchWorkspace(sessionId, {
+      viewId: `workspace-agent-${agentId}`,
+      kind: 'workspace',
+      title: `${displayName} 的工作区`,
+      workspace: {
+        entryType: resolvedAgentType === 'project' ? 'project' : 'agent',
+        entryId: agentId,
+      },
+    });
+  };
+
+  const handleToggleWorkbench = () => {
+    if (!sessionId) return;
+    if (workbenchState?.isOpen) {
+      closeWorkbench(sessionId);
+      return;
+    }
+    openWorkbench(sessionId);
   };
 
   const openTaskDraft = useCallback(() => {
@@ -635,14 +753,6 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
               <h2 className="truncate font-semibold text-lg text-gray-900 dark:text-white" title={displayName}>
                 {displayName}
               </h2>
-              {/* Workspace button */}
-              <button
-                onClick={handleOpenDirectory}
-                className="native-no-drag flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-gray-100/20 transition-colors"
-                title="打开工作区"
-              >
-                <FolderOpen className="w-3.5 h-3.5 text-gray-500" />
-              </button>
               {exportEntryType && (
                 <EntryExportButton entryType={exportEntryType} entryId={agentId} />
               )}
@@ -753,50 +863,74 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
             </div>
           </div>
         </div>
+        <button
+          ref={workbenchTriggerRef}
+          onClick={handleToggleWorkbench}
+          className="native-no-drag relative ml-auto rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100/30 hover:text-gray-800 dark:hover:text-gray-100"
+          title={workbenchState?.isOpen ? '关闭 Sidebar' : '打开 Sidebar'}
+          aria-label={`${workbenchState?.isOpen ? '关闭' : '打开'} Sidebar${workbenchState?.views.length ? `，${workbenchState.views.length} 个视图` : ''}`}
+          aria-pressed={Boolean(workbenchState?.isOpen)}
+        >
+          {workbenchState?.isOpen
+            ? <PanelRightClose className="h-5 w-5" />
+            : <PanelRightOpen className="h-5 w-5" />}
+          {Boolean(workbenchState?.views.length) && (
+            <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-sky-500 px-1 text-center text-[10px] leading-4 text-white">
+              {workbenchState?.views.length}
+            </span>
+          )}
+        </button>
       </div>
 
-      <ChatComposerLayout composer={
-        <ChatInputBar
-          draftKey={sessionId ?? agentId}
-          supportsVision={supportsVision}
-          onPasteFiles={attachments.handleUpload}
-          onSubmit={wrappedSendMessage}
-          lightBg
-          disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
-          placeholder={`向 ${displayName} 发送消息...`}
-          onUpload={attachments.handleUpload}
-          onStop={taskRuntime.blocksChat ? undefined : abort}
-          isGenerating={isThinking}
-          uploadedFiles={attachments.uploadedFiles}
-          onRemoveFile={attachments.onRemoveFile}
-          uploadError={attachments.uploadError}
-          uploading={attachments.uploading}
-          onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
-          createTaskDisabled={
-            taskRuntime.loading
-            || taskRuntime.hasActiveTask
-            || Boolean(taskDraft)
-            || Boolean(taskRuntime.pendingAction)
-          }
+      <div className="relative flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <ChatComposerLayout composer={
+            <ChatInputBar
+              draftKey={sessionId || agentId}
+              supportsVision={supportsVision}
+              onPasteFiles={attachments.handleUpload}
+              onSubmit={wrappedSendMessage}
+              lightBg
+              disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
+              placeholder={`向 ${displayName} 发送消息...`}
+              onUpload={attachments.handleUpload}
+              onStop={taskRuntime.blocksChat ? undefined : abort}
+              isGenerating={isThinking}
+              uploadedFiles={attachments.uploadedFiles}
+              onRemoveFile={attachments.onRemoveFile}
+              uploadError={attachments.uploadError}
+              uploading={attachments.uploading}
+              onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
+              createTaskDisabled={
+                taskRuntime.loading
+                || taskRuntime.hasActiveTask
+                || Boolean(taskDraft)
+                || Boolean(taskRuntime.pendingAction)
+              }
+            />
+          }>
+            <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
+              <MessageList
+                messages={displayMessages}
+                isLoading={isThinking}
+                toolExecutions={visibleToolExecutions}
+                onOpenToolInWorkbench={handleOpenToolInWorkbench}
+                onQuestionAnswer={handleQuestionAnswer}
+                answeredQuestions={answeredQuestions}
+                taskContent={taskPanel}
+              />
+            </div>
+          </ChatComposerLayout>
+          {settingsLoadFailed && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">无法加载当前模型配置，会话未启动。请检查设置服务后重新打开窗口。</div>}
+          {uiState.errorMessage && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">{uiState.errorMessage}</div>}
+        </div>
+        <WorkbenchSidebar
+          sessionId={sessionId}
+          triggerRef={workbenchTriggerRef}
+          onOpenLegacyWorkspace={handleOpenDirectory}
+          onOpenWorkspaceView={handleOpenWorkspaceInWorkbench}
         />
-      }>
-        <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
-          <MessageList
-            messages={displayMessages}
-            isLoading={isThinking}
-            toolExecutions={toolExecutions}
-            onQuestionAnswer={handleQuestionAnswer}
-            answeredQuestions={answeredQuestions}
-            taskContent={taskPanel}
-          />
-        </div>
-      </ChatComposerLayout>
-
-      {uiState.errorMessage && (
-        <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">
-          {uiState.errorMessage}
-        </div>
-      )}
+      </div>
     </div>
   );
 }

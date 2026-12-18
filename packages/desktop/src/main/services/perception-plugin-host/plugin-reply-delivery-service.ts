@@ -78,7 +78,7 @@ export class PluginReplyDeliveryService implements ChannelDeliveryPort, PluginRe
   async deliver(replyHandle: string, event: AgentOutputEvent): Promise<DeliveryReceipt> {
     const delivery = this.deliveries.get(replyHandle);
     if (!delivery) throw new Error('CHANNEL_REPLY_HANDLE_EXPIRED');
-    if (event.type === 'artifact_changed') {
+    if (event.type === 'artifact_changed' || event.type === 'tool_result') {
       return { messageId: 'internal', connectorId: 'internal', status: 'delivered', attempt: 1 };
     }
     try { return await delivery.deliver(event); }

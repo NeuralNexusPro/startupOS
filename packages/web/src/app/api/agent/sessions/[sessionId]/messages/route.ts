@@ -8,7 +8,10 @@ import { ChatImageError, hasChatMessage, type ChatImageReference } from '@origin
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { agentSessionService } from '@originos/core/lib/features/agent';
+import {
+  agentSessionService,
+  createPresentationToolReceipt,
+} from '@originos/core/lib/features/agent';
 import { agentManager } from '@originos/core/lib/features/agent/server';
 import { sanitizeAgentDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import { getVisibleStreamDelta, reconcileFinalStreamContent } from '@originos/core/lib/integrations/pi-agent/stream-dedupe';
@@ -48,6 +51,33 @@ interface StreamMessage {
  */
 function extractTextContent(content: unknown): string {
   return sanitizeAgentDisplayContent(content);
+}
+
+type PersistedMessageInput = Omit<AgentMessage, 'id' | 'timestamp'>;
+
+function collectPresentationReceipt(
+  receipts: Map<string, PersistedMessageInput>,
+  sessionId: string,
+  event: Record<string, unknown>,
+): void {
+  const receipt = createPresentationToolReceipt({
+    sessionId,
+    toolCallId: event['toolCallId'],
+    toolName: event['toolName'],
+    result: event['result'],
+    isError: event['isError'],
+  });
+  if (receipt?.toolCallId) receipts.set(receipt.toolCallId, receipt);
+}
+
+async function persistPresentationReceipts(
+  receipts: Map<string, PersistedMessageInput>,
+  sessionId: string,
+  projectId?: string,
+): Promise<void> {
+  for (const receipt of receipts.values()) {
+    await agentSessionService.addMessage(sessionId, receipt, projectId);
+  }
 }
 
 export async function POST(
@@ -336,7 +366,7 @@ function createEventStream(
   // Runtime mode: direct RuntimeEvent interception
   const bridgeProcess = (agent as any).__bridgeProcess;
   if (bridgeProcess && bridgeProcess.getStatus() === 'running') {
-    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId, images);
+    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId, projectId, images);
   }
 
   // In-process mode: original AgentEvent subscription
@@ -351,7 +381,8 @@ function createRuntimeEventStream(
   process: { getStatus: () => string; prompt: (msg: string, images?: ChatImageReference[]) => Promise<unknown> },
   userContent: string,
   userMessage: AgentMessage,
-  _sessionId: string,
+  sessionId: string,
+  projectId: string | undefined,
   images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -360,6 +391,7 @@ function createRuntimeEventStream(
   let lastAssistantMessageContent = '';
   // 累计所有 text_delta 内容，用于检测重复
   let sentTextAccumulator = '';
+  const presentationReceipts = new Map<string, PersistedMessageInput>();
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -397,6 +429,7 @@ function createRuntimeEventStream(
             });
             break;
           case 'TOOL_RESULT':
+            collectPresentationReceipt(presentationReceipts, sessionId, event.payload ?? {});
             enqueueEvent({
               type: 'tool_end',
               data: {
@@ -517,7 +550,7 @@ function createRuntimeEventStream(
 
         const promptPromise = process.prompt(userContent, images);
         promptSent = true;
-        await promptPromise;
+        await promptPromise.finally(() => persistPresentationReceipts(presentationReceipts, sessionId, projectId));
 
         completed = true;
         const cb = waiterRef.current;
@@ -550,6 +583,7 @@ function createInProcessEventStream(
   let assistantMessageSent = false;
   let lastSentDelta = '';
   const assistantUsages: NonNullable<AgentMessage['usage']>[] = [];
+  const presentationReceipts = new Map<string, PersistedMessageInput>();
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -615,6 +649,7 @@ function createInProcessEventStream(
               break;
             }
             case 'tool_execution_end':
+              collectPresentationReceipt(presentationReceipts, sessionId, event);
               send({
                 type: 'tool_end',
                 data: { toolCallId: event['toolCallId'], toolName: event['toolName'], result: event['result'], isError: event['isError'] },
@@ -683,7 +718,7 @@ function createInProcessEventStream(
       });
 
       try {
-        await agent.prompt(userContent, images);
+        await agent.prompt(userContent, images).finally(() => persistPresentationReceipts(presentationReceipts, sessionId, projectId));
 
         // Save assistant message to session
         const usage = summarizeSessionTokenUsage(assistantUsages.map((item) => ({ role: 'assistant', usage: item })));

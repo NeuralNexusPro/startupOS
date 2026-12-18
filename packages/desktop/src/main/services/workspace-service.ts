@@ -66,7 +66,6 @@ async function resolveProjectDir(entryId: string): Promise<{ baseDir: string; en
 }
 
 const MAX_UPLOAD_FILE_SIZE = 500 * 1024 * 1024; // 500MB
-
 function decodeUploadContent(file: { name: string; content: unknown; encoding?: string }): Buffer {
   if (file.encoding === 'base64') {
     if (typeof file.content !== 'string') {
@@ -354,7 +353,7 @@ export class WorkspaceService {
         const files = request?.files;
         try {
           console.log('[WorkspaceService] file upload request', {
-            basePath,
+            basePath: basePath,
             fileCount: files?.length ?? 0,
             fileNames: files?.map((file) => file.name) ?? [],
           });
@@ -365,11 +364,10 @@ export class WorkspaceService {
               timestamp: new Date().toISOString(),
             };
           }
-
           const resolvedBasePath = this.resolveAllowedBase(basePath);
           console.log('[WorkspaceService] file upload path resolved', {
-            basePath,
-            resolvedBasePath,
+            basePath: basePath,
+            resolvedBasePath: resolvedBasePath,
             dataRoot: getDataRoot(),
           });
           await assertWorkspacePathCanBeCreated(resolvedBasePath, ALLOWED_BASES);
@@ -419,7 +417,7 @@ export class WorkspaceService {
         } catch (error) {
           const uploadError = error as NodeJS.ErrnoException;
           console.warn('[WorkspaceService] file upload rejected', {
-            basePath,
+            basePath: basePath,
             code: uploadError.code,
             message: uploadError.message,
           });

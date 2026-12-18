@@ -36,10 +36,105 @@ index 4c15b41..e38bb10 100755
 +export declare function invokeRegisteredToolCall(context: AgentContext, request: RegisteredToolCallRequest, config: AgentLoopConfig, signal: AbortSignal | undefined, emit: AgentEventSink): Promise<RegisteredToolCallResult>;
 +//# sourceMappingURL=agent-loop.d.ts.map
 diff --git a/dist/agent-loop.js b/dist/agent-loop.js
-index 4a7a3ea..a5cd449 100755
+index 589e682..580d2a6 100644
 --- a/dist/agent-loop.js
 +++ b/dist/agent-loop.js
-@@ -292,30 +292,50 @@ async function executeToolCalls(currentContext, assistantMessage, config, signal
+@@ -1,3 +1,5 @@
++// OriginOS tool execution governance v1
++import { TOOL_LOOP_GUARD, createToolLoopGuard, hasTerminatedToolTurn, terminationMetadata, terminationDetails } from "./originos-tool-loop-policy.js";
+ /**
+  * Agent loop that works with AgentMessage throughout.
+  * Transforms to Message[] only at the LLM call boundary.
+@@ -62,6 +64,11 @@ export async function runAgentLoopContinue(context, config, emit, signal, stream
+         throw new Error("Cannot continue from message role: assistant");
+     }
+     const newMessages = [];
++    if (hasTerminatedToolTurn(context.messages)) {
++        await emit({ type: "agent_start" });
++        await emit({ type: "agent_end", messages: [] });
++        return newMessages;
++    }
+     const currentContext = { ...context };
+     await emit({ type: "agent_start" });
+     await emit({ type: "turn_start" });
+@@ -76,7 +83,7 @@ function createAgentStream() {
+  */
+ async function runLoop(initialContext, newMessages, initialConfig, signal, emit, streamFn) {
+     let currentContext = initialContext;
+-    let config = initialConfig;
++    let config = { ...initialConfig, [TOOL_LOOP_GUARD]: createToolLoopGuard(initialContext.messages) };
+     let firstTurn = true;
+     // Check for steering messages at start (user may have typed while waiting)
+     let pendingMessages = (await config.getSteeringMessages?.()) || [];
+@@ -99,6 +106,9 @@ async function runLoop(initialContext, newMessages, initialConfig, signal, emit,
+                     currentContext.messages.push(message);
+                     newMessages.push(message);
+                 }
++                if (pendingMessages.some((entry) => entry.role === "user")) {
++                    config = { ...config, [TOOL_LOOP_GUARD]: createToolLoopGuard(currentContext.messages) };
++                }
+                 pendingMessages = [];
+             }
+             // Stream assistant response
+@@ -113,21 +123,27 @@ async function runLoop(initialContext, newMessages, initialConfig, signal, emit,
+             const toolCalls = message.content.filter((c) => c.type === "toolCall");
+             const toolResults = [];
+             hasMoreToolCalls = false;
++            let terminated = false;
+             if (toolCalls.length > 0) {
+                 // A "length" stop means the output was cut off by the token limit, so
+                 // every tool call in the message may carry truncated arguments. Fail
+                 // them all instead of executing potentially borked calls.
+                 const executedToolBatch = message.stopReason === "length"
+-                    ? await failToolCallsFromTruncatedMessage(toolCalls, emit)
++                    ? await failToolCallsFromTruncatedMessage(toolCalls, emit, config)
+                     : await executeToolCalls(currentContext, message, config, signal, emit);
+                 toolResults.push(...executedToolBatch.messages);
+-                hasMoreToolCalls = !executedToolBatch.terminate;
++                terminated = executedToolBatch.terminate;
++                hasMoreToolCalls = !terminated;
+                 for (const result of toolResults) {
+                     currentContext.messages.push(result);
+                     newMessages.push(result);
+                 }
+             }
+             await emit({ type: "turn_end", message, toolResults });
++            if (terminated) {
++                await emit({ type: "agent_end", messages: newMessages });
++                return;
++            }
+             const nextTurnContext = {
+                 message,
+                 toolResults,
+@@ -260,8 +276,9 @@ async function streamAssistantResponse(context, config, signal, emit, streamFn)
+  * whose arguments parse and validate but are silently incomplete. None of them
+  * are safe to execute; report each as an error so the model can re-issue them.
+  */
+-async function failToolCallsFromTruncatedMessage(toolCalls, emit) {
++async function failToolCallsFromTruncatedMessage(toolCalls, emit, config) {
+     const messages = [];
++    const finalizedCalls = [];
+     for (const toolCall of toolCalls) {
+         await emit({
+             type: "tool_execution_start",
+@@ -274,12 +291,15 @@ async function failToolCallsFromTruncatedMessage(toolCalls, emit) {
+             result: createErrorToolResult(`Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`),
+             isError: true,
+         };
++        finalized.result = { ...finalized.result, details: { runtimePreparationFailure: true } };
++        Object.assign(finalized, config[TOOL_LOOP_GUARD]?.observe(finalized) ?? finalized);
++        finalizedCalls.push(finalized);
+         await emitToolExecutionEnd(finalized, emit);
+         const toolResultMessage = createToolResultMessage(finalized);
+         await emitToolResultMessage(toolResultMessage, emit);
+         messages.push(toolResultMessage);
+     }
+-    return { messages, terminate: false };
++    return { messages, terminate: shouldTerminateToolBatch(finalizedCalls) };
+ }
+ /**
+  * Execute tool calls from an assistant message.
+@@ -292,30 +312,52 @@ async function executeToolCalls(currentContext, assistantMessage, config, signal
      }
      return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
  }
@@ -106,11 +201,13 @@ index 4a7a3ea..a5cd449 100755
 -            finalized = await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal);
 -        }
 -        await emitToolExecutionEnd(finalized, emit);
-+        const finalized = await invokeToolCall(currentContext, assistantMessage, toolCall, config, emit, signal);
++        const finalized = finalizedCalls.some((entry) => entry.result.terminate === true)
++            ? await skipTerminatedToolCall(toolCall, emit)
++            : await invokeToolCall(currentContext, assistantMessage, toolCall, config, emit, signal);
          const toolResultMessage = createToolResultMessage(finalized);
          await emitToolResultMessage(toolResultMessage, emit);
          finalizedCalls.push(finalized);
-@@ -329,6 +349,37 @@ async function executeToolCallsSequential(currentContext, assistantMessage, tool
+@@ -329,9 +371,46 @@ async function executeToolCallsSequential(currentContext, assistantMessage, tool
          terminate: shouldTerminateToolBatch(finalizedCalls),
      };
  }
@@ -142,9 +239,257 @@ index 4a7a3ea..a5cd449 100755
 +        const executed = await executePreparedToolCall(preparation, signal, emit);
 +        finalized = await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal);
 +    }
++    Object.assign(finalized, config[TOOL_LOOP_GUARD]?.observe(finalized) ?? finalized);
 +    await emitToolExecutionEnd(finalized, emit);
 +    return finalized;
 +}
  async function executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit) {
      const finalizedCalls = [];
++    let batchTerminated = false;
      for (const toolCall of toolCalls) {
++        if (batchTerminated) {
++            finalizedCalls.push(await skipTerminatedToolCall(toolCall, emit));
++            continue;
++        }
+         await emit({
+             type: "tool_execution_start",
+             toolCallId: toolCall.id,
+@@ -345,7 +424,9 @@ async function executeToolCallsParallel(currentContext, assistantMessage, toolCa
+                 result: preparation.result,
+                 isError: preparation.isError,
+             };
++            Object.assign(finalized, config[TOOL_LOOP_GUARD]?.observe(finalized) ?? finalized);
+             await emitToolExecutionEnd(finalized, emit);
++            batchTerminated ||= finalized.result.terminate === true;
+             finalizedCalls.push(finalized);
+             if (signal?.aborted) {
+                 break;
+@@ -353,9 +434,12 @@ async function executeToolCallsParallel(currentContext, assistantMessage, toolCa
+             continue;
+         }
+         finalizedCalls.push(async () => {
++            if (batchTerminated) return skipTerminatedToolCall(toolCall, emit, true);
+             const executed = await executePreparedToolCall(preparation, signal, emit);
+             const finalized = await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal);
++            Object.assign(finalized, config[TOOL_LOOP_GUARD]?.observe(finalized) ?? finalized);
+             await emitToolExecutionEnd(finalized, emit);
++            batchTerminated ||= finalized.result.terminate === true;
+             return finalized;
+         });
+         if (signal?.aborted) {
+@@ -375,7 +459,7 @@ async function executeToolCallsParallel(currentContext, assistantMessage, toolCa
+     };
+ }
+ function shouldTerminateToolBatch(finalizedCalls) {
+-    return finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true);
++    return finalizedCalls.length > 0 && finalizedCalls.some((finalized) => finalized.result.terminate === true);
+ }
+ function prepareToolCallArguments(tool, toolCall) {
+     if (!tool.prepareArguments) {
+@@ -395,7 +479,7 @@ async function prepareToolCall(currentContext, assistantMessage, toolCall, confi
+     if (!tool) {
+         return {
+             kind: "immediate",
+-            result: createErrorToolResult(`Tool ${toolCall.name} not found`),
++            result: { ...createErrorToolResult(`Tool ${toolCall.name} not found`), details: { runtimePreparationFailure: true } },
+             isError: true,
+         };
+     }
+@@ -441,7 +525,7 @@ async function prepareToolCall(currentContext, assistantMessage, toolCall, confi
+     catch (error) {
+         return {
+             kind: "immediate",
+-            result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
++            result: { ...createErrorToolResult(error instanceof Error ? error.message : String(error)), details: { runtimePreparationFailure: true } },
+             isError: true,
+         };
+     }
+@@ -495,13 +579,13 @@ async function finalizeExecutedToolCall(currentContext, assistantMessage, prepar
+                     ...result,
+                     content: afterResult.content ?? result.content,
+                     details: afterResult.details ?? result.details,
+-                    terminate: afterResult.terminate ?? result.terminate,
++                    terminate: result.terminate === true || afterResult.terminate === true,
+                 };
+                 isError = afterResult.isError ?? isError;
+             }
+         }
+         catch (error) {
+-            result = createErrorToolResult(error instanceof Error ? error.message : String(error));
++            result = { ...createErrorToolResult(error instanceof Error ? error.message : String(error)), ...(result.terminate === true ? { terminate: true } : {}) };
+             isError = true;
+         }
+     }
+@@ -534,7 +618,8 @@ function createToolResultMessage(finalized) {
+         // Untyped tools (JS extensions) can return results without content; normalize
+         // so the null never enters session history or provider payloads.
+         content: finalized.result.content ?? [],
+-        details: finalized.result.details,
++        details: terminationDetails(finalized),
++        ...(finalized.result.terminate === true ? { runtimeTermination: terminationMetadata(finalized) } : {}),
+         ...(finalized.result.addedToolNames?.length ? { addedToolNames: finalized.result.addedToolNames } : {}),
+         isError: finalized.isError,
+         timestamp: Date.now(),
+@@ -545,3 +630,9 @@ async function emitToolResultMessage(toolResultMessage, emit) {
+     await emit({ type: "message_end", message: toolResultMessage });
+ }
+ //# sourceMappingURL=agent-loop.js.map
++async function skipTerminatedToolCall(toolCall, emit, alreadyStarted = false) {
++    if (!alreadyStarted) await emit({ type: "tool_execution_start", toolCallId: toolCall.id, toolName: toolCall.name, args: toolCall.arguments });
++    const finalized = { toolCall, isError: true, result: { ...createErrorToolResult("当前工具批已终止；本调用未执行。"), terminate: true, details: { runtimeTermination: { version: 1, reason: "batch_cancelled" } } } };
++    await emitToolExecutionEnd(finalized, emit);
++    return finalized;
++}
+diff --git a/dist/agent.js b/dist/agent.js
+index 1fc3021..9f2771c 100644
+--- a/dist/agent.js
++++ b/dist/agent.js
+@@ -1,3 +1,5 @@
++// OriginOS tool execution governance v1
++import { hasTerminatedToolTurn } from "./originos-tool-loop-policy.js";
+ import { streamSimple, } from "@earendil-works/pi-ai/compat";
+ import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.js";
+ function defaultConvertToLlm(messages) {
+@@ -232,7 +234,7 @@ export class Agent {
+         if (!lastMessage) {
+             throw new Error("No messages to continue from");
+         }
+-        if (lastMessage.role === "assistant") {
++        if (lastMessage.role === "assistant" || hasTerminatedToolTurn(this._state.messages)) {
+             const queuedSteering = this.steeringQueue.drain();
+             if (queuedSteering.length > 0) {
+                 await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+@@ -243,7 +245,7 @@ export class Agent {
+                 await this.runPromptMessages(queuedFollowUps);
+                 return;
+             }
+-            throw new Error("Cannot continue from message role: assistant");
++            if (lastMessage.role === "assistant") throw new Error("Cannot continue from message role: assistant");
+         }
+         await this.runContinuation();
+     }
+diff --git a/dist/originos-tool-loop-policy.js b/dist/originos-tool-loop-policy.js
+new file mode 100644
+index 0000000..8a1e2f6
+--- /dev/null
++++ b/dist/originos-tool-loop-policy.js
+@@ -0,0 +1,119 @@
++import { createHash } from 'node:crypto';
++const TOOL_LOOP_GUARD = Symbol('originos-tool-loop-guard-v1');
++const OBSERVATION_WINDOW = 64;
++const UNCHANGED_THRESHOLD = 8;
++const PREPARATION_FAILURE_THRESHOLD = 3;
++
++// Preserve nested keys, array order, value types and all business metadata.
++// Protocol call ids and message timestamps never enter this representation.
++function digest(value) {
++  const active = new Set();
++  function encode(item) {
++    if (item === null) return ['null'];
++    if (typeof item !== 'object') {
++      if (['function', 'symbol'].includes(typeof item)) throw Error('unsupported observation');
++      return [typeof item, String(item)];
++    }
++    if (active.has(item)) throw Error('cyclic observation');
++    if (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype
++      && Object.getPrototypeOf(item) !== null) throw Error('unsupported observation prototype');
++    active.add(item);
++    const result = Array.isArray(item)
++      ? ['array', Array.from(item, encode)]
++      : ['object', Object.keys(item).sort().map((key) => [key, encode(item[key])])];
++    active.delete(item);
++    return result;
++  }
++  return createHash('sha256').update(JSON.stringify(encode(value))).digest('hex');
++}
++
++const TERMINATION_SCHEMA = 'originos-tool-termination-v1';
++const TERMINATION_REASONS = new Set(['tool_requested_stop', 'repeated_preparation_failure', 'unchanged_tool_outcome', 'batch_cancelled']);
++
++function validTermination(value, toolCallId, toolName) {
++  return value && typeof value === 'object' && !Array.isArray(value)
++    && ['schema', 'version', 'reason', 'toolCallId', 'toolName'].every((key) => Object.prototype.hasOwnProperty.call(value, key))
++    && value.schema === TERMINATION_SCHEMA && value.version === 1
++    && TERMINATION_REASONS.has(value.reason)
++    && typeof toolCallId === 'string' && toolCallId.length > 0
++    && typeof toolName === 'string' && toolName.length > 0
++    && value.toolCallId === toolCallId && value.toolName === toolName
++    && (value.observations === undefined || (Number.isSafeInteger(value.observations) && value.observations > 0));
++}
++
++function terminationMetadata(finalized) {
++  const requested = finalized.result.details?.runtimeTermination;
++  return { schema: TERMINATION_SCHEMA, version: 1,
++    reason: TERMINATION_REASONS.has(requested?.reason) ? requested.reason : 'tool_requested_stop',
++    toolCallId: finalized.toolCall.id, toolName: finalized.toolCall.name,
++    ...(Number.isSafeInteger(requested?.observations) && requested.observations > 0 ? { observations: requested.observations } : {}) };
++}
++
++function terminationDetails(finalized) {
++  const previous = finalized.result.details;
++  if (finalized.result.terminate !== true) return previous;
++  return { ...(previous && typeof previous === 'object' && !Array.isArray(previous) ? previous : { toolDetails: previous }), runtimeTermination: terminationMetadata(finalized) };
++}
++
++function hasTerminatedToolTurn(messages) {
++  for (let index = messages.length - 1; index >= 0; index--) {
++    const message = messages[index];
++    if (message.role === 'toolResult'
++      && (validTermination(message.runtimeTermination, message.toolCallId, message.toolName)
++        || validTermination(message.details?.runtimeTermination, message.toolCallId, message.toolName))) return true;
++    if (message.role === 'user' && message.runtimeRestoredToolResult === true) {
++      if (validTermination(message.runtimeTermination, message.runtimeTermination?.toolCallId, message.runtimeTermination?.toolName)) return true;
++      continue;
++    }
++    if (message.role === 'user' || message.role === 'assistant') return false;
++  }
++  return false;
++}
++
++function createToolLoopGuard(messages = []) {
++  const known = new Map();
++  let unchanged = 0;
++  let preparationFailures = 0;
++  function observe(finalized) {
++    if (finalized.result.terminate === true) return finalized;
++    let key; let outcome;
++    try {
++      key = digest([finalized.toolCall.name, finalized.toolCall.arguments]);
++      outcome = digest([finalized.isError, finalized.result.content ?? [], finalized.result.details, finalized.result.addedToolNames]);
++    } catch {
++      // Unsupported JS-only shapes cannot justify a false no-progress verdict.
++      unchanged = 0; preparationFailures = 0;
++      return finalized;
++    }
++    const repeated = known.get(key) === outcome;
++    unchanged = repeated ? unchanged + 1 : 0;
++    preparationFailures = finalized.result.details?.runtimePreparationFailure === true
++      ? (repeated ? preparationFailures + 1 : 1) : 0;
++    known.delete(key);
++    known.set(key, outcome);
++    if (known.size > OBSERVATION_WINDOW) known.delete(known.keys().next().value);
++    if (unchanged < UNCHANGED_THRESHOLD - 1 && preparationFailures < PREPARATION_FAILURE_THRESHOLD) return finalized;
++    const metadata = { version: 1, reason: preparationFailures >= PREPARATION_FAILURE_THRESHOLD ? 'repeated_preparation_failure' : 'unchanged_tool_outcome', observations: preparationFailures >= PREPARATION_FAILURE_THRESHOLD ? preparationFailures : unchanged + 1 };
++    const previous = finalized.result.details;
++    return { ...finalized, result: { ...finalized.result, terminate: true,
++      details: { ...(previous && typeof previous === 'object' && !Array.isArray(previous) ? previous : { toolDetails: previous }), runtimeTermination: metadata } } };
++  }
++  // Continue/retry can reconstruct observations from the current user request;
++  // no global singleton, durable business state, or fabricated user-turn id.
++  const calls = new Map();
++  const recent = messages.slice(-OBSERVATION_WINDOW * 4);
++  for (const message of recent) {
++    if (message.role === 'user') {
++      known.clear(); calls.clear(); unchanged = 0; preparationFailures = 0;
++    } else if (message.role === 'assistant') {
++      calls.clear();
++      for (const part of message.content ?? []) if (part.type === 'toolCall') calls.set(part.id, part);
++    } else if (message.role === 'toolResult' && calls.has(message.toolCallId)) {
++      observe({ toolCall: calls.get(message.toolCallId), isError: message.isError,
++        result: { content: message.content, details: message.details, addedToolNames: message.addedToolNames } });
++    }
++  }
++  return { observe };
++}
++
++export { TOOL_LOOP_GUARD, createToolLoopGuard, hasTerminatedToolTurn, terminationMetadata, terminationDetails };

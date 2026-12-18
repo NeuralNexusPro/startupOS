@@ -20,6 +20,7 @@ interface UiChannelStreamRequest {
   images?: ChatImageReference[];
   streamId?: string;
   send(payload: Record<string, unknown>): void;
+  onToolResult?(event: Extract<AgentOutputEvent, { type: 'tool_result' }>): Promise<void> | void;
 }
 
 export function toUiChannelTarget(session: AgentSession): ChannelRuntimeTarget {
@@ -61,7 +62,7 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
   let failed = false;
   let terminalSent = false;
 
-  const emit = (event: AgentOutputEvent): void => {
+  const emit = async (event: AgentOutputEvent): Promise<void> => {
     switch (event.type) {
       case 'accepted':
         return;
@@ -73,7 +74,21 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
       }
       case 'tool_status':
         batcher.flush();
-        sendPayload(event.state === 'running' ? 'tool_start' : 'tool_end', { toolName: event.label });
+        if (event.state === 'running') sendPayload('tool_start', {
+          toolName: event.label,
+          ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+          ...(event.args === undefined ? {} : { args: event.args }),
+        });
+        return;
+      case 'tool_result':
+        batcher.flush();
+        await request.onToolResult?.(event);
+        sendPayload('tool_end', {
+          toolName: event.toolName,
+          toolCallId: event.toolCallId,
+          result: event.result,
+          isError: event.isError,
+        });
         return;
       case 'hitl_request':
         batcher.flush();
@@ -125,7 +140,7 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
       sessionId: session.sessionId,
       sessionProjectId: session.projectContext.projectId,
     });
-    for await (const packet of packets) emit(packet.payload);
+    for await (const packet of packets) await emit(packet.payload);
   } catch {
     failed = true;
     sendPayload('error', { message: 'CHANNEL_RUNTIME_FAILED' });

@@ -585,6 +585,18 @@ export function DesktopLayout(input: {
                         onClick={() => {
                           if (app.type === 'skill' && app.skillName) {
                             handleSkillLaunch(app.skillName, app.name);
+                          } else if (app.type === 'agent' && app.agentId && app.agentType) {
+                            AppWindowManager.getInstance().openComponentWindow(
+                              `agent-dialog-${app.agentId}`,
+                              app.name,
+                              AgentDialogContent,
+                              { agentId: app.agentId, agentName: app.name, agentType: app.agentType },
+                              {
+                                position: { width: 1100, height: 720 },
+                                constraints: { minWidth: 700, minHeight: 480 },
+                                metadata: { entryType: 'agent', entryId: app.agentId, sessionId: app.agentId, projectId: app.agentId },
+                              },
+                            );
                           } else if (app.action === 'create-agent') {
                             handleCreateProject();
                           } else if (app.action === 'open-workspace') {
@@ -660,6 +672,9 @@ export function DesktopLayout(input: {
                         <span className="text-sm text-muted-foreground">
                           {userAgents.filter(a => a.agentType === 'assistant' || a.agentType === 'unknown').length} 个助手
                         </span>
+                        <Button size="sm" className="brand-gradient rounded-xl" onClick={() => handleSkillLaunch('role-agent-creator', '创建角色')}>
+                          <PlusCircle className="mr-1.5 h-3.5 w-3.5" />新增角色
+                        </Button>
                         <Button size="sm" variant="outline" className="rounded-xl" onClick={() => handleSkillLaunch('agent-creator', '创建 Agent')}>
                           <PlusCircle className="mr-1.5 h-3.5 w-3.5" />新增助手
                         </Button>
@@ -672,8 +687,8 @@ export function DesktopLayout(input: {
                           id={agent.id}
                           name={agent.name}
                           description={agent.description}
-                          icon="🤖"
-                          color="from-cyan-500"
+                          icon={'🤖'}
+                          color={'from-cyan-500'}
                           onClick={() => {
                             const windowManager = AppWindowManager.getInstance();
                             windowManager.openComponentWindow(

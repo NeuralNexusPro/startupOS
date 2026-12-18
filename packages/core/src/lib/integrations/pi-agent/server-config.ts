@@ -25,8 +25,8 @@ import {
 	getAzureApiVersion,
 	getAzureApiFormat,
 } from "./config";
-import type { RuntimeLLMConfig, RuntimeLLMFieldMapping } from "./llm-config";
-import { normalizeRuntimeLLMConfig, normalizeRuntimeLLMFieldMapping } from "./llm-config";
+import type { RuntimeLLMConfig, RuntimeLLMFieldMapping, RuntimeLLMInputModality } from "./llm-config";
+import { normalizeRuntimeLLMConfig, normalizeRuntimeLLMFieldMapping, normalizeRuntimeLLMInputModalities } from "./llm-config";
 
 export function sanitizeBaseUrlForLogging(value: unknown): string | undefined {
 	if (typeof value !== "string" || !value.trim()) {
@@ -43,6 +43,24 @@ export function sanitizeBaseUrlForLogging(value: unknown): string | undefined {
 // 模型创建（服务端专用）
 // ============================================================================
 
+function findRegisteredModel(provider: string, modelId: string): Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> | undefined {
+	try {
+		const model = getModel(provider, modelId);
+		return model?.id === modelId ? model as Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> : undefined;
+	} catch {
+		// Registry misses throw in pi-ai 0.80; custom endpoint aliases are legitimate.
+		return undefined;
+	}
+}
+
+function resolveModelInput(provider: string, modelId: string): RuntimeLLMInputModality[] {
+	const registered = findRegisteredModel(provider, modelId);
+	// Preserve known text-only capabilities. For an unknown endpoint alias, transport
+	// attached images instead of silently dropping them; the endpoint can reject an
+	// unsupported input. This is not a claim that an unknown model understands images.
+	return normalizeRuntimeLLMInputModalities(registered?.input) ?? ["text", "image"];
+}
+
 /**
  * 创建 Anthropic 模型配置
  * 仅在服务端使用
@@ -55,14 +73,7 @@ export function createAnthropicModel(
 	const baseUrl = options?.baseUrl || getAnthropicBaseUrl();
 	const apiKey = options?.apiKey || getAnthropicApiKey();
 	const credentialSource = options?.credentialSource || (options?.apiKey ? "runtime.options.apiKey" : getAnthropicApiKeySource());
-	let baseModel: Model<"anthropic-messages"> | undefined;
-	try {
-		baseModel = getModel("anthropic", actualModelId as any) as Model<"anthropic-messages">;
-	} catch {
-		// Upstream 0.80 throws for registry misses. OriginOS supports custom model IDs,
-		// so a miss must continue through the existing custom-model fallback.
-		baseModel = undefined;
-	}
+	const baseModel = findRegisteredModel("anthropic", actualModelId) as Model<"anthropic-messages"> | undefined;
 
 	// 如果模型不在注册表中（自定义模型名如 GLM），创建自定义模型配置
 	if (!baseModel) {
@@ -76,7 +87,7 @@ export function createAnthropicModel(
 			// API key 认证时显式禁用 authToken，防止 SDK 从环境变量读取 ANTHROPIC_AUTH_TOKEN
 			authToken: null,
 			reasoning: false,
-			input: ["text"],
+			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 128000,
 			maxTokens: 16384,
@@ -169,7 +180,7 @@ export function createOpenAICompatibleModel(
 		// switch. Marking every custom model as false made the UI say "off" while
 		// omitting the actual disable field from GLM/Qwen/DeepSeek requests.
 		reasoning: supportsThinkingControl,
-		input: ["text"],
+		input: resolveModelInput("openai", actualModelId),
 		cost: {
 			input: 0,
 			output: 0,
@@ -283,7 +294,7 @@ export function createAzureModel(
 	const baseUrl = options?.baseUrl || getAzureBaseUrl();
 	const apiVersion = options?.apiVersion || getAzureApiVersion();
 
-	const baseModel = getModel("azure-openai-responses", actualDeploymentName as any);
+	const baseModel = findRegisteredModel("azure-openai-responses", actualDeploymentName || "gpt-4o");
 
 	// 如果基础模型不存在，创建自定义
 	if (!baseModel) {
@@ -295,7 +306,7 @@ export function createAzureModel(
 			...(baseUrl && { baseUrl }),
 			...(apiKey && { apiKey }),
 			reasoning: false,
-			input: ["text"],
+			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 128000,
 			maxTokens: 16384,
@@ -356,7 +367,7 @@ export function createAzureChatModel(
 		baseUrl: `${baseUrl}?api-version=${apiVersion}`,
 		apiKey,
 		reasoning: false,
-		input: ["text"],
+		input: resolveModelInput("azure-openai-responses", actualDeploymentName),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128000,
 		maxTokens: 16384,
@@ -434,6 +445,7 @@ export function createAutoModel(
 export function createRuntimeModel(
 	llmConfig: RuntimeLLMConfig
 ): Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> {
+	const explicitVision = llmConfig.supportsVision;
 	llmConfig = normalizeRuntimeLLMConfig(llmConfig) ?? llmConfig;
 	const modelId = llmConfig.model?.trim() || undefined;
 	const provider = llmConfig.provider;
@@ -495,10 +507,18 @@ export function createRuntimeModel(
 		model = createAutoModel(modelId, options);
 	}
 
-	model = { ...model, input: llmConfig.supportsVision === true ? ["text", "image"] : ["text"] };
+	model = { ...model };
+	if (typeof explicitVision === "boolean") {
+		model.input = explicitVision ? ["text", "image"] : ["text"];
+	}
 
 	if (llmConfig.maxTokens) {
 		model.maxTokens = llmConfig.maxTokens;
+	}
+	const inputModalities = normalizeRuntimeLLMInputModalities(llmConfig.inputModalities);
+	if (inputModalities) {
+		// Do not mutate a model object owned by the shared registry.
+		model = { ...model, input: inputModalities };
 	}
 
 	const debugModel = model as unknown as {

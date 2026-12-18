@@ -173,6 +173,40 @@ describe('usePiAgent stream isolation', () => {
     }));
   });
 
+  it('forwards canonical Electron IPC tool bindings and results to hook subscribers', async () => {
+    const { result, unmount } = renderHook(() => usePiAgent());
+    const observed: Array<{ type: string; [key: string]: unknown }> = [];
+    const unsubscribe = result.current.subscribe((event) => observed.push(event));
+    let streamPromise: Promise<void> | undefined;
+
+    await act(async () => {
+      await result.current.initialize('skill-tool-events', projectContext, {});
+      streamPromise = result.current.sendMessageStream('run tool');
+    });
+    await waitFor(() => expect(sendAgentMessageStreamMock).toHaveBeenCalledOnce());
+    const streamId = (sendAgentMessageStreamMock.mock.calls[0]?.[0] as { streamId?: string }).streamId;
+
+    await act(async () => {
+      emitAgentEvent({
+        sessionId: 'skill-tool-events', streamId, type: 'tool_start',
+        data: { toolCallId: 'call-a', toolName: 'build_candidate', args: { buildId: 'build-a' } },
+      });
+      emitAgentEvent({
+        sessionId: 'skill-tool-events', streamId, type: 'tool_end',
+        data: { toolCallId: 'call-a', toolName: 'build_candidate', result: { presentationAction: { actionId: 'action-a' } }, isError: false },
+      });
+      emitAgentEvent({ sessionId: 'skill-tool-events', streamId, type: 'done', data: {} });
+    });
+
+    await waitFor(() => expect(observed).toContainEqual(expect.objectContaining({
+      type: 'tool_execution_end', toolCallId: 'call-a', toolName: 'build_candidate',
+      result: { presentationAction: { actionId: 'action-a' } }, isError: false,
+    })));
+    await act(async () => { await streamPromise; });
+    if (typeof unsubscribe === 'function') unsubscribe();
+    unmount();
+  });
+
   it('does not deliver project-level AGENT_EVENT payloads into another session stream', async () => {
     const { result: skillHook } = renderHook(() => usePiAgent());
     const { result: projectHook } = renderHook(() => usePiAgent());
@@ -189,7 +223,8 @@ describe('usePiAgent stream isolation', () => {
 
     await waitFor(() => {
       expect(sendAgentMessageStreamMock).toHaveBeenCalledTimes(2);
-      expect(listeners.size).toBe(2);
+      // Each hook owns one session-scoped task listener and one active-stream listener.
+      expect(listeners.size).toBe(4);
     });
 
     const projectStreamId = (sendAgentMessageStreamMock.mock.calls[0]?.[0] as { streamId?: string }).streamId;
@@ -639,7 +674,8 @@ describe('usePiAgent stream isolation', () => {
 
     await waitFor(() => {
       expect(sendAgentMessageStreamMock).toHaveBeenCalledTimes(1);
-      expect(listeners.size).toBe(1);
+      // The hook keeps its session-scoped task listener alongside the stream listener.
+      expect(listeners.size).toBe(2);
     });
     const streamA = (sendAgentMessageStreamMock.mock.calls[0]?.[0] as {
       streamId: string;
@@ -655,7 +691,8 @@ describe('usePiAgent stream isolation', () => {
     });
 
     expect(unsubscribeMock).toHaveBeenCalled();
-    expect(listeners.size).toBe(0);
+    // Restoring B replaces the session listener and detaches A's stream listener.
+    expect(listeners.size).toBe(1);
     expect(result.current.restoredSession).toMatchObject({
       sessionId: 'session-b',
       agentType: 'skill',

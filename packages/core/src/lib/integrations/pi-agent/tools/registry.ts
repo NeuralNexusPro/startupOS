@@ -92,13 +92,13 @@ export class ToolRegistry {
 	 * - 工具声明了 scopes 且包含 agentType → 返回
 	 * - 工具声明了 scopes 但不包含 agentType → 过滤掉
 	 */
-	getEnabledForScope(agentType?: string): ToolRegistration<any, any>[] {
+	getEnabledForScope(agentType?: string, additionalScopes: readonly string[] = []): ToolRegistration<any, any>[] {
 		if (!agentType) {
 			return this.getEnabled();
 		}
 		return this.getEnabled().filter((t) => {
 			if (!t.scopes || t.scopes.length === 0) return true;
-			return t.scopes.includes(agentType);
+			return t.scopes.includes(agentType) || additionalScopes.some(scope => t.scopes?.includes(scope));
 		});
 	}
 
@@ -235,9 +235,12 @@ export function getAgentTools(): AgentTool<TSchema>[] {
  *
  * @param agentType agent 类型（如 'assistant', 'role-agent', 'skill'）
  */
-export function getAgentToolsForScope(agentType?: string): AgentTool<TSchema>[] {
-	const tools = globalRegistry.toAgentToolsForScope(agentType);
-	if (agentType === "worker" || agentType === "skill") {
+export function getAgentToolsForScope(agentType?: string, additionalScopes: readonly string[] = []): AgentTool<TSchema>[] {
+	const tools = globalRegistry.getEnabledForScope(agentType, additionalScopes).map((tool) => ({
+		name: tool.name, label: tool.label, description: tool.description,
+		parameters: tool.parameters, execute: tool.execute,
+	})) as AgentTool<TSchema>[];
+	if (agentType === "worker") {
 		return tools.filter((tool) => tool.name !== "ask_user_question");
 	}
 	return tools;

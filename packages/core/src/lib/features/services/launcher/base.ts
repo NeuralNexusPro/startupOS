@@ -114,6 +114,9 @@ export interface LaunchResult {
   sessionContext?: string;
   agentType: string;
   baseDir: string;
+  projectId?: string;
+  entryType?: EntryType;
+  entryId?: string;
   tools?: string[];
   error?: string;
 }
@@ -190,6 +193,7 @@ export abstract class Launcher {
       systemPrompt?: string;
       sessionContext?: string;
       agentType?: string;
+      toolScopes?: readonly string[];
       agentBaseDir?: string;
       isWindowBound?: boolean;
       llmConfig?: LaunchContext['llmConfig'];
@@ -201,6 +205,7 @@ export abstract class Launcher {
       systemPrompt: options.systemPrompt,
       sessionContext: options.sessionContext,
       agentType: options.agentType,
+      toolScopes: options.toolScopes,
       agentBaseDir: options.agentBaseDir,
       isWindowBound: options.isWindowBound,
       llmConfig: this.resolveLLMConfig(options.llmConfig),

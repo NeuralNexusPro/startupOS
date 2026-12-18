@@ -7,7 +7,13 @@ vi.mock('@originos/core/lib/integrations/pi-agent/hooks', () => ({ usePiAgent: (
   uiState: {}, messages: [], abort: vi.fn(), subscribe: mocks.subscribe, restoreSession: mocks.restore,
 }) }));
 vi.mock('@/store/agentRegistry', () => ({ useAgentRegistryStore: (selector: (state: object) => unknown) => selector({ agents: {}, setAgentStatus: mocks.setStatus }) }));
-vi.mock('@/store/settingsStore', () => ({ useSessionVision: () => true, useSettingsStore: () => () => ({}) }));
+vi.mock('@/store/settingsStore', () => {
+  const settings = { getEffectiveConfig: () => ({}), loadFromServer: async () => true };
+  return {
+    useSessionVision: () => true,
+    useSettingsStore: (selector: (state: typeof settings) => unknown) => selector(settings),
+  };
+});
 vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({ normalizeRuntimeLLMConfig: () => ({}) }));
 vi.mock('@originos/core/lib/integrations/electron/services/misc', () => ({ launchEntry: async () => ({ success: true, data: { baseDir: '/actual/agent' } }) }));
 vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({ bindAgentWindowSession: vi.fn().mockResolvedValue({ success: true }), deleteAgentSession: vi.fn(), listAgentSessions: async () => ({ success: true, data: { sessions: [{ sessionId: 's', messageCount: 0 }] } }) }));

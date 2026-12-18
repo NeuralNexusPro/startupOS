@@ -30,7 +30,7 @@ const AskUserQuestionTool: ToolRegistration = {
   name: "ask_user_question",
   label: "向用户提问",
   description:
-    "向用户提出一个问题，提供多个选项让用户选择。用于在对话中获取用户的决策。支持单选和多选。",
+    "向用户提出一个问题并在对话窗口显示交互卡片。用户选择后会在下一轮以‘已回答上一个问题’消息回传；收到该消息后继续执行，不要重复提问。支持单选和多选。",
   parameters: AskUserQuestionParamsSchema,
   category: "system",
   enabled: true,
@@ -61,31 +61,40 @@ const AskUserQuestionTool: ToolRegistration = {
             question: params.question,
             options: params.options,
             multiSelect: params.multiSelect,
+            questionId: toolCallId,
           },
           timestamp: Date.now(),
         },
       });
     }
 
-    // Return immediately with the question YAML as the result.
-    // The frontend renders the interactive card from tool_start args,
-    // and user answers are delivered via a separate API call that appends
-    // a new user message with the selected values.
+    // The tool result closes the current model turn. The frontend renders the
+    // interactive card and sends the user's selection as the next user turn.
     const yaml = `\`\`\`yaml
-question: "${params.question}"
+question: ${JSON.stringify(params.question)}
 options:
-${params.options.map(o => `  - label: "${o.label}"\n    description: "${o.description}"`).join('\n')}
+${params.options.map(o => `  - label: ${JSON.stringify(o.label)}\n    description: ${JSON.stringify(o.description)}`).join('\n')}
 multiSelect: ${params.multiSelect}
 \`\`\``;
 
     return {
+      terminate: true,
       content: [
         {
           type: "text" as const,
           text: yaml,
         },
       ],
-      details: undefined,
+      // Keep the interactive payload structured. The YAML text above remains
+      // for older persisted sessions, while current Agent/RoleAgent/Skill
+      // windows can render the same payload without reparsing user text.
+      details: {
+        type: "ask_user_question",
+        question: params.question,
+        options: params.options,
+        multiSelect: params.multiSelect,
+        questionId: toolCallId,
+      },
     };
   },
 };

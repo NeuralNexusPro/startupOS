@@ -6,6 +6,7 @@ export interface CompressionOptions {
   maxHistory?: number;
   keepRecent?: number;
   preserveTraceCount?: number;
+  maxActiveTraceCharacters?: number;
 }
 
 export interface CompressionResult {
@@ -151,6 +152,23 @@ export function compressRecentTrace(
     -1);
   if (latestUserIndex >= 0) {
     preservedIndexes.add(latestUserIndex);
+  }
+
+  // A multi-step task needs earlier tool data and validation feedback, not just
+  // its last few calls. Preserve the current human turn within a text budget.
+  // Image bytes are not text tokens; protocol groups still stay atomic below.
+  const activeTraceBudget = options?.maxActiveTraceCharacters ?? 240_000;
+  let activeTraceCharacters = 0;
+  const counted = new Set<number>();
+  for (let index = messages.length - 1; latestUserIndex >= 0 && index > latestUserIndex; index -= 1) {
+    if (counted.has(index)) continue;
+    const group = toolTraceGroups.get(index) ?? new Set([index]);
+    const cost = [...group].reduce((sum, member) => sum + JSON.stringify(messages[member], (key, value: unknown) =>
+      key === 'data' && typeof value === 'string' && value.length > 4096 ? '[binary payload]' : value,
+    ).length, 0);
+    if (activeTraceCharacters + cost > activeTraceBudget) break;
+    activeTraceCharacters += cost;
+    for (const member of group) { counted.add(member); preservedIndexes.add(member); }
   }
 
   // Then preserve the most recent tool trace adjacent to those turns.

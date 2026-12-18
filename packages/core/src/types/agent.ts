@@ -197,6 +197,11 @@ export interface AgentMessage {
     toolCallId: string;
     result: unknown;
   }>;
+  /** Canonical binding for a persisted tool-result receipt. */
+  toolCallId?: string;
+  toolName?: string;
+  toolResult?: unknown;
+  isError?: boolean;
   metadata?: Record<string, unknown>;
   usage?: AgentTokenUsage;
   contextTokenEstimate?: AgentContextTokenEstimate;

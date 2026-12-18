@@ -85,6 +85,8 @@ export function runtimeLLMConfigToUserLLMConfig(config?: RuntimeLLMConfig | null
     ...(normalized.model ? { model: normalized.model } : {}),
     ...(normalized.maxTokens ? { maxTokens: normalized.maxTokens } : {}),
     ...(normalized.thinkingLevel ? { thinkingLevel: normalized.thinkingLevel } : {}),
+    // Capability overrides belong to this model/endpoint, never a previous model.
+    inputModalities: normalized.inputModalities ?? null,
     ...(normalized.mapping ? { mapping: normalized.mapping } : {}),
   };
 }
@@ -108,6 +110,7 @@ export function userLLMConfigToRuntimeLLMConfig(config?: UserLLMConfig | null): 
     supportsVision: config.supportsVision === true,
     maxTokens: config.maxTokens,
     thinkingLevel: config.thinkingLevel,
+    inputModalities: config.inputModalities ?? undefined,
     mapping: config.mapping,
   });
 }

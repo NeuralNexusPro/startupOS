@@ -113,6 +113,22 @@ describe('AppWindowManager native lifecycle', () => {
     expect(electron.focusNativeWindow).toHaveBeenCalledWith('workspace-project-1');
   });
 
+  it('routes the data-owned assistant to the agent conversation window', () => {
+    AppWindowManager.getInstance().openComponentWindow(
+      'agent-dialog-sample-agent',
+      '工业图纸三维建模 Agent',
+      component,
+      { agentId: 'sample-agent', agentName: '工业图纸三维建模 Agent', agentType: 'assistant' },
+      { metadata: { entryType: 'agent', entryId: 'sample-agent', sessionId: 'sample-agent', projectId: 'sample-agent' } },
+    );
+
+    expect(electron.createNativeWindow).toHaveBeenCalledWith(expect.objectContaining({
+      route: '/window',
+      query: expect.objectContaining({ windowType: 'agent', agentType: 'assistant', entryType: 'agent' }),
+    }));
+
+  });
+
   it('routes assistant dialog windows opened with canonical agent entryType and consolidates memory on close', () => {
     const manager = AppWindowManager.getInstance();
 

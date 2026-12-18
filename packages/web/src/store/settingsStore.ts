@@ -48,7 +48,7 @@ interface SettingsState {
   saveLLMSettings: (settings: LLMSettings) => Promise<void>;
   savePreferences: (preferences: UserPreferences) => void;
   getEffectiveConfig: () => ProviderConfig & { provider: LLMProviderType };
-  loadFromServer: () => Promise<void>;
+  loadFromServer: () => Promise<boolean>;
 }
 
 const STORAGE_KEY = 'originos-llm-settings';
@@ -273,7 +273,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   loadFromServer: async () => {
     try {
       const res = await getUserConfig();
-      if (!res.success || !res.data) return;
+      if (!res.success || !res.data) return false;
       const llm = res.data.llm;
       const preferences = res.data.preferences;
       set((state) => {
@@ -333,7 +333,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           },
         };
       });
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   },
 }));
 

@@ -218,7 +218,7 @@ function buildLayer7Permissions(
 ): string {
   const extra = extraInstructions !== undefined && extraInstructions !== null ? `\n\n${extraInstructions}` : '';
 
-  return `## Working Directory\n\n你的工作目录是: ${ctx.workingDirectory}\n\nIMPORTANT: All file paths in your operations are relative to this working directory. Use relative file names rather than full directory paths.\n\nAll file operations must stay within your working directory.\n\n## 数据约束（强制）\n- 执行任何操作前，必须先检查所需数据实例是否存在\n- 如果数据缺失 → 禁止臆造，必须向用户确认\n- 获得用户确认后，如有 create 权限可自行创建所需实例\n- 绝对禁止编造不存在的数据\n\n## HITL 强制规则（违反即为执行失败）\n- 当你需要用户提供信息（缺少必填字段、需要选择、需要确认）时，必须调用 \`ask_user_question\` 工具，不允许仅输出文字后自行结束\n- 调用 \`ask_user_question\` 后，必须等待返回结果（工具会挂起直到用户回复），然后再继续执行\n- 禁止将提问以普通文字输出后直接结束任务——这样用户无法交互，系统无法感知你在等待输入${extra}`;
+  return `## Working Directory\n\n你的工作目录是: ${ctx.workingDirectory}\n\nIMPORTANT: All file paths in your operations are relative to this working directory. Use relative file names rather than full directory paths.\n\nAll file operations must stay within your working directory.\n\n## 数据约束（强制）\n- 执行任何操作前，必须先检查所需数据实例是否存在\n- 如果数据缺失 → 禁止臆造，必须向用户确认\n- 获得用户确认后，如有 create 权限可自行创建所需实例\n- 绝对禁止编造不存在的数据\n\n## HITL 强制规则（违反即为执行失败）\n- 当你需要用户提供信息（缺少必填字段、需要选择、需要确认）时，必须调用 \`ask_user_question\` 工具，不允许仅输出文字后自行结束\n- 调用 \`ask_user_question\` 后结束当前轮次，等待界面中的用户选择；下一轮收到“已回答上一个问题”消息后继续执行，不要重复提问\n- 禁止将提问以普通文字输出后直接结束任务——这样用户无法交互，系统无法感知你在等待输入${extra}`;
 }
 
 function buildCollaborationWorkingDirectory(ctx: ProjectCollaborationContext): string {

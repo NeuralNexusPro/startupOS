@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { build } = require('esbuild');
+const { runtimeLoopGovernancePlugin } = require('./scripts/runtime-loop-governance');
 
 const packageDir = __dirname;
 const outdir = path.join(packageDir, 'dist');
@@ -41,6 +42,7 @@ async function main() {
     legalComments: 'none',
     external,
     plugins: [
+      runtimeLoopGovernancePlugin(),
       {
         name: 'goal-tui-narrow-import',
         setup(buildContext) {

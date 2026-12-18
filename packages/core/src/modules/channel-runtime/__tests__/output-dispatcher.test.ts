@@ -14,6 +14,18 @@ async function* packets(): AsyncIterable<FlowPacket<AgentOutputEvent>> {
 }
 
 describe('ChannelOutputDispatcher', () => {
+  it('keeps local tool arguments out of external connector output', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'originos-delivery-'));
+    roots.push(dataRoot);
+    const deliver = vi.fn(async () => ({ messageId: 'ignored', connectorId: 'connector', status: 'delivered' as const, attempt: 1 }));
+    async function* events(): AsyncIterable<FlowPacket<AgentOutputEvent>> {
+      yield { protocolVersion: '1.0', flowId: 'flow', packetId: 'tool-status', sequence: 0,
+        port: 'runtime.output', kind: 'data', emittedAt: new Date().toISOString(),
+        payload: { type: 'tool_status', label: 'example_tool', state: 'running', toolCallId: 'call-1', args: { privateValue: 'local-only' } } };
+    }
+    await new ChannelOutputDispatcher({ deliver }, new ChannelDeliveryStore(dataRoot)).dispatch({ connectorId: 'connector', replyHandle: 'reply', packets: events() });
+    expect(deliver).toHaveBeenCalledWith('reply', { type: 'tool_status', label: 'example_tool', state: 'running' });
+  });
   it('delivers ACK and HITL packets while keeping internal artifact paths off external channels', async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'originos-delivery-'));
     roots.push(dataRoot);

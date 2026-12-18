@@ -31,6 +31,7 @@ import {
 } from "./agent-internals";
 
 const COMPLETION_JUDGE_MAX_ATTEMPTS = 2;
+import { hasPendingUserQuestion } from './pending-user-question';
 const COMPLETION_JUDGE_TIMEOUT_MS = 15_000;
 
 type CompletionJudgeFailureCategory =
@@ -120,6 +121,23 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 		return;
 	}
 	ctx.pendingCompletionCandidate = null;
+	if (hasPendingUserQuestion(ctx.completionToolTrace, candidate.text)) {
+		ctx.pendingPromiseStop = false;
+		if (ctx.deferredAgentEndEvent) {
+			ctx.emitUiEvent(ctx.deferredAgentEndEvent);
+			ctx.deferredAgentEndEvent = null;
+		}
+		console.info('[LLM CompletionGuard] waiting for user answer; automatic recovery suspended');
+		return;
+	}
+
+	// A provider cutoff is conclusive even when it streamed a partial answer.
+	// Keep the fragment in context; only the end event is superseded.
+	if (candidate.stopReason === "length") {
+		ctx.pendingPromiseStop = true;
+		ctx.deferredAgentEndEvent = null;
+		return;
+	}
 
 	if (candidate.repeatedResponse) {
 		ctx.pendingPromiseStop = true;
@@ -387,6 +405,10 @@ export async function runWithCompletionGuard(
 	}
 
 	const emptyCandidate = ctx.pendingCompletionCandidate;
+	if (hasPendingUserQuestion(ctx.completionToolTrace, emptyCandidate?.text ?? '')) {
+		await ctx.judgePendingCompletion();
+		return;
+	}
 	if (emptyCandidate && emptyCandidate.text.trim().length === 0) {
 		ctx.pendingCompletionCandidate = null;
 		ctx.deferredAgentEndEvent = null;
@@ -437,6 +459,8 @@ export async function runWithCompletionGuard(
 		}
 	}
 
+	const isTruncated = () => ctx.pendingCompletionCandidate?.stopReason === "length";
+	let truncated = isTruncated();
 	await ctx.judgePendingCompletion();
 	let recoveryAttempt = 0;
 
@@ -451,20 +475,19 @@ export async function runWithCompletionGuard(
 			role: "user",
 			content: [{
 				type: "text",
-				text: buildCompletionRecoveryMessage(
-					"",
-					ctx.lastToolFailure,
-					recoveryAttempt,
-				),
+				text: truncated
+					? "[Internal Completion Recovery] 上次输出因长度限制被截断。请从断点继续原请求，不重复已展示的文字或已成功的操作。若任务未完成，直接执行下一步；若已完成，简短补齐结论。"
+					: buildCompletionRecoveryMessage("", ctx.lastToolFailure, recoveryAttempt),
 			}],
 		};
 		ctx.hiddenMessages.add(recoveryMessage);
 		logInfo(
-			`[LLM CompletionGuard] recovering incomplete stop — attempt=${recoveryAttempt}/${DEFAULT_COMPLETION_RECOVERY_LIMIT}`,
+			`[LLM CompletionGuard] recovering ${truncated ? "length" : "incomplete stop"} — attempt=${recoveryAttempt}/${DEFAULT_COMPLETION_RECOVERY_LIMIT}`,
 		);
 		try {
 			await ctx.agent.prompt(recoveryMessage as unknown as AgentMessage);
 			ctx.throwIfModelStreamFailed();
+			truncated = isTruncated();
 			await ctx.judgePendingCompletion();
 		} catch (error) {
 			ctx.lastToolFailure = {
@@ -482,6 +505,14 @@ export async function runWithCompletionGuard(
 	}
 
 	ctx.pendingPromiseStop = false;
+	if (truncated) {
+		ctx.lastToolFailure = {
+			toolName: "模型输出",
+			stopReason: "length",
+			attempts: recoveryAttempt + 1,
+			reason: "自动续执行后输出仍被截断，请从最后成功的步骤继续。",
+		};
+	}
 	ctx.emitCompletionFailureReport();
 }
 

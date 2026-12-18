@@ -1,7 +1,7 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.8
-**日期：** 2026-12-15
+**版本：** 2.6.9
+**日期：** 2026-12-18
 **状态：** 强制执行
 
 > **单一事实源声明：** 本文件是 OriginOS 唯一的架构规约。根目录 `CLAUDE.md` 仅为工具兼容指针（内容为 `@AGENTS.md` 导入），不承载任何规约内容。历史版本（≤ 2.6.2）中与本文冲突的描述一律以本文为准。
@@ -492,6 +492,8 @@ interface OntologySkill {
 - `tools/`：通用工具、registry 与执行协议（bash、file、skill、url）；文档、本体、定时任务等业务工具位于 `packages/core/src/lib/features/agent/tools/`。
 - `agent-manager.ts`：底层 Agent 实例管理，按 scope 过滤工具；业务工具与记忆能力由上层注入，组装单例从 `@originos/core/lib/features/agent/server` 获取。
 - `session-store.ts`：会话持久化
+
+Agent 私有工具由 tools/asset-runtime.ts 按当前 Agent 的 Tool.md 加载，只绑定当前会话。仅可信本地模块可作为运行时入口，模块须位于 Agent 目录内，工具须列入 allowedTools。业务资产保留在本地 data/agents/，不得提交或作为宿主构建依赖。会话产物经 agent/presentation 公共协议交给 Web 工作台展示。
 
 ### 2. RoleAgent 架构
 

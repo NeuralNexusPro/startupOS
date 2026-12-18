@@ -50,6 +50,10 @@ export class ChannelOutputDispatcher {
       }
       const group = [packet];
       let payload = packet.payload;
+      // Tool arguments are available to the local UI, not to external connectors.
+      if (payload.type === 'tool_status') {
+        payload = { type: 'tool_status', label: payload.label, state: payload.state };
+      }
       if (payload.type === 'text_delta') {
         let delta = payload.delta;
         // Drain only what is ready now: no timer or wait for another token.

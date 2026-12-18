@@ -46,8 +46,39 @@ describe.each([false, true])('model error reporting with recovery %s', (emptySto
         expect(events.some((event) => event.type === 'completed')).toBe(false);
         expect(appendAssistantMessage).not.toHaveBeenCalled();
       } else {
-        expect(appendAssistantMessage).toHaveBeenCalledWith('history-1', 'reply');
+        expect(appendAssistantMessage).toHaveBeenCalledWith('history-1', 'reply', undefined);
       }
+    } finally { agent.destroy(); }
+  });
+
+  it.each([
+    ['429 rate_limit_error: limit reached', 'CHANNEL_MODEL_RATE_LIMITED'],
+    ['已达到 5 小时的使用上限，限额将在稍后重置', 'CHANNEL_MODEL_RATE_LIMITED'],
+    ['insufficient quota', 'CHANNEL_MODEL_QUOTA_EXCEEDED'],
+    ['用户额度不足', 'CHANNEL_MODEL_QUOTA_EXCEEDED'],
+  ])('reports a specific safe code for model availability errors', async (errorMessage, safeCode) => {
+    const agent = new OriginOSAgent({
+      sessionId: 'history-1', systemPrompt: 'test',
+      model: { provider: 'anthropic', id: 'test-model' }, emptyStopRecoveryEnabled,
+    });
+    const internal = (agent as unknown as { agent: {
+      prompt(message: string): Promise<void>; emit(event: unknown): void;
+    } }).agent;
+    vi.spyOn(internal, 'prompt').mockImplementationOnce(async () => {
+      internal.emit({ type: 'message_end', message: {
+        role: 'assistant', content: [], stopReason: 'error', errorMessage,
+      } });
+    });
+    const adapter = new StreamingSessionRuntimeAdapter({ resolve: async () => ({
+      sessionId: 'history-1', resultRef: 'history-1', runtime: {
+        prompt: (message) => agent.prompt(message),
+        subscribe: (listener) => agent.subscribe((event) => { void listener(event); }),
+      },
+    }) }, { appendUserMessage: async () => undefined, appendAssistantMessage: async () => undefined });
+    try {
+      const events = [];
+      for await (const event of adapter.invoke(invocation)) events.push(event);
+      expect(events.at(-1)).toMatchObject({ type: 'failed', safeCode });
     } finally { agent.destroy(); }
   });
 });

@@ -61,7 +61,7 @@ export function validateChannelRuntimeTarget(target: ChannelRuntimeTarget): Chan
 }
 
 export function isExternallyVisibleOutput(event: AgentOutputEvent): boolean {
-  if (event.type === 'artifact_changed') return false;
+  if (event.type === 'artifact_changed' || event.type === 'tool_result') return false;
   return event.type !== 'text_delta' || Boolean(event.delta);
 }
 

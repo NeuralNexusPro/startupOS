@@ -522,7 +522,7 @@ export class OriginOSAgent {
 		const stopReason = (event.message as AssistantMessage).stopReason;
 		const isGuardedTerminalResponse =
 			stopReason === "stop" ||
-			(stopReason === "length" && text.trim().length === 0);
+			stopReason === "length";
 		if (
 			this.activeCompletionPolicy === "chat_guard" &&
 			isGuardedTerminalResponse &&

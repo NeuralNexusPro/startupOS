@@ -18,7 +18,10 @@ export interface RuntimeSourceEvent {
   assistantMessageEvent?: { type?: string; delta?: string };
   message?: { role?: string; content?: unknown; usage?: unknown };
   toolName?: string;
+  toolCallId?: string;
+  args?: unknown;
   result?: unknown;
+  isError?: boolean;
 }
 
 export interface ResolvedChannelSession {
@@ -74,9 +77,10 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
       if (failed) return;
       failed = true;
       const diagnosticId = randomUUID();
-      try { input.onDiagnostic?.({ stage: failureStage, safeCode: 'CHANNEL_RUNTIME_FAILED', diagnosticId,
+      const safeCode = error instanceof ChatImageError ? error.code : runtimeFailureSafeCode(error, failureStage);
+      try { input.onDiagnostic?.({ stage: failureStage, safeCode, diagnosticId,
         eventId: input.message.id, sessionId: session?.sessionId ?? input.sessionId, error }); } catch { /* diagnostic isolation */ }
-      try { await output.fail({ type: 'failed', safeCode: error instanceof ChatImageError ? error.code : 'CHANNEL_RUNTIME_FAILED', ...(error instanceof ChatImageError ? { message: error.message } : {}), ...(input.onDiagnostic ? { diagnosticId } : {}) }); }
+      try { await output.fail({ type: 'failed', safeCode, ...(error instanceof ChatImageError ? { message: error.message } : {}), ...(input.onDiagnostic ? { diagnosticId } : {}) }); }
       catch { /* Consumer may already have closed the stream. */ }
     };
     let reachedTerminal = false;
@@ -134,6 +138,14 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
   }
 }
 
+function runtimeFailureSafeCode(error: unknown, stage: string): string {
+  if (stage !== 'prompt') return 'CHANNEL_RUNTIME_FAILED';
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (/\b429\b|rate[_ -]?limit|使用上限|限额.*重置/i.test(message)) return 'CHANNEL_MODEL_RATE_LIMITED';
+  if (/insufficient (?:balance|quota)|额度不足|余额不足/i.test(message)) return 'CHANNEL_MODEL_QUOTA_EXCEEDED';
+  return 'CHANNEL_RUNTIME_FAILED';
+}
+
 function buildRuntimeInput(input: ChannelInvocation, sessionId: string): string {
   if (input.message.origin === 'originos-ui') return input.message.content.text ?? '';
   if (isImChannel(input.message.origin)) {
@@ -169,9 +181,22 @@ function toOutputEvents(source: RuntimeSourceEvent): AgentOutputEvent[] {
     const usage = normalizeAgentTokenUsage(source.message.usage);
     return content ? [{ type: 'assistant_message', content, ...(usage ? { usage } : {}) }] : [];
   }
-  if (source.type === 'tool_execution_start') return [{ type: 'tool_status', label: source.toolName ?? 'tool', state: 'running' }];
+  if (source.type === 'tool_execution_start') return [{
+    type: 'tool_status', label: source.toolName ?? 'tool', state: 'running',
+    ...(source.toolCallId ? { toolCallId: source.toolCallId } : {}),
+    ...(source.args === undefined ? {} : { args: source.args }),
+  }];
   if (source.type === 'tool_execution_end') {
-    const events: AgentOutputEvent[] = [{ type: 'tool_status', label: source.toolName ?? 'tool', state: 'completed' }];
+    const events: AgentOutputEvent[] = [
+      { type: 'tool_status', label: source.toolName ?? 'tool', state: source.isError ? 'failed' : 'completed' },
+      {
+        type: 'tool_result',
+        toolName: source.toolName ?? 'tool',
+        ...(source.toolCallId ? { toolCallId: source.toolCallId } : {}),
+        ...(source.result === undefined ? {} : { result: source.result }),
+        ...(source.isError === undefined ? {} : { isError: source.isError }),
+      },
+    ];
     const artifact = toSolutionArtifactEvent(source);
     if (artifact) events.push(artifact);
     return events;

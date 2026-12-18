@@ -8,8 +8,8 @@
     "@originos/pi-agent-adapter": "workspace:*",
     "@typesafe-ai/sdk": "^0.6.0",
     "uuid": "^14.0.0",
-    "zod": "^3.25.76",
-    "yaml": "2.9.0"
+    "yaml": "2.9.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "tsx": "^4.22.0"
@@ -24,6 +24,7 @@
     "./lib/features/agent-collaboration/types": "./src/lib/features/agent-collaboration/types.ts",
     "./lib/features/agent/cognitive/pattern": "./src/lib/features/agent/cognitive/pattern/index.ts",
     "./lib/features/agent/defaults": "./src/lib/features/agent/defaults.ts",
+    "./lib/features/agent/presentation": "./src/lib/features/agent/presentation/index.ts",
     "./lib/features/agent/server": "./src/lib/features/agent/server/index.ts",
     "./lib/features/agent/types": "./src/types/agent.ts",
     "./lib/features/animations": "./src/lib/features/animations/index.ts",

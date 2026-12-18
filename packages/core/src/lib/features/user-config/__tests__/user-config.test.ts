@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { persistRuntimeLLMConfig, readUserConfig, readUserConfigWithProductDefaults, writeUserConfig } from '..';
+import { persistRuntimeLLMConfig, readUserConfig, readUserConfigWithProductDefaults, writeUserConfig, userLLMConfigToRuntimeLLMConfig } from '..';
 
 let previousDataRoot: string | undefined;
 let previousAnthropicAuthToken: string | undefined;
@@ -40,6 +40,23 @@ afterEach(() => {
 });
 
 describe('user-config LLM backfill', () => {
+  it('round-trips explicit image capability through persisted config and worker model', async () => {
+    const { runtimeLLMConfigToWorkerModel } = await import('../../../integrations/pi-agent/llm-config');
+    for (const inputModalities of [['text', 'image'], ['text']] as const) {
+      persistRuntimeLLMConfig({ provider: 'openai-compatible', model: 'custom-model', inputModalities: [...inputModalities] });
+      const persisted = readUserConfig().llm;
+      expect(persisted?.inputModalities).toEqual(inputModalities);
+      const runtime = userLLMConfigToRuntimeLLMConfig(persisted);
+      expect(runtimeLLMConfigToWorkerModel(runtime)?.inputModalities).toEqual(inputModalities);
+    }
+  });
+
+  it('does not carry an old model capability override to a replacement model', () => {
+    persistRuntimeLLMConfig({ provider: 'openai-compatible', model: 'old-model', inputModalities: ['text'] });
+    persistRuntimeLLMConfig({ provider: 'openai-compatible', model: 'new-model' });
+    expect(readUserConfig().llm?.inputModalities).toBeUndefined();
+  });
+
   it('backfills missing user-config.json from product Anthropic environment config', () => {
     process.env['ANTHROPIC_AUTH_TOKEN'] = ' tp-product-token ';
     process.env['ANTHROPIC_BASE_URL'] = ' https://token-plan-cn.xiaomimimo.com/anthropic ';

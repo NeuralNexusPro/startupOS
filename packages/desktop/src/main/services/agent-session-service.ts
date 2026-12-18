@@ -2,7 +2,10 @@ import { ChatImageError, hasChatMessage, type ChatImageReference } from '@origin
 import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
-import { agentSessionService } from '@originos/core/lib/features/agent';
+import {
+  agentSessionService,
+  createPresentationToolReceipt,
+} from '@originos/core/lib/features/agent';
 import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
 import { agentManager } from '@originos/core/lib/features/agent/server';
 import { createAutoModel } from '@originos/core/lib/integrations/pi-agent/server-config';
@@ -39,6 +42,44 @@ import {
 function extractTextContent(content: unknown): string {
   // Thinking blocks are internal reasoning. They must never become chat content.
   return extractDisplayContent(content);
+}
+
+type PersistedMessageInput = Omit<AgentMessage, 'id' | 'timestamp'>;
+
+function structuredToolResult(result: unknown): unknown {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const details = (result as Record<string, unknown>)['details'];
+  return details
+    && typeof details === 'object'
+    && !Array.isArray(details)
+    && 'presentationAction' in details
+    ? details
+    : result;
+}
+
+function collectPresentationReceipt(
+  receipts: Map<string, PersistedMessageInput>,
+  sessionId: string,
+  event: Record<string, unknown>,
+): void {
+  const receipt = createPresentationToolReceipt({
+    sessionId,
+    toolCallId: event['toolCallId'],
+    toolName: event['toolName'],
+    result: structuredToolResult(event['result']),
+    isError: event['isError'],
+  });
+  if (receipt?.toolCallId) receipts.set(receipt.toolCallId, receipt);
+}
+
+async function persistPresentationReceipts(
+  receipts: Map<string, PersistedMessageInput>,
+  sessionId: string,
+  projectId?: string,
+): Promise<void> {
+  for (const receipt of receipts.values()) {
+    await agentSessionService.addMessage(sessionId, receipt, projectId);
+  }
 }
 
 function formatVisibleAgentError(error: unknown): string {
@@ -515,6 +556,7 @@ export class AgentSessionService {
 
           let assistantContent = '';
           const assistantUsages: NonNullable<AgentMessage['usage']>[] = [];
+          const presentationReceipts = new Map<string, PersistedMessageInput>();
           let hasError = false;
           let errorMessage = '';
 
@@ -541,6 +583,7 @@ export class AgentSessionService {
                 break;
               case 'tool_execution_end':
                 processHealthMonitor.setAgentActivity(request.sessionId, 'model_wait');
+                collectPresentationReceipt(presentationReceipts, request.sessionId, event);
                 break;
               case 'message_end': {
                 const msg = event['message'] as {
@@ -629,6 +672,7 @@ export class AgentSessionService {
           }
 
           unsubscribe();
+          await persistPresentationReceipts(presentationReceipts, request.sessionId, request.projectId);
 
           if (!assistantContent) {
             try {
@@ -737,6 +781,11 @@ export class AgentSessionService {
               images,
               streamId: request.streamId,
               send,
+              onToolResult: async (toolEvent) => {
+                const receipts = new Map<string, PersistedMessageInput>();
+                collectPresentationReceipt(receipts, request.sessionId, toolEvent);
+                await persistPresentationReceipts(receipts, request.sessionId, request.projectId);
+              },
             }).finally(() => {
               this.taskRuntimeIpc.setActiveStream(request.sessionId);
               processHealthMonitor.clearAgentActivity(request.sessionId);
@@ -802,6 +851,7 @@ export class AgentSessionService {
           let assistantMessageSent = false;
           let completionFailed = false;
           const assistantUsages: NonNullable<AgentMessage['usage']>[] = [];
+          const presentationReceipts = new Map<string, PersistedMessageInput>();
 
           const unsubscribe = agent.subscribe((event: { type: string; [key: string]: unknown }) => {
             switch (event.type) {
@@ -836,10 +886,11 @@ export class AgentSessionService {
                 break;
               case 'tool_execution_end':
                 processHealthMonitor.setAgentActivity(request.sessionId, 'model_wait');
+                collectPresentationReceipt(presentationReceipts, request.sessionId, event);
                 sendToRenderer('tool_end', {
                   toolCallId: event['toolCallId'],
                   toolName: event['toolName'],
-                  result: event['result'],
+                  result: structuredToolResult(event['result']),
                   isError: event['isError'],
                 });
                 // 检测 write_file 写入解决方案文件，主动通知前端刷新
@@ -965,7 +1016,11 @@ export class AgentSessionService {
             promptChat: async () => {
               this.taskRuntimeIpc.setUserMessagePending(request.sessionId, true);
               try {
-                await agent.prompt(request.content, images);
+                await agent.prompt(request.content, images).finally(() => persistPresentationReceipts(
+                  presentationReceipts,
+                  request.sessionId,
+                  request.projectId,
+                ));
               } finally {
                 this.taskRuntimeIpc.setUserMessagePending(request.sessionId, false);
               }

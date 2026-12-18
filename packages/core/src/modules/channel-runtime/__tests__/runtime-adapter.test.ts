@@ -41,8 +41,11 @@ describe('StreamingSessionRuntimeAdapter', () => {
         prompt: async () => {
           listener?.({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'private' } });
           listener?.({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'hel' } });
-          listener?.({ type: 'tool_execution_start', toolName: 'search' });
-          listener?.({ type: 'tool_execution_end', toolName: 'write_file', result: { details: { filePath: '/data/solutions/demo/manifest.json' } } });
+          listener?.({ type: 'tool_execution_start', toolName: 'search', toolCallId: 'call-search', args: { query: 'example' } });
+          listener?.({
+            type: 'tool_execution_end', toolName: 'write_file', toolCallId: 'call-write',
+            result: { details: { filePath: '/data/solutions/demo/manifest.json' } },
+          });
           listener?.({ type: 'message_end', message: {
             role: 'assistant',
             content: [{ type: 'text', text: 'hello' }, { type: 'thinking', thinking: 'private' }],
@@ -56,8 +59,12 @@ describe('StreamingSessionRuntimeAdapter', () => {
     expect(events).toEqual([
       { type: 'accepted', sessionId: 'session-1' },
       { type: 'text_delta', delta: 'hel' },
-      { type: 'tool_status', label: 'search', state: 'running' },
+      { type: 'tool_status', label: 'search', state: 'running', toolCallId: 'call-search', args: { query: 'example' } },
       { type: 'tool_status', label: 'write_file', state: 'completed' },
+      {
+        type: 'tool_result', toolName: 'write_file', toolCallId: 'call-write',
+        result: { details: { filePath: '/data/solutions/demo/manifest.json' } },
+      },
       { type: 'artifact_changed', filename: 'manifest.json', filePath: '/data/solutions/demo/manifest.json', artifactType: 'solution' },
       { type: 'assistant_message', content: 'hello', usage: { input: 10, output: 2, cacheRead: 1, cacheWrite: 0, totalTokens: 13 } },
       { type: 'completed', resultRef: 'session://session-1' },

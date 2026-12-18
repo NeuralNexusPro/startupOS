@@ -1,4 +1,11 @@
 export type RuntimeLLMFieldMapping = Record<string, string>;
+export type RuntimeLLMInputModality = "text" | "image";
+
+export function normalizeRuntimeLLMInputModalities(value: unknown): RuntimeLLMInputModality[] | undefined {
+  if (!Array.isArray(value) || !value.includes("text")
+    || value.some((item) => item !== "text" && item !== "image")) return undefined;
+  return value.includes("image") ? ["text", "image"] : ["text"];
+}
 
 /**
  * 思考强度配置。与 adapter 的 ThinkingLevel 对齐（此处收窄到 5 档，
@@ -28,6 +35,8 @@ export interface RuntimeLLMConfig {
   supportsVision?: boolean;
   maxTokens?: number;
   thinkingLevel?: RuntimeThinkingLevel;
+  /** Explicit endpoint capability override; omitted means use registry/custom transport defaults. */
+  inputModalities?: RuntimeLLMInputModality[];
   mapping?: RuntimeLLMFieldMapping;
 }
 
@@ -69,9 +78,10 @@ export function normalizeRuntimeLLMConfig(
     ? config.maxTokens
     : undefined;
   const thinkingLevel = normalizeRuntimeThinkingLevel(config.thinkingLevel);
+  const inputModalities = normalizeRuntimeLLMInputModalities(config.inputModalities);
   const mapping = normalizeRuntimeLLMFieldMapping(config.mapping);
 
-  if (!provider && !baseUrl && !authToken && !apiKey && !model && !maxTokens && !thinkingLevel && !mapping) {
+  if (!provider && !baseUrl && !authToken && !apiKey && !model && !maxTokens && !thinkingLevel && !mapping && !inputModalities) {
     return undefined;
   }
 
@@ -103,9 +113,10 @@ export function normalizeRuntimeLLMConfig(
         }
       : {}),
     ...(model ? { model } : {}),
-    supportsVision: config.supportsVision === true,
+    ...(!inputModalities || typeof config.supportsVision === "boolean" ? { supportsVision: config.supportsVision === true } : {}),
     ...(maxTokens ? { maxTokens } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(inputModalities ? { inputModalities } : {}),
     ...(mapping ? { mapping } : {}),
   };
 }

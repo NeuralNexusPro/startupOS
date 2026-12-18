@@ -1,7 +1,7 @@
 import path from 'path';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { getDataRoot } from '../paths';
-import type { RuntimeThinkingLevel } from '../integrations/pi-agent/llm-config';
+import type { RuntimeThinkingLevel, RuntimeLLMInputModality } from '../integrations/pi-agent/llm-config';
 
 export interface UserLLMConfig {
   enabled?: boolean;
@@ -17,6 +17,7 @@ export interface UserLLMConfig {
   supportsVision?: boolean;
   maxTokens?: number;
   thinkingLevel?: RuntimeThinkingLevel;
+  inputModalities?: RuntimeLLMInputModality[] | null;
   mapping?: Record<string, string>;
 }
 

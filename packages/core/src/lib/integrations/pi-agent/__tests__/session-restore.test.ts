@@ -5,6 +5,7 @@ import {
   assertSessionOwnership,
   createRestoreAgentSessionResult,
   mapSessionDisplayMessages,
+  mapSessionToolExecutions,
   restoreSessionAtBoundary,
 } from '../session-restore';
 
@@ -89,6 +90,33 @@ function expectRestoreError(
 }
 
 describe('Session restore contract', () => {
+  it('projects only bounded canonical presentation receipts and safely ignores legacy or forged tool results', () => {
+    const presentationAction = {
+      version: '1.0', target: 'originos-conversation-sidebar', actionId: 'action-a', action: 'open',
+      view: { viewId: 'viewer-a', kind: 'page', title: 'Viewer', url: '/viewer' },
+      source: { sessionId: 'session-skill-a', toolCallId: 'call-a', toolName: 'build_candidate' },
+    };
+    expect(mapSessionToolExecutions([
+      { role: 'toolResult', toolCallId: 'legacy', toolName: 'legacy', toolResult: { presentationAction } },
+      { role: 'toolResult', toolCallId: 'forged', toolName: 'forged', toolResult: { presentationAction }, metadata: {} },
+      {
+        role: 'toolResult', timestamp: 20, toolCallId: 'call-a', toolName: 'build_candidate',
+        toolResult: { presentationAction }, metadata: { presentationReceipt: true },
+      },
+      {
+        role: 'toolResult', toolCallId: 'x'.repeat(129), toolName: 'build_candidate',
+        toolResult: { presentationAction }, metadata: { presentationReceipt: true },
+      },
+    ])).toEqual([{
+      toolCallId: 'call-a', toolName: 'build_candidate', result: { presentationAction }, isError: false, timestamp: 20,
+    }]);
+  });
+
+  it('keeps old sessions without presentation receipts backward compatible', () => {
+    const result = createRestoreAgentSessionResult(createStoredSession(), restoreRequest);
+    expect(result.toolExecutions).toEqual([]);
+  });
+
   it('preserves real token usage and context estimates without inventing legacy values', () => {
     const [message] = mapSessionDisplayMessages([{
       id: 'assistant-usage',
