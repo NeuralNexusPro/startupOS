@@ -43,7 +43,7 @@ import {
 } from "../system/runtime-environment";
 import { createAgentPromptBoundary } from "../prompt-boundary";
 import type { ToolFailureSummary } from "./completion-guard";
-import { getToolEventStatus } from "./tool-event-status";
+import { getToolEventStatus, recordRecoveryTool, type ChatRecovery } from "./tool-event-status";
 import {
 	mapPersistedMessagesForRuntime,
 	toRestorableRuntimeModel,
@@ -118,6 +118,7 @@ export class OriginOSAgent {
 		defaultShell: findSuitableShell() ?? undefined,
 	});
 	private pendingPromiseStop = false;
+	private chatRecovery: ChatRecovery | null = null;
 	private lastToolFailure: ToolFailureSummary | null = null;
 	private successfulToolAfterFailure = false;
 	private lastModelError: Error | null = null;
@@ -439,18 +440,23 @@ export class OriginOSAgent {
 
 		if (this.isCompletionGuardEnabled() && eventType === "tool_execution_end") {
 			const status = getToolEventStatus(event);
+			if (this.chatRecovery) recordRecoveryTool(this.chatRecovery, event, status);
+			// Never copy the validator's appended arguments into a judge or follow-up prompt.
+			const failure = this.chatRecovery && status.failed ? this.chatRecovery.failure : undefined;
+			const reason = this.chatRecovery ? failure?.reason : status.reason;
+			const toolName = failure?.toolName ?? event.toolName;
 			this.completionToolTrace.push(
-				`${event.toolName}: ${status.failed ? "failed" : "succeeded"}${status.reason ? ` (${status.reason.slice(0, 500)})` : ""}`,
+				`${toolName}: ${status.failed ? "failed" : "succeeded"}${reason ? ` (${reason.slice(0, 500)})` : ""}`,
 			);
 			if (this.completionToolTrace.length > 20) {
 				this.completionToolTrace.shift();
 			}
 			if (status.failed) {
 				this.lastToolFailure = {
-					toolName: event.toolName,
+					toolName,
 					toolCallId: event.toolCallId,
 					exitCode: status.exitCode,
-					reason: status.reason || "工具返回失败，但未提供具体原因。",
+					reason: reason || "工具返回失败，但未提供具体原因。",
 				};
 				this.successfulToolAfterFailure = false;
 			} else if (this.lastToolFailure) {
@@ -462,7 +468,7 @@ export class OriginOSAgent {
 			this.activeCompletionPolicy === "chat_guard" && eventType === "agent_end" &&
 			(this.isEmptyStopRecoveryEnabled()
 				? this.pendingCompletionCandidate?.text.trim() === ""
-				: this.isCompletionGuardEnabled() && (this.pendingPromiseStop || this.pendingCompletionCandidate))
+				: this.isCompletionGuardEnabled() && (this.chatRecovery || this.pendingPromiseStop || this.pendingCompletionCandidate))
 		) {
 			this.deferredAgentEndEvent = event;
 			return;
@@ -495,6 +501,7 @@ export class OriginOSAgent {
 			: 0;
 
 		const stopReason = (event.message as AssistantMessage).stopReason;
+		if (this.chatRecovery && stopReason === "aborted") this.chatRecovery.stopped = true;
 		const isGuardedTerminalResponse =
 			stopReason === "stop" ||
 			stopReason === "length";
@@ -553,6 +560,7 @@ export class OriginOSAgent {
 
 	private resetCompletionGuard(userRequest = ""): void {
 		this.pendingPromiseStop = false;
+		this.chatRecovery = null;
 		this.lastToolFailure = null;
 		this.successfulToolAfterFailure = false;
 		this.lastModelError = null;
@@ -582,6 +590,8 @@ export class OriginOSAgent {
 	private createCompletionCtx(): AgentCompletionContext {
 		const self = this;
 		return {
+			get chatRecovery() { return self.chatRecovery; },
+			set chatRecovery(value) { self.chatRecovery = value; },
 			get pendingCompletionCandidate() {
 				return self.pendingCompletionCandidate;
 			},
@@ -1298,6 +1308,7 @@ export class OriginOSAgent {
 		if (!this.agent) {
 			return;
 		}
+		if (this.chatRecovery) this.chatRecovery.stopped = true;
 		this.agent.abort();
 	}
 

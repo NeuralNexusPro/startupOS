@@ -82,6 +82,47 @@ describe('OriginOSAgent provider dispatch with real Pi', () => {
     agent.destroy();
   });
 
+  it('reports only the missing parameter when the real Pi loop stops the chat retry', async () => {
+    const write = vi.fn(async () => ({ content: [], details: {} }));
+    const agent = new OriginOSAgent({
+      ...config, emptyStopRecoveryEnabled: false,
+      tools: [tool, {
+        name: 'create_item', label: 'create', description: 'create item', execute: write,
+        parameters: { type: 'object', properties: { kind: { type: 'string' } }, required: ['kind'] },
+      }],
+    });
+    const events: string[] = [];
+    agent.subscribe(event => events.push(event.type));
+    send.mockReturnValueOnce(stream('toolUse', [call])).mockReturnValueOnce(stream('length'));
+    for (let i = 0; i < 3; i++) {
+      send.mockReturnValueOnce(stream('toolUse', [{
+        type: 'toolCall', name: 'create_item', id: 'invalid-' + i, arguments: { path: '/PRIVATE-ARG/file' },
+      }]));
+    }
+
+    await agent.prompt('PRIVATE-USER');
+
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(result).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+    expect(events.filter(type => type === 'agent_end')).toHaveLength(1);
+    expect(JSON.stringify(send.mock.calls[2]![1].messages)).toContain('all required arguments');
+    const history = agent['agent']!.state.messages;
+    const report = JSON.stringify(history.at(-1));
+    expect(report).toContain('create_item');
+    expect(report).toContain('缺少必填参数 kind');
+    expect(report).toContain('当前会话继续');
+    expect(report).not.toMatch(/Supervisor|Worker|看板|PRIVATE-|Received arguments|Internal/);
+    expect(JSON.stringify([vi.mocked(console.info).mock.calls, vi.mocked(console.error).mock.calls])).not.toContain('PRIVATE-');
+    expect(JSON.stringify(await agent.getSessionState())).toContain(original);
+
+    await agent.prompt('continue');
+    expect(send).toHaveBeenCalledTimes(6);
+    expect(events.filter(type => type === 'agent_end')).toHaveLength(2);
+    expect(JSON.stringify(agent['agent']!.state.messages.at(-1))).toContain('completed');
+    agent.destroy();
+  });
+
   it('prevents execution if a retry asks for an already successful operation under a new call ID', async () => {
     const agent = new OriginOSAgent(config);
     send.mockReturnValueOnce(stream('toolUse', [call]))

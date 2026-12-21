@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getToolEventStatus } from "../tool-event-status";
+import { getToolEventStatus, recordRecoveryTool, type ChatRecovery } from "../tool-event-status";
 
 describe("getToolEventStatus", () => {
 	it("treats a successful structured result as successful", () => {
@@ -101,5 +101,41 @@ describe("getToolEventStatus", () => {
 				content: [{ type: "text", text: "error examples in documentation" }],
 			},
 		})).toEqual({ failed: false });
+	});
+});
+
+describe("chat retry tool outcomes", () => {
+	it("keeps the cause of a terminated batch through cancelled siblings and parallel successes", () => {
+		const recovery: ChatRecovery = {};
+		recordRecoveryTool(recovery, {
+			toolName: "create_item",
+			result: { terminate: true, details: { runtimeTermination: { reason: "repeated_preparation_failure" } } },
+		}, {
+			failed: true,
+			reason: 'Validation failed for tool "create_item":\n  - kind: must have required properties kind, count\n\nReceived arguments:\n  - private: must have required properties private',
+		});
+		for (let i = 0; i < 25; i++) {
+			recordRecoveryTool(recovery, {
+				toolName: "skipped",
+				result: { terminate: true, details: { runtimeTermination: { reason: "batch_cancelled" } } },
+			}, { failed: true });
+		}
+		recordRecoveryTool(recovery, { toolName: "read", result: {} }, { failed: false });
+
+		expect(recovery.failure?.reason).toContain("缺少必填参数 kind、count");
+		expect(recovery.failure?.reason).not.toMatch(/private|skipped/);
+		expect(recovery.stopped).toBeFalsy();
+	});
+
+	it("uses a generic validation message for unsafe identifiers and clears a resolved failure", () => {
+		const recovery: ChatRecovery = {};
+		recordRecoveryTool(recovery, {
+			toolName: "/private/path",
+			result: { details: { runtimePreparationFailure: true } },
+		}, { failed: true, reason: "  - kind: must have required properties /private/value" });
+		expect(recovery.failure?.reason).toContain("参数校验失败");
+		expect(JSON.stringify(recovery)).not.toMatch(/private|kind/);
+		recordRecoveryTool(recovery, { toolName: "inspect", result: {} }, { failed: false });
+		expect(recovery.failure).toBeUndefined();
 	});
 });

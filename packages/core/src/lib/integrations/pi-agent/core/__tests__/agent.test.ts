@@ -245,16 +245,90 @@ describe("OriginOSAgent", () => {
 			const internalAgent = (agent as any).agent;
 			const receivedEvents: any[] = [];
 			agent.subscribe((event) => receivedEvents.push(event));
-			vi.spyOn(internalAgent, "prompt").mockImplementation(async () => {
-				emitAssistantStop(internalAgent, "", "length");
-			});
+			vi.spyOn(internalAgent, "prompt")
+				.mockImplementationOnce(async () => {
+					internalAgent.emit({
+						type: "tool_execution_end", toolName: "old_failure", isError: true,
+						result: { details: { runtimePreparationFailure: true } },
+					});
+					emitAssistantStop(internalAgent, "", "length");
+				})
+				.mockImplementationOnce(async () => emitAssistantStop(internalAgent, "", "length"));
 
 			await agent.prompt("一致");
 
 			const failure = receivedEvents.find((event) =>
 				event.type === "message_end" && event.message?.completionFailure
 			);
-			expect(failure?.message?.content?.[0]?.text).toContain("任务执行结果已保留，但 Supervisor 未能生成最终汇总");
+			expect(failure?.message?.content?.[0]?.text).toContain("模型连续两次未返回可展示的文本");
+			expect(JSON.stringify(failure)).not.toMatch(/Supervisor|Worker|看板|任务详情|old_failure/);
+			expect(internalAgent.prompt).toHaveBeenCalledTimes(2);
+			expect(receivedEvents.filter(event => event.type === "agent_end")).toHaveLength(1);
+		});
+
+		it.each(["question", "question with stop", "tool stop", "aborted", "cancelled batch", "abort before end"])(
+			"respects %s during the only chat retry",
+			async outcome => {
+				agent = new OriginOSAgent(basicConfig);
+				const runtime = agent["agent"]! as NonNullable<OriginOSAgent["agent"]> & { emit(event: object): void };
+				const events: string[] = [];
+				agent.subscribe(event => events.push(event.type));
+				const prompts = vi.spyOn(runtime, "prompt")
+					.mockImplementationOnce(async () => emitAssistantStop(runtime, "", "length"))
+					.mockImplementationOnce(async () => {
+						runtime.emit({
+							type: "tool_execution_end", toolName: "inspect", isError: true,
+							result: { details: { runtimePreparationFailure: true } },
+						});
+						if (outcome === "abort before end") {
+							agent.abort();
+							throw new Error("cancelled");
+						}
+						if (outcome === "aborted") {
+							runtime.emit({ type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted" } });
+						} else if (outcome.startsWith("question")) {
+							runtime.emit({ type: "tool_execution_end", toolName: "ask_user_question", isError: false });
+							if (outcome === "question with stop") return emitAssistantStop(runtime, "");
+						} else {
+							runtime.emit({
+								type: "tool_execution_end", toolName: "finish", isError: true,
+								result: { terminate: true, details: outcome === "cancelled batch"
+									? { runtimeTermination: { reason: "batch_cancelled" } } : {} },
+							});
+						}
+						runtime.emit({ type: "agent_end", messages: [] });
+					});
+
+				await agent.prompt("继续");
+
+				expect(prompts).toHaveBeenCalledTimes(2);
+				expect(events.filter(type => type === "agent_end")).toHaveLength(1);
+				expect(JSON.stringify(await agent.getSessionState())).not.toContain("completionFailure");
+				expect(piAi.completeSimple).not.toHaveBeenCalled();
+			},
+		);
+
+		it("keeps a valid retry answer and excludes raw validation details from the judge", async () => {
+			agent = new OriginOSAgent(basicConfig);
+			const runtime = agent["agent"]! as NonNullable<OriginOSAgent["agent"]> & { emit(event: object): void };
+			const events: string[] = [];
+			agent.subscribe(event => events.push(JSON.stringify(event)));
+			const prompts = vi.spyOn(runtime, "prompt")
+				.mockImplementationOnce(async () => emitAssistantStop(runtime, "", "length"))
+				.mockImplementationOnce(async () => {
+					runtime.emit({
+						type: "tool_execution_end", toolName: "inspect", isError: true,
+						result: { details: { runtimePreparationFailure: true }, content: [{ type: "text", text: "/PRIVATE-ARG" }] },
+					});
+					emitAssistantStop(runtime, "请提供所需类型。");
+				});
+
+			await agent.prompt("继续");
+
+			expect(prompts).toHaveBeenCalledTimes(2);
+			expect(events.join("")).toContain("请提供所需类型");
+			expect(events.join("")).not.toContain("completionFailure");
+			expect(JSON.stringify(vi.mocked(piAi.completeSimple).mock.calls)).not.toContain("PRIVATE-ARG");
 		});
 
 		it("runs semantic completion judging without recovery for an accepted response", async () => {
@@ -366,6 +440,21 @@ describe("OriginOSAgent", () => {
 			expect(recoveryMessage?.role).toBe("user");
 			expect(recoveryMessage?.content?.[0]?.text).not.toContain("Runtime Environment");
 			expect(recoveryMessage?.content?.[0]?.text).toContain("execute_command");
+		});
+
+		it("leaves empty length responses under Task Runtime control", async () => {
+			agent = new OriginOSAgent(basicConfig);
+			const runtime = agent["agent"]!;
+			const events: string[] = [];
+			agent.subscribe(event => events.push(event.type));
+			const prompts = vi.spyOn(runtime, "prompt")
+				.mockImplementationOnce(async () => emitAssistantStop(runtime, "", "length"));
+
+			await agent.prompt("正式任务", undefined, { completionPolicy: "task_runtime" });
+
+			expect(prompts).toHaveBeenCalledTimes(1);
+			expect(events.filter(type => type === "agent_end")).toHaveLength(1);
+			expect(piAi.completeSimple).not.toHaveBeenCalled();
 		});
 
 		it("uses only Task Runtime policy for task turns", async () => {

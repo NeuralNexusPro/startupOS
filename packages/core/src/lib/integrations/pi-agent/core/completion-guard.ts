@@ -149,6 +149,7 @@ function requiredActionFor(
 export function buildCompletionFailureReport(
 	failure: ToolFailureSummary | null,
 ): string {
+	if (failure?.stage === "chat-recovery") return failure.reason;
 	const lines = [
 		failure?.stage === "final-response"
 			? "任务执行结果已保留，但 Supervisor 未能生成最终汇总。"

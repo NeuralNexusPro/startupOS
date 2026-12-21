@@ -2,6 +2,7 @@
  * OriginOSAgent 的 completion 判定与恢复——语义 judge、empty-stop 恢复、guard 循环与失败报告的模块级实现。
  */
 
+import type { ChatRecovery } from "./tool-event-status";
 import type { Agent, AgentEvent, AgentMessage } from "@originos/pi-agent-adapter";
 import type { Model } from "@originos/pi-agent-adapter/ai";
 import * as piAi from "@originos/pi-agent-adapter/ai";
@@ -89,6 +90,7 @@ type PendingCompletionCandidate = {
  * 方法回调由主类以箭头闭包注入，保持 this 语义不变。
  */
 export interface AgentCompletionContext {
+	chatRecovery: ChatRecovery | null;
 	get pendingCompletionCandidate(): PendingCompletionCandidate;
 	set pendingCompletionCandidate(value: PendingCompletionCandidate);
 	get pendingPromiseStop(): boolean;
@@ -115,6 +117,22 @@ export interface AgentCompletionContext {
 	judgePendingCompletion: () => Promise<void>;
 }
 
+function releaseAgentEnd(ctx: AgentCompletionContext): void {
+	const end = ctx.deferredAgentEndEvent;
+	ctx.deferredAgentEndEvent = null;
+	if (end) ctx.emitUiEvent(end);
+}
+
+function acceptCompletion(ctx: AgentCompletionContext, candidate: NonNullable<PendingCompletionCandidate>): void {
+	ctx.pendingPromiseStop = false;
+	ctx.eventEmitter.emit({
+		type: "completion_accepted",
+		message: candidate.message,
+		content: candidate.text,
+	} as unknown as AgentEvent);
+	releaseAgentEnd(ctx);
+}
+
 export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Promise<void> {
 	const candidate = ctx.pendingCompletionCandidate;
 	if (!candidate || !ctx.agent) {
@@ -122,12 +140,7 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 	}
 	ctx.pendingCompletionCandidate = null;
 	if (hasPendingUserQuestion(ctx.completionToolTrace, candidate.text)) {
-		ctx.pendingPromiseStop = false;
-		if (ctx.deferredAgentEndEvent) {
-			ctx.emitUiEvent(ctx.deferredAgentEndEvent);
-			ctx.deferredAgentEndEvent = null;
-		}
-		console.info('[LLM CompletionGuard] waiting for user answer; automatic recovery suspended');
+		acceptCompletion(ctx, candidate);
 		return;
 	}
 
@@ -146,22 +159,6 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 		console.warn(
 			`[LLM CompletionGuard] repeated completed assistant response — textHash=${hashText(candidate.text)}`,
 		);
-		return;
-	}
-
-	const lastToolTrace = ctx.completionToolTrace[ctx.completionToolTrace.length - 1];
-	if (lastToolTrace?.startsWith("ask_user_question: succeeded")) {
-		ctx.pendingPromiseStop = false;
-		ctx.eventEmitter.emit({
-			type: "completion_accepted",
-			message: candidate.message,
-			content: candidate.text,
-		} as unknown as AgentEvent);
-		if (ctx.deferredAgentEndEvent) {
-			const deferred = ctx.deferredAgentEndEvent;
-			ctx.deferredAgentEndEvent = null;
-			ctx.emitUiEvent(deferred);
-		}
 		return;
 	}
 
@@ -312,17 +309,7 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 		return;
 	}
 
-	ctx.eventEmitter.emit({
-		type: "completion_accepted",
-		message: candidate.message,
-		content: candidate.text,
-	} as unknown as AgentEvent);
-
-	if (ctx.deferredAgentEndEvent) {
-		const deferred = ctx.deferredAgentEndEvent;
-		ctx.deferredAgentEndEvent = null;
-		ctx.emitUiEvent(deferred);
-	}
+	acceptCompletion(ctx, candidate);
 }
 
 export async function runWithEmptyStopRecovery(
@@ -395,15 +382,6 @@ export async function runWithCompletionGuard(
 		return;
 	}
 
-	// ask_user_question already handed control to the UI. A model that stops
-	// without additional text is still waiting for the user's answer; do not
-	// inject an internal recovery prompt before accepting that stop.
-	const lastToolTrace = ctx.completionToolTrace[ctx.completionToolTrace.length - 1];
-	if (lastToolTrace?.startsWith("ask_user_question: succeeded")) {
-		await ctx.judgePendingCompletion();
-		return;
-	}
-
 	const emptyCandidate = ctx.pendingCompletionCandidate;
 	if (hasPendingUserQuestion(ctx.completionToolTrace, emptyCandidate?.text ?? '')) {
 		await ctx.judgePendingCompletion();
@@ -411,48 +389,63 @@ export async function runWithCompletionGuard(
 	}
 	if (emptyCandidate && emptyCandidate.text.trim().length === 0) {
 		ctx.pendingCompletionCandidate = null;
-		ctx.deferredAgentEndEvent = null;
+		// Keep the first deferred end as a fallback if the retry is cancelled before Pi emits one.
 		ctx.hiddenMessages.add(emptyCandidate.message);
 		const recoveryMessage: SyntheticUserMessage = {
 			role: "user",
-			content: [{ type: "text", text: buildEmptyStopRecoveryMessage(1) }],
+			content: [{
+				type: "text",
+				text: [
+					buildEmptyStopRecoveryMessage(1),
+					"If another tool is necessary, check its schema and supply all required arguments.",
+					"Never guess values or repeat an invalid call. If information is missing, name the missing fields and ask the user.",
+				].join(" "),
+			}],
 		};
 		ctx.hiddenMessages.add(recoveryMessage);
 		logInfo(
 			`[LLM EmptyResponseRecovery] retrying empty terminal response — stopReason=${emptyCandidate.stopReason ?? "unknown"}, attempt=1/1`,
 		);
+		const recovery: ChatRecovery = {};
+		ctx.chatRecovery = recovery;
 		try {
 			await ctx.agent.prompt(recoveryMessage as unknown as AgentMessage);
 			ctx.throwIfModelStreamFailed();
 		} catch (error) {
-			ctx.lastToolFailure = {
-				toolName: "empty-response-recovery",
-				reason: error instanceof Error ? error.message : String(error),
-			};
-			ctx.emitCompletionFailureReport();
-			return;
+			if (error instanceof Error && error.name === "AbortError") {
+				recovery.stopped = true;
+			} else {
+				recovery.failure = {
+					toolName: "模型回复",
+					reason: "重试时未能获取模型回复。已保留会话，请稍后继续。",
+				};
+			}
+		} finally {
+			ctx.chatRecovery = null;
 		}
 
-		const recoveryCandidate = ctx.pendingCompletionCandidate as
-			| Exclude<AgentCompletionContext["pendingCompletionCandidate"], null>
-			| null;
-		if (!recoveryCandidate || recoveryCandidate.text.trim().length === 0) {
-			const stopReasons = [emptyCandidate.stopReason, recoveryCandidate?.stopReason]
-				.filter((value): value is string => Boolean(value));
-			const lastToolResult = [...ctx.completionToolTrace].reverse().find((entry) => entry.includes("succeeded"));
-			if (recoveryCandidate) {
-				ctx.hiddenMessages.add(recoveryCandidate.message);
-			}
+		const candidate = ctx.pendingCompletionCandidate as PendingCompletionCandidate;
+		if (recovery.question || hasPendingUserQuestion(ctx.completionToolTrace, candidate?.text ?? "")) {
+			ctx.pendingCompletionCandidate = null;
+			if (candidate) acceptCompletion(ctx, candidate);
+			else releaseAgentEnd(ctx);
+			return;
+		}
+		if (recovery.stopped || (!candidate && !recovery.failure)) {
+			ctx.pendingCompletionCandidate = null;
+			releaseAgentEnd(ctx);
+			return;
+		}
+		if (!candidate?.text.trim()) {
+			if (candidate) ctx.hiddenMessages.add(candidate.message);
 			ctx.pendingCompletionCandidate = null;
 			ctx.deferredAgentEndEvent = null;
 			ctx.lastToolFailure = {
-				toolName: "模型最终回复",
-				stage: "final-response",
-				stopReason: stopReasons.join(" → ") || "unknown",
-				attempts: 2,
-				...(lastToolResult ? { lastToolResult } : {}),
-				workMayHaveCompleted: ctx.completionToolTrace.some((entry) => entry.includes("succeeded")),
-				reason: "模型在正常执行工具后，连续两次结束时都没有返回可展示的文本。",
+				stage: "chat-recovery",
+				...(recovery.failure ?? {
+					toolName: "模型回复",
+					reason: "模型连续两次未返回可展示的文本。已有工具结果已保留，请在当前会话继续。",
+				}),
 			};
 			ctx.emitCompletionFailureReport();
 			return;
