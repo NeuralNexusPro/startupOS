@@ -367,7 +367,7 @@ export async function runWithEmptyStopRecovery(
 				stopReason: stopReasons.join(" → ") || "unknown",
 				attempts: 2,
 				reason: stopReasons.includes("length")
-					? "模型连续两次耗尽输出额度，隐藏思考占满了本轮输出，未生成可展示正文。"
+					? "模型连续两次未返回可展示正文，已保留当前任务，可继续重试。"
 					: "模型连续两次结束时都没有返回可展示正文。",
 			};
 			ctx.emitCompletionFailureReport();
@@ -542,6 +542,6 @@ export function emitCompletionFailureReport(ctx: AgentCompletionContext): void {
 		ctx.eventEmitter.emit(event);
 	});
 	console.error(
-		`[LLM EmptyStopRecovery] retry exhausted — tool=${ctx.lastToolFailure?.toolName ?? "unknown"}, exitCode=${ctx.lastToolFailure?.exitCode ?? "unknown"}, reason=${ctx.lastToolFailure?.reason ?? "empty terminal response"}`,
+		`[LLM EmptyStopRecovery] retry exhausted — tool=${ctx.lastToolFailure?.toolName ?? "unknown"}, exitCode=${ctx.lastToolFailure?.exitCode ?? "unknown"}`,
 	);
 }

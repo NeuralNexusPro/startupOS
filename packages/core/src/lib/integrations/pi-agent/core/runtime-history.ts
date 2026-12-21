@@ -101,6 +101,9 @@ export function mapPersistedMessagesForRuntime(
       content: `[${label} from restored history]\n${message.content}`,
       timestamp: message.timestamp,
       runtimeRestoredToolResult: true,
+      ...(typeof message.toolName === 'string' ? { toolName: message.toolName } : {}),
+      ...(typeof message.toolCallId === 'string' ? { toolCallId: message.toolCallId } : {}),
+      ...(message.id ? { restoredMessageId: message.id } : {}),
       ...(termination ? { runtimeTermination: termination } : {}),
     };
     return [restoredToolMessage];

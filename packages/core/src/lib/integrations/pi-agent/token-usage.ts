@@ -105,14 +105,25 @@ export function summarizeSessionTokenUsage(
   return summary;
 }
 
-/** Shared context-budget estimate; deliberately approximate and tokenizer-free. */
+/** Approximate UTF-8 bytes / 3. Avoid treating base64 transport as image tokens. */
 export function estimateTokens(value: unknown): number {
-  if (typeof value === 'string') return Math.ceil(value.length / 3);
+  if (typeof value === 'string') {
+    const bytes = typeof Buffer === 'undefined'
+      ? new TextEncoder().encode(value).byteLength
+      : Buffer.byteLength(value);
+    return Math.ceil(bytes / 3);
+  }
   if (!Array.isArray(value)) return 0;
-  return value.reduce((total, item) => {
-    if (!item || typeof item !== 'object' || !('text' in item)) return total;
-    const text = (item as { text?: unknown }).text;
-    return total + (typeof text === 'string' ? Math.ceil(text.length / 3) : 0);
+  return value.reduce<number>((total, item: unknown) => {
+    if (!item || typeof item !== 'object') return total;
+    const block = item as Record<string, unknown>;
+    // Dimensions are not part of Pi's ImageContent. Budget a high-detail tile set per image.
+    if (block['type'] === 'image') return total + 1_600;
+    if (typeof block['text'] === 'string') {
+      return total + estimateTokens(block['text']) + estimateTokens(block['textSignature']);
+    }
+    // Include tool call IDs, names, JSON arguments and signed thinking blocks.
+    return total + estimateTokens(JSON.stringify(item));
   }, 0);
 }
 

@@ -1,10 +1,10 @@
 # Story OS.23: 令牌预算感知的会话上下文压缩与可观测性
 
 **Epic:** OS — Phase 0 OS 交互基础
-**状态:** Planning
+**状态:** In Progress
 **优先级:** Critical
 **Owner:** Agent Runtime
-**创建 / 更新:** 2026-11-29
+**创建 / 更新:** 2026-11-29 / 2026-12-21
 
 ## 用户故事
 

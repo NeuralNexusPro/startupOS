@@ -19,7 +19,6 @@ import type { OriginOSAgentConfig, OriginOSAgentState } from "../../types";
 import type { ProjectContext } from "../../system/config";
 import { removeLoopDetector } from "../../tools/loop-detector";
 import { createWorkingSummaryMessage } from "../../runtime-working-summary";
-import { compressRecentTrace } from "../../recent-trace-compression";
 
 // ============================================================================
 // Test Data
@@ -867,7 +866,7 @@ describe("OriginOSAgent", () => {
 			expect(output).toContain("tool_end — execute_command (ERROR)");
 			expect(output).toContain("callId=call-1");
 			expect(output).toContain("exitCode=1");
-			expect(output).toContain("PowerShell parser error");
+			expect(output).not.toContain("PowerShell parser error");
 		});
 
 		it("logs large tool results as a bounded summary", () => {
@@ -901,6 +900,7 @@ describe("OriginOSAgent", () => {
 			expect(output).toContain("truncated=true");
 			expect(output.length).toBeLessThan(2_000);
 			expect(output).not.toContain("-end");
+			expect(output).not.toContain("start-");
 		});
 
 		it("does not log credential values or prefixes", async () => {
@@ -984,7 +984,7 @@ describe("OriginOSAgent", () => {
 			).resolves.not.toThrow();
 		});
 
-		it("should compress long histories while preserving recent execution trace before prompt", async () => {
+		it("keeps ordinary long histories unchanged before prompt", async () => {
 			const internalAgent = (agent as any).agent;
 			const longHistory = Array.from({ length: 17 }, (_, index) => ({
 				role: "user",
@@ -1012,21 +1012,13 @@ describe("OriginOSAgent", () => {
 
 			await agent.prompt("continue");
 
-			const compressedMessages = internalAgent.state.messages;
-			expect(compressedMessages.length).toBeLessThan(longHistory.length);
-			expect(compressedMessages.some((message: any) => JSON.stringify(message.content).includes("user-16"))).toBe(true);
-			expect(compressedMessages.some((message: any) => JSON.stringify(message.content).includes("plan-before-tool"))).toBe(true);
-			expect(compressedMessages.some((message: any) => JSON.stringify(message.content).includes("read_file"))).toBe(true);
-			expect(compressedMessages.some((message: any) => JSON.stringify(message.content).includes("Memory contents"))).toBe(true);
-			expect(compressedMessages.some((message: any) => JSON.stringify(message.content).includes("do not repeat"))).toBe(true);
-			const workingSummary = compressedMessages.find((message: any) =>
-				JSON.stringify(message.content).includes("[Working Summary]")
-			);
-			expect(workingSummary).toBeDefined();
-			expect(workingSummary?.role).toBe("system");
+			expect(internalAgent.state.messages).toEqual(longHistory);
+			const projected = await internalAgent.transformContext(longHistory);
+			expect(projected.slice(1)).toEqual(longHistory);
+			expect(agent.getContextBudgetDiagnostic()?.reason).toBe("within_budget");
 		});
 
-		it("compresses context for internal tool-loop model requests and persists the trimmed trace", async () => {
+		it("drops orphan results from an internal request without touching the transcript", async () => {
 			const internalAgent = (agent as any).agent;
 			const messages = [
 				{
@@ -1039,25 +1031,26 @@ describe("OriginOSAgent", () => {
 				})),
 			];
 
+			internalAgent.state.messages = messages;
 			const transformed = await internalAgent.transformContext(messages);
-			const expectedPersistedHistory = compressRecentTrace(messages).messages;
 
 			expect(transformed.length).toBeLessThan(messages.length);
 			expect(transformed.some((message: any) =>
 				JSON.stringify(message.content).includes("完成市场调研并输出结论"),
 			)).toBe(true);
 			expect(transformed[0]?.content?.[0]?.text).toContain("originos_session_context");
-			expect(internalAgent.state.messages).toEqual(expectedPersistedHistory);
+			expect(internalAgent.state.messages).toEqual(messages);
 		});
 
 		it("keeps the execution contract intact across a long task working chain", async () => {
 			const internalAgent = (agent as any).agent;
 			const objective = "完成供应商准入风险分析并输出可验证的结论";
-			let history: any[] = [{
+			const history: any[] = [{
 				role: "user",
 				content: [{ type: "text", text: objective }],
 			}];
 
+			internalAgent.state.messages = history;
 			for (let step = 1; step <= 16; step += 1) {
 				const callId = `long-chain-${step}`;
 				history.push({
@@ -1078,10 +1071,7 @@ describe("OriginOSAgent", () => {
 				});
 
 				const modelContext = await internalAgent.transformContext(history);
-				const expectedHistory = compressRecentTrace(history).messages as any[];
-				const persistedHistory = internalAgent.state.messages.length > 0
-					? internalAgent.state.messages as any[]
-					: history;
+				const persistedHistory = internalAgent.state.messages;
 				const serializedContext = JSON.stringify(modelContext);
 				const serializedHistory = JSON.stringify(persistedHistory);
 
@@ -1089,21 +1079,24 @@ describe("OriginOSAgent", () => {
 				expect(serializedContext).toContain("originos_session_context");
 				expect(serializedHistory).toContain(objective);
 				expect(serializedHistory).not.toContain("originos_session_context");
-				expect(persistedHistory).toEqual(expectedHistory);
+				expect(persistedHistory).toBe(history);
+				expect(serializedHistory).not.toContain("[Working Summary]");
+				expect(serializedContext).toContain(`evidence-${step}`);
 
-				const toolCallIds = new Set(persistedHistory.flatMap((message) =>
+				const toolCallIds = new Set(modelContext.flatMap((message) =>
 					(message.content ?? [])
 						.filter((block: any) => block.type === "toolCall")
 						.map((block: any) => block.id),
 				));
-				for (const message of persistedHistory.filter((entry) => entry.role === "toolResult")) {
+				for (const message of modelContext.filter((entry) => entry.role === "toolResult")) {
 					expect(toolCallIds.has(message.toolCallId)).toBe(true);
 				}
 
-				history = persistedHistory;
 			}
 
-			expect(history.length).toBeLessThanOrEqual(18);
+			expect(history.length).toBe(33);
+			expect(agent.getContextBudgetDiagnostic()?.retainedTokens).toBeLessThan(96_000);
+			expect(agent.getContextBudgetDiagnostic()?.oversizedToolResults).toBeGreaterThan(0);
 		});
 	});
 
@@ -1155,7 +1148,7 @@ describe("OriginOSAgent", () => {
 			}).not.toThrow();
 		});
 
-		it("should inject a loop warning into message history after repeated identical tool calls", () => {
+		it("injects a loop warning only into the request after repeated identical tool calls", async () => {
 			const internalAgent = (agent as any).agent;
 			expect(internalAgent).toBeDefined();
 			internalAgent.state.messages = [
@@ -1177,14 +1170,13 @@ describe("OriginOSAgent", () => {
 				});
 			}
 
-			expect(internalAgent.state.messages).toHaveLength(3);
-			const appendedMessage = internalAgent.state.messages[2];
-			expect(appendedMessage?.role).toBe("system");
-			expect(appendedMessage?.content?.[0]?.type).toBe("text");
-			expect(appendedMessage?.content?.[0]?.text).toContain("可能陷入循环");
-			expect(appendedMessage?.content?.[0]?.text).toContain("[Working Summary]");
-			expect(appendedMessage?.content?.[0]?.text).toContain("最近失败原因");
-			expect(appendedMessage?.content?.[0]?.text).toContain("禁止重复动作");
+			const projected = await internalAgent.transformContext(internalAgent.state.messages);
+			expect(internalAgent.state.messages).toHaveLength(2);
+			expect(JSON.stringify(internalAgent.state.messages)).not.toContain("[Working Summary]");
+			expect(JSON.stringify(projected)).toContain("可能陷入循环");
+			expect(JSON.stringify(projected)).toContain("[Working Summary]");
+			expect(JSON.stringify(projected)).toContain("最近失败原因");
+			expect(JSON.stringify(projected)).toContain("不要重复");
 		});
 	});
 

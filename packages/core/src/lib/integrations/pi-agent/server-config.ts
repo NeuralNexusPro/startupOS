@@ -61,6 +61,19 @@ function resolveModelInput(provider: string, modelId: string): RuntimeLLMInputMo
 	return normalizeRuntimeLLMInputModalities(registered?.input) ?? ["text", "image"];
 }
 
+// 只对智谱官方来源应用模型窗口。同名代理可能有更小的上限，单次输出仍由 maxTokens 控制。
+function resolveContextWindow(modelId: string, baseUrl?: string, fallback = 128_000): number {
+	if (!baseUrl || modelId.trim().toLowerCase() !== "glm-5.3-flash") return fallback;
+	try {
+		const { protocol, host } = new URL(baseUrl);
+		return protocol === "https:" && (host === "open.bigmodel.cn" || host === "api.z.ai")
+			? 1_000_000
+			: fallback;
+	} catch {
+		return fallback;
+	}
+}
+
 /**
  * 创建 Anthropic 模型配置
  * 仅在服务端使用
@@ -74,6 +87,7 @@ export function createAnthropicModel(
 	const apiKey = options?.apiKey || getAnthropicApiKey();
 	const credentialSource = options?.credentialSource || (options?.apiKey ? "runtime.options.apiKey" : getAnthropicApiKeySource());
 	const baseModel = findRegisteredModel("anthropic", actualModelId) as Model<"anthropic-messages"> | undefined;
+	const contextWindow = resolveContextWindow(actualModelId, baseUrl, baseModel?.contextWindow);
 
 	// 如果模型不在注册表中（自定义模型名如 GLM），创建自定义模型配置
 	if (!baseModel) {
@@ -89,14 +103,14 @@ export function createAnthropicModel(
 			reasoning: false,
 			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
+			contextWindow,
 			maxTokens: 16384,
 		} as Model<"anthropic-messages">;
 		return applyAnthropicCredentialMetadata(customModel, apiKey, credentialSource);
 	}
 
 	if (baseUrl || apiKey) {
-		const model = { ...baseModel, ...(baseUrl && { baseUrl }), ...(apiKey && { apiKey }), authToken: null } as Model<"anthropic-messages">;
+		const model = { ...baseModel, contextWindow, ...(baseUrl && { baseUrl }), ...(apiKey && { apiKey }), authToken: null } as Model<"anthropic-messages">;
 		return applyAnthropicCredentialMetadata(model, apiKey, credentialSource);
 	}
 
@@ -187,7 +201,7 @@ export function createOpenAICompatibleModel(
 			cacheRead: 0,
 			cacheWrite: 0,
 		},
-		contextWindow: 128000,
+		contextWindow: resolveContextWindow(actualModelId, baseUrl),
 		maxTokens: 16384,
 		...(apiKey && { apiKey }),
 		compat: {

@@ -3,6 +3,7 @@ import { CHAT_IMAGE_LIMITS, ChatImageError, assertChatVision, getChatModelCapabi
  * OriginOSAgent 主类——状态字段、initialize、事件路由与执行编排，completion 逻辑薄委托至 agent-completion.ts。
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type {
 	AgentEvent,
 	AgentMessage,
@@ -10,7 +11,7 @@ import type {
 	StreamFn,
 } from "@originos/pi-agent-adapter";
 import { Agent } from "@originos/pi-agent-adapter";
-import type { AssistantMessage, Message, Model } from "@originos/pi-agent-adapter/ai";
+import type { AssistantMessage, Model } from "@originos/pi-agent-adapter/ai";
 import * as piAi from "@originos/pi-agent-adapter/ai";
 import type {
 	OriginOSAgentConfig,
@@ -23,16 +24,24 @@ import type {
 import type { HealthMonitor, AgentHealthStatus } from "../health";
 import { createHealthMonitor } from "../health";
 import { sanitizeBaseUrlForLogging } from "../server-config";
-import { compressRecentTrace } from "../recent-trace-compression";
+import {
+	CONTEXT_TOO_LARGE,
+	ContextBudgetError,
+	groupHistory,
+	isHumanRequest,
+	isProviderContextError,
+	projectContext,
+	type ContextBudgetDiagnostic,
+	type ContextRetry,
+} from "../context-budget";
 import { getLoopDetector, removeLoopDetector } from "../tools/loop-detector";
 import { findSuitableShell } from "../tools/bash-tools";
-import { createWorkingSummaryMessage } from "../runtime-working-summary";
 import { getVisibleStreamDelta } from "../stream-dedupe";
 import {
 	appendRuntimeEnvironmentPrompt,
 	getRuntimeEnvironment,
 } from "../system/runtime-environment";
-import { createAgentPromptBoundary, injectSessionContext } from "../prompt-boundary";
+import { createAgentPromptBoundary } from "../prompt-boundary";
 import type { ToolFailureSummary } from "./completion-guard";
 import { getToolEventStatus } from "./tool-event-status";
 import {
@@ -40,10 +49,7 @@ import {
 	toRestorableRuntimeModel,
 	type PersistedRuntimeMessage,
 } from "./runtime-history";
-import {
-	estimateAgentContextTokens,
-	estimateTokens,
-} from "../token-usage";
+import { estimateAgentContextTokens } from "../token-usage";
 import type { AgentContextTokenEstimate } from "../../../../types/agent";
 import {
 	EventEmitter,
@@ -52,7 +58,6 @@ import {
 	hashText,
 	logInfo,
 	normalizeStreamProvider,
-	previewText,
 	previewToolResult,
 	redactErrorForLogging,
 } from "./agent-internals";
@@ -61,7 +66,6 @@ import {
 	runJudgePendingCompletion,
 	runWithCompletionGuard,
 	runWithEmptyStopRecovery,
-	type SyntheticSystemMessage,
 	type SyntheticUserMessage,
 } from "./agent-completion";
 import type { AgentCompletionContext } from "./agent-completion";
@@ -138,6 +142,11 @@ export class OriginOSAgent {
 		timestamp?: number;
 		value: Promise<string>;
 	};
+	private contextBudgetDiagnostic?: ContextBudgetDiagnostic;
+	private contextRetry?: ContextRetry;
+	private turnHistoryStart = 0;
+	private completedBeforeRetry: Array<{ name: string; arguments: unknown }> = [];
+	private loopWarning?: string;
 	private contextTokenEstimate: AgentContextTokenEstimate = estimateAgentContextTokens({});
 
 	private isEmptyStopRecoveryEnabled(): boolean {
@@ -195,85 +204,6 @@ export class OriginOSAgent {
 		// 设置初始化状态到健康监控器
 		this.healthMonitor.setStatus(AgentStatus.INITIALIZING);
 		this.setSessionContext(this.config.sessionContext ?? "");
-
-		// 转换自定义消息类型到 LLM 消息格式
-		// 包含 token 预算管理：超出 contextWindow 时截断旧消息
-		const convertToLlm = (messages: AgentMessage[]): Message[] => {
-			// 过滤有效消息
-			const validMessages = messages.filter((m) => {
-				const role: string = m.role;
-				return role === "user" || role === "assistant" || role === "toolResult";
-			}) as Message[];
-
-			// Token 预算管理
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			const modelAny = this.config?.model as any;
-			const contextWindow: number = modelAny?.contextWindow ?? 128000;
-			const maxOutputTokens: number = modelAny?.maxTokens ?? 16384;
-			const tokenBudget = contextWindow - maxOutputTokens - 4000; // 预留 system prompt + buffer
-
-			// 单条消息最大 token 限制（防止一条超大消息撑爆上下文）
-			const maxSingleMessageTokens = Math.floor(tokenBudget * 0.4); // 单条最多占 40% 预算
-
-			// 截断单条超大消息
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			const truncateMessage = (msg: any): any => {
-				const tokens = estimateTokens(msg.content);
-				if (tokens <= maxSingleMessageTokens) return msg;
-
-				// 截断内容
-				if (typeof msg.content === 'string') {
-					const maxChars = maxSingleMessageTokens * 3;
-					const truncated = msg.content.slice(0, maxChars) + '\n\n[内容已截断，超出 token 限制]';
-					return { ...msg, content: truncated };
-				}
-				if (Array.isArray(msg.content)) {
-					let charCount = 0;
-					const maxChars = maxSingleMessageTokens * 3;
-					const truncated: unknown[] = [];
-					for (const c of msg.content) {
-						if (c && typeof c === 'object' && 'text' in c) {
-							const text = (c as { text: string }).text;
-							if (charCount + text.length > maxChars) {
-								truncated.push({ ...c, text: text.slice(0, maxChars - charCount) + '\n\n[内容已截断]' });
-								break;
-							}
-							charCount += text.length;
-						}
-						truncated.push(c);
-					}
-					return { ...msg, content: truncated };
-				}
-				return msg;
-			};
-
-			const sessionMessage = validMessages[0]?.role === "user" &&
-				getMessageText(validMessages[0]).startsWith('<originos_session_context readonly="true">')
-				? validMessages.shift()
-				: undefined;
-
-			// 从后往前保留消息，直到超出预算；会话上下文始终保留。
-			let totalTokens = sessionMessage ? estimateTokens(sessionMessage.content) : 0;
-			const keptMessages: Message[] = [];
-			for (let i = validMessages.length - 1; i >= 0; i--) {
-				const rawMsg = validMessages[i];
-				if (!rawMsg) continue;
-				const msg = truncateMessage(rawMsg) as Message; // 截断单条超大消息
-				const tokens = estimateTokens(msg.content);
-				if (totalTokens + tokens > tokenBudget && keptMessages.length >= 2) {
-					break; // 至少保留最近 2 条消息
-				}
-				keptMessages.unshift(msg);
-				totalTokens += tokens;
-			}
-
-			// 日志记录 token 使用情况
-			if (validMessages.length !== keptMessages.length) {
-				logInfo(`[Agent] Context truncated: ${validMessages.length} → ${keptMessages.length} messages, ~${totalTokens}/${tokenBudget} tokens`);
-			}
-
-			return sessionMessage ? [truncateMessage(sessionMessage) as Message, ...keptMessages] : keptMessages;
-		};
 
 		const getRuntimeModel = (): Model<any> => {
 			const currentModel = (this.agent?.state as { model?: Model<any> } | undefined)?.model;
@@ -366,75 +296,37 @@ export class OriginOSAgent {
 				tools: this.config.tools ?? [],
 				messages: [],
 			},
-			convertToLlm,
-			transformContext: async (messages) => {
-				// pi-agent 在一次 prompt 内部自行推进工具回合。仅在 OriginOSAgent.prompt()
-				// 的入口压缩历史，会让长工具链绕过压缩并持续扩大下游模型上下文。
-				// transformContext 会在每一次模型请求前运行，因此这里同时更新持久 state
-				// 和本次请求上下文，避免下一次外部 prompt 又恢复已裁剪的旧 trace。
-				const historyBeforeCompression = messages.length;
-				const compression = compressRecentTrace(messages);
-				const history = compression.messages as AgentMessage[];
-				if (compression.compressed) {
-					this.agent!.state.messages = history;
-					logInfo(
-						`[LLM] >>> Compressed internal trace: ${historyBeforeCompression} → ${history.length} | preservedTrace=${compression.preservedTraceCount}`,
-					);
+			// Pi calls transformContext before every request, including tool continuations.
+			// Its default convertToLlm only filters non-provider roles. Never trim the projected tail.
+			beforeToolCall: async ({ toolCall }) => {
+				if (this.completedBeforeRetry.some(done => done.name === toolCall.name
+					&& isDeepStrictEqual(done.arguments, toolCall.arguments))) {
+					return { block: true, reason: "本轮已成功执行相同操作。请使用已有回执继续，勿重复调用。" };
 				}
-
-				const withSessionContext = injectSessionContext(history, this.sessionContext);
-				const updateEstimate = (turnRecall = '') => {
-					this.contextTokenEstimate = estimateAgentContextTokens({
-						stableSystem: this.agent?.state.systemPrompt ?? this.config?.systemPrompt,
-						sessionContext: this.sessionContext,
-						turnRecall,
-						history,
-					});
-				};
-				updateEstimate();
-				const lastUserIndex = history.map((message) => message.role).lastIndexOf('user');
-				const lastUserMessage = history[lastUserIndex];
-				const query = getMessageText(lastUserMessage);
-				if (!query || !lastUserMessage || !this.turnContextProvider) return withSessionContext;
+				return undefined;
+			},
+			transformContext: async (history) => {
+				// Recovery instructions from prior turns must not influence the next user request.
+				const messages = history.filter((message, index) =>
+					index >= this.turnHistoryStart || message.role !== "user" || !this.hiddenMessages.has(message)
+					|| getMessageText(message).startsWith("[Internal Task Runtime]"));
+				const turnRecall = await this.prefetchTurnContext(messages);
+				const state = this.agent!.state;
 				try {
-					const timestamp = typeof lastUserMessage.timestamp === 'number'
-						? lastUserMessage.timestamp
-						: undefined;
-					const cached = this.turnContextCache;
-					const sameTurn = cached?.message === lastUserMessage || (
-						timestamp !== undefined &&
-						cached?.index === lastUserIndex &&
-						cached?.timestamp === timestamp
-					);
-					if (!sameTurn) {
-						this.turnContextCache = {
-							message: lastUserMessage,
-							index: lastUserIndex,
-							timestamp,
-							value: this.turnContextProvider(query),
-						};
-					}
-					const recalledContext = await this.turnContextCache!.value;
-					if (!recalledContext.trim()) return withSessionContext;
-					updateEstimate(recalledContext);
-					const insertionIndex = withSessionContext.map((message) => message.role).lastIndexOf('user');
-					const recalledMessage: AgentMessage = {
-						role: 'user',
-						content: [{ type: 'text', text: recalledContext }],
-						timestamp: 0,
-					};
-					if (insertionIndex < 0) return [...withSessionContext, recalledMessage];
-					return [
-						...withSessionContext.slice(0, insertionIndex),
-						recalledMessage,
-						...withSessionContext.slice(insertionIndex),
-					];
-				} catch (error) {
-					console.warn('[OriginOSAgent] Turn context prefetch failed', {
-						sessionId: this.sessionId,
-						errorCategory: error instanceof Error ? error.name : 'UnknownError',
+					const projection = projectContext({
+						messages, model: state.model, stableSystem: state.systemPrompt,
+						sessionContext: this.sessionContext, tools: state.tools, turnRecall,
+						loopWarning: this.loopWarning, retry: this.contextRetry,
 					});
-					return withSessionContext;
+					this.recordBudget(projection.diagnostic);
+					this.contextTokenEstimate = estimateAgentContextTokens({
+						stableSystem: state.systemPrompt, sessionContext: this.sessionContext,
+						turnRecall, history: messages,
+					});
+					return projection.messages;
+				} catch (error) {
+					if (error instanceof ContextBudgetError) this.recordBudget(error.diagnostic);
+					throw error;
 				}
 			},
 			// 提供 getApiKey 回调，确保 API key 可用于所有 provider
@@ -459,8 +351,91 @@ export class OriginOSAgent {
 		this.healthMonitor.markAsRunning();
 	}
 
+	private async prefetchTurnContext(messages: AgentMessage[]): Promise<string> {
+		if (!this.turnContextProvider) return "";
+		const index = messages.map(isHumanRequest).lastIndexOf(true);
+		const message = messages[index];
+		const query = getMessageText(message);
+		if (!query || !message) return "";
+		try {
+			const { timestamp } = message;
+			const cached = this.turnContextCache;
+			if (!cached || (cached.message !== message &&
+				(timestamp === undefined || cached.index !== index || cached.timestamp !== timestamp))) {
+				this.turnContextCache = { message, index, timestamp, value: this.turnContextProvider(query) };
+			}
+			return await this.turnContextCache!.value;
+		} catch (error) {
+			console.warn("[OriginOSAgent] Turn context prefetch failed", {
+				sessionId: this.sessionId,
+				errorCategory: error instanceof Error ? error.name : "UnknownError",
+			});
+			return "";
+		}
+	}
+
+	private recordBudget(diagnostic: ContextBudgetDiagnostic): void {
+		this.contextBudgetDiagnostic = diagnostic;
+		logInfo("[LLM ContextBudget]", diagnostic);
+	}
+
+	getContextBudgetDiagnostic(): ContextBudgetDiagnostic | undefined {
+		const diagnostic = this.contextBudgetDiagnostic;
+		return diagnostic && { ...diagnostic, partitions: { ...diagnostic.partitions }, budget: { ...diagnostic.budget } };
+	}
+
+	private prepareContextRetry(reason: ContextRetry["reason"], message: AssistantMessage): void {
+		if (this.contextRetry) return;
+		const usage = message.usage;
+		const measured = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+		const estimated = this.contextBudgetDiagnostic?.retainedTokens ?? 0;
+		const previousTokens = measured > 0 && estimated > 0 ? Math.min(measured, estimated) : estimated || measured;
+		this.contextRetry = { reason, previousTokens };
+		// A retry must not repeat already completed actions, even if the model allocates a new call ID.
+		const history = this.agent?.state.messages ?? [];
+		const lastRequest = history.map(isHumanRequest).lastIndexOf(true);
+		for (const [assistant, ...results] of groupHistory(history.slice(Math.max(0, lastRequest)))) {
+			if (assistant?.role !== "assistant" || !results.length) continue;
+			for (const block of assistant.content) {
+				if (block.type !== "toolCall") continue;
+				const result = results.find(item => item.role === "toolResult" && item.toolCallId === block.id);
+				if (result?.role === "toolResult" && !getToolEventStatus({ isError: result.isError, result }).failed) {
+					this.completedBeforeRetry.push(block);
+				}
+			}
+		}
+	}
+
+	/** A failed Pi run already owns the user input and every completed tool. Only prompt for continuation. */
+	private async runWithContextRetry(start: () => Promise<void>): Promise<void> {
+		await start();
+		if (this.lastModelError && this.contextRetry?.reason === "provider_context_error") {
+			this.lastModelError = null;
+			const resume: AgentMessage = {
+				role: "user", timestamp: Date.now(),
+				content: "[Internal Context Recovery] Continue the current request using the preserved results. Do not repeat successful operations.",
+			};
+			this.hiddenMessages.add(resume);
+			await this.agent!.prompt(resume);
+			if (this.pendingCompletionCandidate?.text.trim() === "") {
+				this.pendingCompletionCandidate = null;
+				this.lastModelError = new Error(CONTEXT_TOO_LARGE);
+			}
+		}
+	}
+
 	private routeAgentEvent(event: AgentEvent): void {
 		const eventType = event.type;
+		if ((eventType === "message_start" || eventType === "message_end") && event.message.role === "assistant"
+			&& event.message.stopReason === "error" && isProviderContextError(event.message.errorMessage)) {
+			if (eventType === "message_start") return;
+			this.hiddenMessages.add(event.message);
+			this.prepareContextRetry("provider_context_error", event.message);
+			this.lastModelError = new Error(CONTEXT_TOO_LARGE);
+			return;
+		}
+		if (eventType === "agent_end" && this.lastModelError?.message === CONTEXT_TOO_LARGE
+			&& this.contextRetry?.reason === "provider_context_error" && !this.contextBudgetDiagnostic?.retryCount) return;
 
 		if (this.isCompletionGuardEnabled() && eventType === "tool_execution_end") {
 			const status = getToolEventStatus(event);
@@ -484,10 +459,10 @@ export class OriginOSAgent {
 		}
 
 		if (
-			this.isCompletionGuardEnabled() &&
-			this.activeCompletionPolicy === "chat_guard" &&
-			eventType === "agent_end" &&
-			(this.pendingPromiseStop || this.pendingCompletionCandidate)
+			this.activeCompletionPolicy === "chat_guard" && eventType === "agent_end" &&
+			(this.isEmptyStopRecoveryEnabled()
+				? this.pendingCompletionCandidate?.text.trim() === ""
+				: this.isCompletionGuardEnabled() && (this.pendingPromiseStop || this.pendingCompletionCandidate))
 		) {
 			this.deferredAgentEndEvent = event;
 			return;
@@ -528,6 +503,7 @@ export class OriginOSAgent {
 			isGuardedTerminalResponse &&
 			toolCallCount === 0
 		) {
+			if (stopReason === "length" && !text.trim()) this.prepareContextRetry("empty_length", event.message);
 			this.pendingCompletionCandidate = {
 				message: event.message,
 				text,
@@ -580,6 +556,10 @@ export class OriginOSAgent {
 		this.lastToolFailure = null;
 		this.successfulToolAfterFailure = false;
 		this.lastModelError = null;
+		this.contextRetry = undefined;
+		this.completedBeforeRetry = [];
+		this.turnHistoryStart = this.agent?.state.messages.length ?? 0;
+		this.loopWarning = undefined;
 		this.activeUserRequest = userRequest;
 		this.completionToolTrace = [];
 		this.pendingCompletionCandidate = null;
@@ -652,6 +632,18 @@ export class OriginOSAgent {
 
 	protected async judgePendingCompletion(): Promise<void> {
 		return runJudgePendingCompletion(this.createCompletionCtx());
+	}
+
+	private async runTurn(start: () => Promise<void>): Promise<void> {
+		const run = () => this.runWithContextRetry(start);
+		if (this.activeCompletionPolicy === "task_runtime") {
+			await run();
+			this.throwIfModelStreamFailed();
+		} else if (this.isEmptyStopRecoveryEnabled()) {
+			await this.runWithEmptyStopRecovery(run);
+		} else {
+			await this.runWithCompletionGuard(run);
+		}
 	}
 
 	private async runWithEmptyStopRecovery(
@@ -752,9 +744,9 @@ export class OriginOSAgent {
 					if (msg.content && Array.isArray(msg.content)) {
 						msg.content.forEach((block: any, i: number) => {
 							if (block.type === "toolCall") {
-								logInfo(`[LLM Turn Detail]   toolCall[${i}]: name=${block.name}, id=${block.id}, args=${JSON.stringify(block.arguments).slice(0, 300)}`);
+								logInfo(`[LLM Turn Detail]   toolCall[${i}]: name=${block.name}, id=${block.id}, argsLen=${JSON.stringify(block.arguments)?.length ?? 0}`);
 							} else if (block.type === "text") {
-								logInfo(`[LLM Turn Detail]   text[${i}]: len=${block.text?.length ?? 0}, preview="${(block.text ?? '').slice(0, 100)}"`);
+								logInfo(`[LLM Turn Detail]   text[${i}]: len=${block.text?.length ?? 0}`);
 							} else if (block.type === "thinking") {
 								logInfo(`[LLM Turn Detail]   thinking[${i}]: len=${block.thinking?.length ?? 0}`);
 							} else {
@@ -765,7 +757,7 @@ export class OriginOSAgent {
 					if (toolCount > 0) {
 						turnEnd.toolResults.forEach((tr: any, i: number) => {
 							const content = tr.content?.map((c: any) => c.type === 'text' ? c.text : `[${c.type}]`).join('') ?? '';
-							logInfo(`[LLM Turn Detail]   toolResult[${i}]: name=${tr.toolName ?? 'unknown'}, callId=${tr.toolCallId ?? 'unknown'}, content_preview="${content.slice(0, 200)}"`);
+							logInfo(`[LLM Turn Detail]   toolResult[${i}]: name=${tr.toolName ?? 'unknown'}, callId=${tr.toolCallId ?? 'unknown'}, length=${content.length}`);
 						});
 					}
 					if (msg.role === "assistant" && assistantText.length > 0) {
@@ -798,8 +790,7 @@ export class OriginOSAgent {
 				const status = getToolEventStatus(toolEndEvent);
 				const toolCallId = toolEndEvent.toolCallId ? `, callId=${toolEndEvent.toolCallId}` : "";
 				const exitCode = status.exitCode !== undefined ? `, exitCode=${status.exitCode}` : "";
-				const reason = status.reason ? `, reason=${status.reason}` : "";
-				const message = `[LLM Event] tool_end — ${toolEndEvent.toolName}${status.failed ? " (ERROR)" : ""}${toolCallId}${exitCode}${reason}\n[ToolResult] ${previewToolResult(resultText)}`;
+				const message = `[LLM Event] tool_end — ${toolEndEvent.toolName}${status.failed ? " (ERROR)" : ""}${toolCallId}${exitCode}\n[ToolResult] ${previewToolResult(resultText)}`;
 				if (status.failed) {
 					console.error(message);
 				} else {
@@ -862,7 +853,7 @@ export class OriginOSAgent {
 					logInfo(`\n[LLM Event] message_update — ${eventType}${deltaSummary}`);
 					if (ae.toolCall) {
 						const tc = ae.toolCall;
-						logInfo(`  → name=${tc.name}, id=${tc.id}, args=${JSON.stringify(tc.arguments).slice(0, 200)}`);
+						logInfo(`  → name=${tc.name}, id=${tc.id}, argsLen=${JSON.stringify(tc.arguments)?.length ?? 0}`);
 					}
 				}
 				break;
@@ -889,11 +880,11 @@ export class OriginOSAgent {
 				}
 				const stopReason = msg?.stopReason || "";
 				const messageEndLog =
-					`\n[LLM Event] message_end — role=${role}, turnSeq=${this.activeTurnSequence}${role === "assistant" ? `, assistantMsgSeq=${this.activeAssistantMessageSequence}` : ""}, stopReason=${stopReason}, toolCalls=${hasToolCalls}, textLen=${textContent.length}, textHash=${hashText(textContent)}, loopGuard=${role === "assistant" ? this.assistantLoopGuardTriggered : false}, preview="${previewText(textContent)}"`;
+					`\n[LLM Event] message_end — role=${role}, turnSeq=${this.activeTurnSequence}${role === "assistant" ? `, assistantMsgSeq=${this.activeAssistantMessageSequence}` : ""}, stopReason=${stopReason}, toolCalls=${hasToolCalls}, textLen=${textContent.length}, textHash=${hashText(textContent)}, loopGuard=${role === "assistant" ? this.assistantLoopGuardTriggered : false}`;
 				if (stopReason === "error") {
 					const errorMessage =
 						typeof msg?.errorMessage === "string" && msg.errorMessage.trim()
-							? redactErrorForLogging(msg.errorMessage)
+							? isProviderContextError(msg.errorMessage) ? "provider_context_error" : redactErrorForLogging(msg.errorMessage)
 							: "Model stream ended without an errorMessage";
 					console.error(`${messageEndLog}, errorMessage="${errorMessage}"`);
 				} else {
@@ -929,28 +920,7 @@ export class OriginOSAgent {
 			return;
 		}
 
-		const workingSummary = createWorkingSummaryMessage(this.agent.state.messages as AgentMessage[]);
-		const summaryText =
-			workingSummary && 'content' in workingSummary && Array.isArray(workingSummary.content)
-				? ((workingSummary.content[0] as { text?: string } | undefined)?.text ?? '')
-				: '';
-		const warningText = workingSummary
-			? `${result.message}\n\n${summaryText}`
-			: result.message;
-		const warningMessage: SyntheticSystemMessage = {
-			role: "system",
-			content: [
-				{
-					type: "text",
-					text: warningText,
-				},
-			],
-		};
-
-		this.agent.state.messages = [
-			...this.agent.state.messages,
-			warningMessage as unknown as AgentMessage,
-		];
+		this.loopWarning = result.message;
 		console.warn(`[LLM LoopGuard] ${result.type} — ${result.toolName} x${result.count}`);
 	}
 
@@ -1056,30 +1026,6 @@ export class OriginOSAgent {
 			this.agent.state.model.input = ["text", "image"];
 		}
 
-		const historyBeforeCompression = this.agent.state.messages.length;
-		const compression = compressRecentTrace(this.agent.state.messages as AgentMessage[]);
-		if (compression.compressed) {
-			this.agent.state.messages = compression.messages;
-			logInfo(
-				`[LLM] >>> Compressed message history: ${historyBeforeCompression} → ${compression.messages.length} | preservedTrace=${compression.preservedTraceCount}`
-			);
-		}
-
-		const workingSummary = createWorkingSummaryMessage(this.agent.state.messages as AgentMessage[]);
-		if (workingSummary) {
-			this.agent.state.messages = [
-				...this.agent.state.messages,
-				workingSummary,
-			];
-			logInfo(`[LLM] >>> Working summary injected before prompt`);
-		}
-
-		// LLM 调用日志
-		const promptPreview = typeof message === "string"
-			? message.slice(0, 150)
-			: Array.isArray(message)
-				? message.map(m => `${m.role}: ${typeof (m as any).content === "string" ? (m as any).content.slice(0, 100) : "[complex]"}`).join(" | ")
-				: `${(message as any).role}: ${typeof (message as any).content === "string" ? (message as any).content.slice(0, 100) : "[complex]"}`;
 		const msgCount = this.agent.state.messages?.length ?? 0;
 		const modelInfo = {
 			provider: this.agent.state.model.provider,
@@ -1089,7 +1035,6 @@ export class OriginOSAgent {
 		const toolCount = this.agent.state.tools?.length ?? 0;
 
 		logInfo(`[LLM] >>> Prompt called | Model: ${modelInfo.provider}/${modelInfo.id} | Thinking: ${thinkingLevel} | History msgs: ${msgCount} | Tools: ${toolCount}`);
-		logInfo(`[LLM] >>> Prompt preview: ${promptPreview}`);
 		if (images && images.length > 0) {
 			logInfo(`[LLM] >>> Images: ${images.length} attached`);
 		}
@@ -1115,18 +1060,7 @@ export class OriginOSAgent {
 				}
 			}
 			this.activeCompletionPolicy = completionPolicy;
-			if (completionPolicy === "task_runtime") {
-				await this.agent.prompt(message as string, imageContent);
-				this.throwIfModelStreamFailed();
-			} else if (this.isEmptyStopRecoveryEnabled()) {
-				await this.runWithEmptyStopRecovery(
-					() => this.agent!.prompt(message as string, imageContent),
-				);
-			} else {
-				await this.runWithCompletionGuard(
-					() => this.agent!.prompt(message as string, imageContent),
-				);
-			}
+			await this.runTurn(() => this.agent!.prompt(message as string, imageContent));
 			const elapsed = Date.now() - t0;
 			logInfo(`[LLM] <<< Prompt completed | Policy: ${completionPolicy} | Elapsed: ${elapsed}ms`);
 		} catch (error) {
@@ -1170,16 +1104,7 @@ export class OriginOSAgent {
 		this.activeCompletionPolicy = completionPolicy;
 		this.activeOperationCount += 1;
 		try {
-			if (completionPolicy === "task_runtime") {
-				await this.agent.continue();
-				this.throwIfModelStreamFailed();
-				return;
-			}
-			if (this.isEmptyStopRecoveryEnabled()) {
-				await this.runWithEmptyStopRecovery(() => this.agent!.continue());
-				return;
-			}
-			await this.runWithCompletionGuard(() => this.agent!.continue());
+			await this.runTurn(() => this.agent!.continue());
 		} finally {
 			this.activeOperationCount -= 1;
 			this.lastOperationFinishedAt = Date.now();

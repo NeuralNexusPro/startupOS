@@ -80,9 +80,7 @@ export function previewText(text: string, max = 80): string {
 }
 
 export function previewToolResult(text: string, max = 1_000): string {
-	const normalized = text.replace(/\s+/g, " ").trim();
-	const preview = normalized.slice(0, max);
-	return `length=${text.length}, hash=${hashText(text)}, preview=${JSON.stringify(preview)}${normalized.length > max ? ", truncated=true" : ""}`;
+	return `length=${text.length}, hash=${hashText(text)}${text.length > max ? ", truncated=true" : ""}`;
 }
 
 export function getMessageText(message: unknown): string {

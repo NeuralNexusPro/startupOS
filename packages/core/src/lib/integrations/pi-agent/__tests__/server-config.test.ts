@@ -39,6 +39,78 @@ vi.mock('../config', () => ({
   getAzureApiFormat: vi.fn(),
 }));
 
+describe('model context windows', () => {
+  it.each([
+    { provider: 'anthropic', anthropicBaseUrl: 'https://open.bigmodel.cn/api/anthropic' },
+    { provider: 'openai-compatible', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4' },
+    { provider: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4/' },
+    { provider: 'anthropic', baseUrl: 'https://api.z.ai/api/anthropic' },
+    { provider: 'openai-compatible', baseUrl: 'https://api.z.ai/api/coding/paas/v4' },
+  ])('uses the official GLM-5.3-Flash window independently of the output limit for %o', async (endpoint) => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    mockGetModel.mockImplementationOnce(() => { throw new Error('Unknown model'); });
+    const model = createRuntimeModel({ ...endpoint, model: 'glm-5.3-flash', maxTokens: 8192 });
+
+    expect(model.contextWindow).toBe(1_000_000);
+    expect(model.maxTokens).toBe(8192);
+  });
+
+  it('detects the configured Anthropic endpoint when creating a model without runtime overrides', async () => {
+    const { createAnthropicModel, getAnthropicBaseUrl, getAnthropicModelId } = await import('../server-config.js');
+    vi.mocked(getAnthropicBaseUrl).mockReturnValueOnce('https://open.bigmodel.cn/api/anthropic');
+    vi.mocked(getAnthropicModelId).mockReturnValueOnce('GLM-5.3-Flash');
+
+    const model = createAnthropicModel();
+    expect(model.contextWindow).toBe(1_000_000);
+    expect(model.maxTokens).toBe(16384);
+  });
+
+  it('retains the configured output limit when auto-selecting the OpenAI-compatible provider', async () => {
+    const { createAutoModel, getAnthropicBaseUrl, getAnthropicModelId, getConfigStatus, getLLMMaxTokens } = await import('../server-config.js');
+    vi.mocked(getConfigStatus, { partial: true }).mockReturnValueOnce({ useOpenAICompatible: true });
+    vi.mocked(getAnthropicBaseUrl).mockReturnValueOnce('https://open.bigmodel.cn/api/coding/paas/v4');
+    vi.mocked(getAnthropicModelId).mockReturnValueOnce('glm-5.3-flash');
+    vi.mocked(getLLMMaxTokens).mockReturnValueOnce(4096);
+
+    const model = createAutoModel();
+    expect(model.contextWindow).toBe(1_000_000);
+    expect(model.maxTokens).toBe(4096);
+  });
+
+  it.each([
+    ['glm-5.3-flash', 'https://open.bigmodel.cn.example.com/api/anthropic'],
+    ['glm-5.3-flash', 'https://api.z.ai@example.com/api/coding/paas/v4'],
+    ['glm-5.3-flash', 'https://open.bigmodel.cn:8443/api/anthropic'],
+    ['glm-5.3-flash', 'http://open.bigmodel.cn/api/anthropic'],
+    ['glm-5.3-flash', 'invalid-url'],
+    ['glm-5.3-flash', undefined],
+    ['ep-glm-5.3-flash', 'https://open.bigmodel.cn/api/anthropic'],
+    ['glm-5.3-flashx', 'https://open.bigmodel.cn/api/anthropic'],
+    ['glm-4.5', 'https://open.bigmodel.cn/api/paas/v4'],
+  ])('preserves the custom model fallback for %s on %s', async (model, baseUrl) => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    for (const provider of ['anthropic', 'openai-compatible']) {
+      expect(createRuntimeModel({ provider, model, baseUrl }).contextWindow).toBe(128_000);
+    }
+  });
+
+  it('preserves the registered window when switching to a different model', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    const endpoint = { provider: 'anthropic', baseUrl: 'https://open.bigmodel.cn/api/anthropic' };
+    const registeredFlash = { id: 'glm-5.3-flash', contextWindow: 128_000, maxTokens: 4096 };
+    const registered = { id: 'registered-model', contextWindow: 200_000, maxTokens: 4096 };
+    mockGetModel.mockReturnValueOnce(registeredFlash).mockReturnValueOnce(registered);
+
+    const flash = createRuntimeModel({ ...endpoint, model: 'glm-5.3-flash' });
+    const other = createRuntimeModel({ ...endpoint, model: registered.id, maxTokens: 2048 });
+    expect(flash.contextWindow).toBe(1_000_000);
+    expect(registeredFlash.contextWindow).toBe(128_000);
+    expect(other.contextWindow).toBe(200_000);
+    expect(other.maxTokens).toBe(2048);
+    expect(registered.maxTokens).toBe(4096);
+  });
+});
+
 describe('createRuntimeModel', () => {
   it('keeps image transport for unknown custom aliases, including throwing registry misses', async () => {
     const { createRuntimeModel, createAzureChatModel } = await import('../server-config.js');
