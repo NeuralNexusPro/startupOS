@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { contextBudget } from '../context-budget';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
@@ -51,7 +52,9 @@ describe('model context windows', () => {
     mockGetModel.mockImplementationOnce(() => { throw new Error('Unknown model'); });
     const model = createRuntimeModel({ ...endpoint, model: 'glm-5.3-flash', maxTokens: 8192 });
 
-    expect(model.contextWindow).toBe(1_000_000);
+    expect(contextBudget(model)).toMatchObject({
+      contextWindow: 1_000_000, windowSource: 'builtin', fallbackWindow: false,
+    });
     expect(model.maxTokens).toBe(8192);
   });
 
@@ -87,10 +90,13 @@ describe('model context windows', () => {
     ['ep-glm-5.3-flash', 'https://open.bigmodel.cn/api/anthropic'],
     ['glm-5.3-flashx', 'https://open.bigmodel.cn/api/anthropic'],
     ['glm-4.5', 'https://open.bigmodel.cn/api/paas/v4'],
-  ])('preserves the custom model fallback for %s on %s', async (model, baseUrl) => {
+  ])('does not claim an official service for %s on %s', async (model, baseUrl) => {
     const { createRuntimeModel } = await import('../server-config.js');
     for (const provider of ['anthropic', 'openai-compatible']) {
-      expect(createRuntimeModel({ provider, model, baseUrl }).contextWindow).toBe(128_000);
+      const budget = contextBudget(createRuntimeModel({ provider, model, baseUrl }));
+      expect(budget).toMatchObject(model === 'glm-5.3-flash'
+        ? { contextWindow: 1_000_000, windowSource: 'builtin', fallbackWindow: false }
+        : { contextWindow: 512_000, windowSource: 'fallback', fallbackWindow: true });
     }
   });
 
@@ -98,16 +104,72 @@ describe('model context windows', () => {
     const { createRuntimeModel } = await import('../server-config.js');
     const endpoint = { provider: 'anthropic', baseUrl: 'https://open.bigmodel.cn/api/anthropic' };
     const registeredFlash = { id: 'glm-5.3-flash', contextWindow: 128_000, maxTokens: 4096 };
-    const registered = { id: 'registered-model', contextWindow: 200_000, maxTokens: 4096 };
+    const registered = { ...endpoint, id: 'registered-model', contextWindow: 200_000, maxTokens: 4096 };
     mockGetModel.mockReturnValueOnce(registeredFlash).mockReturnValueOnce(registered);
 
     const flash = createRuntimeModel({ ...endpoint, model: 'glm-5.3-flash' });
     const other = createRuntimeModel({ ...endpoint, model: registered.id, maxTokens: 2048 });
     expect(flash.contextWindow).toBe(1_000_000);
     expect(registeredFlash.contextWindow).toBe(128_000);
-    expect(other.contextWindow).toBe(200_000);
+    expect(contextBudget(other)).toMatchObject({ contextWindow: 200_000, windowSource: 'registry' });
     expect(other.maxTokens).toBe(2048);
     expect(registered.maxTokens).toBe(4096);
+  });
+});
+
+describe('Pi registry and fallback budgets', () => {
+  it('reserves the registry window for the same provider, complete ID and base URL', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    const registered = { provider: 'openai', baseUrl: 'https://api.openai.com/v1', id: 'exact', contextWindow: 128_000 };
+    mockGetModel.mockReturnValue(registered);
+    const config = { provider: 'openai', model: registered.id, baseUrl: registered.baseUrl + '/' };
+    expect(contextBudget(createRuntimeModel(config))).toMatchObject({
+      contextWindow: 128_000, windowSource: 'registry', fallbackWindow: false, maxOutputTokens: 16_384,
+    });
+    for (const change of [
+      { model: 'exact:latest' }, { provider: 'anthropic' }, { baseUrl: 'https://api.openai.com/tenant/v1' },
+      { baseUrl: 'https://api.openai.com.example.com/v1' }, { baseUrl: 'https://other.example.com/v1' },
+    ]) {
+      expect(contextBudget(createRuntimeModel({ ...config, ...change }))).toMatchObject({
+        contextWindow: 512_000, windowSource: 'fallback', fallbackWindow: true,
+      });
+    }
+  });
+
+  it('preserves registry objects when auto-selecting Google or Anthropic and overriding output', async () => {
+    const { createAutoModel, getConfigStatus } = await import('../server-config.js');
+    for (const provider of ['google', 'anthropic']) {
+      const entry = Object.freeze({ provider, id: 'catalog', contextWindow: 200_000, maxTokens: 4096 });
+      mockGetModel.mockReturnValue(entry);
+      vi.mocked(getConfigStatus, { partial: true }).mockReturnValue({ hasGoogleKey: provider === 'google', hasAnthropicKey: provider === 'anthropic' });
+      const model = createAutoModel(entry.id, { maxTokens: 8192 });
+      expect(contextBudget(model)).toMatchObject({ contextWindow: 200_000, windowSource: 'registry', maxOutputTokens: 8192 });
+      expect(entry.maxTokens).toBe(4096);
+    }
+  });
+
+  it('honors an exact Azure deployment limit in both formats, never an alias or a proxy', async () => {
+    const { createAzureModel } = await import('../server-config.js');
+    const registered = { provider: 'azure-openai-responses', id: 'gpt-5.4', contextWindow: 272_000 };
+    const baseUrl = 'https://resource.openai.azure.com';
+    mockGetModel.mockReturnValue(registered);
+    for (const apiFormat of ['responses', 'chat'] as const) {
+      const create = (id: string, base = baseUrl) => contextBudget(createAzureModel(id, { apiFormat, baseUrl: base }));
+      expect(create(registered.id)).toMatchObject({ contextWindow: 272_000, windowSource: 'registry' });
+      expect(create('alias-gpt-5.4')).toMatchObject({ contextWindow: 512_000, fallbackWindow: true });
+      expect(create(registered.id, 'https://example.com')).toMatchObject({ contextWindow: 1_050_000, windowSource: 'builtin' });
+    }
+  });
+
+  it('uses the same fallback when registry lookup fails for any provider', async () => {
+    const { createRuntimeModel } = await import('../server-config.js');
+    mockGetModel.mockImplementation(() => { throw new Error('unknown'); });
+    for (const provider of ['google', 'anthropic', 'openai-compatible', 'azure-openai']) {
+      const model = createRuntimeModel({ provider, model: 'unknown/private', maxTokens: 8192 });
+      expect(contextBudget(model)).toMatchObject({
+        contextWindow: 512_000, triggerTokens: 384_000, maxOutputTokens: 8192, windowSource: 'fallback', fallbackWindow: true,
+      });
+    }
   });
 });
 

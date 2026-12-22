@@ -90,6 +90,7 @@ type PendingCompletionCandidate = {
  * 方法回调由主类以箭头闭包注入，保持 this 语义不变。
  */
 export interface AgentCompletionContext {
+	readonly historySignal?: AbortSignal;
 	chatRecovery: ChatRecovery | null;
 	get pendingCompletionCandidate(): PendingCompletionCandidate;
 	set pendingCompletionCandidate(value: PendingCompletionCandidate);
@@ -201,6 +202,7 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 		for (let attempt = 1; attempt <= COMPLETION_JUDGE_MAX_ATTEMPTS; attempt += 1) {
 			const startedAt = Date.now();
 			try {
+				const timeout = AbortSignal.timeout(COMPLETION_JUDGE_TIMEOUT_MS);
 				const judgeMessage = await piAi.completeSimple(
 					judgeModel,
 					{
@@ -217,9 +219,11 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 					},
 					{
 						...baseOptions,
-						signal: AbortSignal.timeout(COMPLETION_JUDGE_TIMEOUT_MS),
+						signal: ctx.historySignal && typeof AbortSignal.any === "function"
+							? AbortSignal.any([ctx.historySignal, timeout]) : timeout,
 					},
 				);
+				if (ctx.historySignal?.aborted) return;
 				const elapsedMs = Date.now() - startedAt;
 				if (
 					judgeMessage.stopReason === "error" ||
@@ -251,6 +255,7 @@ export async function runJudgePendingCompletion(ctx: AgentCompletionContext): Pr
 				);
 				break;
 			} catch (error) {
+				if (ctx.historySignal?.aborted) return;
 				const elapsedMs = Date.now() - startedAt;
 				lastFailure = error instanceof CompletionJudgeAttemptError
 					? error
@@ -321,6 +326,7 @@ export async function runWithEmptyStopRecovery(
 	}
 
 	await start();
+	if (ctx.historySignal?.aborted) return;
 	ctx.throwIfModelStreamFailed();
 	if (!ctx.isEmptyStopRecoveryEnabled()) {
 		return;
@@ -340,6 +346,7 @@ export async function runWithEmptyStopRecovery(
 	logInfo("[LLM EmptyStopRecovery] retrying empty terminal response — attempt=1/1");
 	try {
 		await ctx.agent.prompt(recoveryMessage as unknown as AgentMessage);
+		if (ctx.historySignal?.aborted) return;
 		ctx.throwIfModelStreamFailed();
 		const recoveryCandidate = ctx.pendingCompletionCandidate as
 			| typeof candidate
@@ -360,6 +367,7 @@ export async function runWithEmptyStopRecovery(
 			ctx.emitCompletionFailureReport();
 		}
 	} catch (error) {
+		if (ctx.historySignal?.aborted) return;
 		ctx.lastToolFailure = {
 			toolName: "empty-stop-recovery",
 			reason: error instanceof Error ? error.message : String(error),
@@ -377,6 +385,7 @@ export async function runWithCompletionGuard(
 	}
 
 	await start();
+	if (ctx.historySignal?.aborted) return;
 	ctx.throwIfModelStreamFailed();
 	if (!ctx.isCompletionGuardEnabled()) {
 		return;
@@ -410,6 +419,7 @@ export async function runWithCompletionGuard(
 		ctx.chatRecovery = recovery;
 		try {
 			await ctx.agent.prompt(recoveryMessage as unknown as AgentMessage);
+			if (ctx.historySignal?.aborted) return;
 			ctx.throwIfModelStreamFailed();
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") {
@@ -421,8 +431,9 @@ export async function runWithCompletionGuard(
 				};
 			}
 		} finally {
-			ctx.chatRecovery = null;
+			if (!ctx.historySignal?.aborted) ctx.chatRecovery = null;
 		}
+		if (ctx.historySignal?.aborted) return;
 
 		const candidate = ctx.pendingCompletionCandidate as PendingCompletionCandidate;
 		if (recovery.question || hasPendingUserQuestion(ctx.completionToolTrace, candidate?.text ?? "")) {
@@ -458,6 +469,7 @@ export async function runWithCompletionGuard(
 	let recoveryAttempt = 0;
 
 	while (
+		!ctx.historySignal?.aborted &&
 		ctx.pendingPromiseStop &&
 		recoveryAttempt < DEFAULT_COMPLETION_RECOVERY_LIMIT
 	) {
@@ -479,10 +491,12 @@ export async function runWithCompletionGuard(
 		);
 		try {
 			await ctx.agent.prompt(recoveryMessage as unknown as AgentMessage);
+			if (ctx.historySignal?.aborted) return;
 			ctx.throwIfModelStreamFailed();
 			truncated = isTruncated();
 			await ctx.judgePendingCompletion();
 		} catch (error) {
+			if (ctx.historySignal?.aborted) return;
 			ctx.lastToolFailure = {
 				toolName: "agent-recovery",
 				reason: error instanceof Error ? error.message : String(error),
@@ -493,7 +507,7 @@ export async function runWithCompletionGuard(
 		}
 	}
 
-	if (!ctx.pendingPromiseStop) {
+	if (ctx.historySignal?.aborted || !ctx.pendingPromiseStop) {
 		return;
 	}
 

@@ -5,6 +5,7 @@ import type {
   Model,
 } from '@originos/pi-agent-adapter/ai';
 import { encodeCommunicationUserMessage, type CommunicationSource } from '../../../shared/cognitive';
+import { hasToolFailureStatus } from './tool-event-status';
 
 export interface PersistedRuntimeMessage {
   id?: string;
@@ -14,6 +15,7 @@ export interface PersistedRuntimeMessage {
   metadata?: Record<string, unknown>;
   toolCallId?: unknown;
   toolName?: unknown;
+  isError?: boolean;
   details?: unknown;
   runtimeTermination?: unknown;
 }
@@ -82,9 +84,11 @@ export function mapPersistedMessagesForRuntime(
       }];
     }
     if (message.role === 'assistant') {
+      const metadata = assistantVisibility(message.metadata);
       return [{
         role: 'assistant',
         content: [{ type: 'text', text: message.content }],
+        ...(metadata ? { metadata } : {}),
         api: model.api,
         provider: model.provider,
         model: model.id,
@@ -101,6 +105,7 @@ export function mapPersistedMessagesForRuntime(
       content: `[${label} from restored history]\n${message.content}`,
       timestamp: message.timestamp,
       runtimeRestoredToolResult: true,
+      ...(hasToolFailureStatus(message) ? { isError: true } : {}),
       ...(typeof message.toolName === 'string' ? { toolName: message.toolName } : {}),
       ...(typeof message.toolCallId === 'string' ? { toolCallId: message.toolCallId } : {}),
       ...(message.id ? { restoredMessageId: message.id } : {}),
@@ -108,6 +113,17 @@ export function mapPersistedMessagesForRuntime(
     };
     return [restoredToolMessage];
   });
+}
+
+// Compaction needs visibility flags, but other stored assistant metadata is private.
+function assistantVisibility(metadata?: Record<string, unknown>) {
+  if (!metadata) return undefined;
+  const flags: Record<string, true | 'internal'> = {};
+  for (const key of ['internal', 'hidden', 'recoveryOnly']) {
+    if (metadata[key] === true) flags[key] = true;
+  }
+  if (metadata['visibility'] === 'internal') flags['visibility'] = 'internal';
+  return Object.keys(flags).length ? flags : undefined;
 }
 
 /** Preserve control metadata, never parse a tool body or user text as control. */

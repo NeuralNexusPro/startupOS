@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Model } from '@originos/pi-agent-adapter/ai';
+import { projectContext } from '../../context-budget';
 import { mapPersistedMessagesForRuntime } from '../runtime-history';
 
 const commonModelFields = {
@@ -46,6 +47,28 @@ const persistedHistory = [
   },
 ];
 
+it.each([
+  { status: { isError: true }, failed: true },
+  { status: { details: { success: false, stderr: 'private' } }, failed: true },
+  { status: { details: { exitCode: 1 } }, failed: true },
+  { status: { details: { error: 'private' } }, failed: true },
+  { status: { details: { success: true, exitCode: 0 } }, failed: false },
+])('preserves only the failure flag when compressing restored receipts (%j)', ({ status, failed }) => {
+  const model = { ...openAIModel, contextWindow: 4_096, maxTokens: 512 };
+  const messages = mapPersistedMessagesForRuntime([
+    { role: 'toolResult', content: 'x'.repeat(20_000), timestamp: 1, toolCallId: 'before', ...status },
+    { role: 'user', content: '文'.repeat(4_000), timestamp: 2 },
+    { role: 'toolResult', content: 'ok', timestamp: 3, toolCallId: 'after' },
+    { role: 'user', content: 'current', timestamp: 4 },
+  ], model);
+  expect(messages[0]).not.toHaveProperty('details');
+  const { messages: projected } = projectContext({ messages, model });
+  const receipts = projected.filter(message => 'runtimeRestoredToolResult' in message);
+  expect(receipts.map(message => 'toolCallId' in message && message.toolCallId))
+    .toEqual(failed ? ['before', 'after'] : ['after']);
+  if (failed) expect(receipts[0]?.content).toContain('含失败信息');
+});
+
 describe.each([
   ['OpenAI', openAIModel],
   ['Anthropic', anthropicModel],
@@ -65,6 +88,20 @@ describe.each([
       model: model.id,
       content: [{ type: 'text', text: '历史助手回答' }],
     });
+  });
+
+  it('restores only active assistant visibility flags without changing stored metadata', () => {
+    const flags = { internal: true, hidden: true, recoveryOnly: true, visibility: 'internal' };
+    const assistant = { role: 'assistant' as const, content: '历史助手回答', timestamp: 20 };
+    const metadata = { ...flags, note: 'private' };
+    const [hidden, visible] = mapPersistedMessagesForRuntime([
+      { ...assistant, metadata },
+      { ...assistant, metadata: { internal: false, hidden: 'true', recoveryOnly: 1, visibility: 'private' } },
+    ], model);
+
+    expect(hidden).toHaveProperty('metadata', flags);
+    expect(visible).not.toHaveProperty('metadata');
+    expect(metadata).toEqual({ ...flags, note: 'private' });
   });
 
   it('restores trusted channel metadata independently of long message content', () => {

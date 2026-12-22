@@ -68,3 +68,90 @@ node scripts/expand-core-exports.cjs --verify
 - 所有新增定向测试通过，且现有 long-session / cross-entry-loop-protection 测试不回归。
 - 日志样本证明 projection 在 token 压力下触发，而不是仅在消息数大于 20 时触发。
 - Windows 与 macOS 开发态会话 smoke test 无消息重复、无崩溃。
+
+## OS.23-T3 语义压缩验收
+
+| 用例 | 输入与动作 | 自动化预期 |
+| --- | --- | --- |
+| AC5 长历史继承 | 旧决策、最新问答、纠偏、工具与当前问题，多轮追加 | 旧决策进入有界无工具摘要请求，主请求在当前问题前收到低信任摘要，保护组完整，估算低于上限，原始消息与事件无摘要，匹配历史可复用 |
+| AC6 失败与取消 | 摘要超时、异常、空、含工具、取消或空间不足 | 回到原规则或原超限结果，取消停止主调用，不执行额外工具，不泄漏正文或凭证 |
+| AC7 成本和隔离 | 短对话、仅大回执、重试、模型切换、替换历史、还原会话 | 无需摘要时零额外请求，不重复总结旧摘要，不跨模型和历史误用 |
+
+在 packages/core 运行 `pnpm exec vitest run semantic-compaction context-budget server-config`，用模拟模型替代外网。真实模型的摘要准确性另用含已知早期决策的长对话抽查，确认后续问答能复述决策且服从最新纠偏。模型可能遗漏或歪曲原文。
+
+### 2026-12-22 自动化验证
+
+验证目标为通过 Story OS.23-T3 定义的测试 case（AC5 至 AC7）。在 macOS 上使用 Node 24、pnpm 9、真实 Pi 循环和模拟网络响应。未调用付费模型。
+
+- 在 packages/core 执行下列命令，16 个文件 218 项通过。新增 14 项语义压缩单测和 14 项真实 Pi 集成测试。新集成测试在纯规则基线上有 12 项预期失败，接入后全部通过。覆盖预算、保护组、历史隔离、模型重建与切换、缓存复用、失败冷却、超时、取消、无工具权限和重试上限。
+- 独立回放使用 128,000 窗口、2,048 输出和约 104,673 token 的合成历史。拦截 HTTP 请求并模拟流式返回。OpenAI 兼容、有无工具、逐轮重建同配置、Anthropic API key 与 Bearer 路径各完成 5 次追问，每组仅发起一次摘要，所有主请求均携带摘要。带工具的末轮估算为 92,476，低于 96,000。模拟摘要 HTTP 400 时仅尝试一次，5 次主请求均按规则继续。
+- 另用 600 组确定性生成的合成历史复算保留消息的 token，317 组生成摘要，264 组仅执行规则，19 组因必保留内容超限本地阻断。校验回退消息与原投影一致、用户指令和工具组完整、历史不变。
+- 桌面严格编译及编译后请求回放、变更源码与测试的严格类型检查、架构扫描和自测、core 导出白名单及 OpenSpec 严格校验均通过。Web lint 零错误，3,699 条既有警告。
+- Pi 集成目录全量测试与改动前对照，原有 104 项失败及一个无法解析 `@originos/pi-tasks` 的套件未变，通过项从 833 增至 861。Core 全量类型检查仍有本体迁移模块的 9 项既有错误。未进行真实模型质量、费用和延迟评估，也未执行 Windows 客户端或多进程端到端验收。
+
+```bash
+pnpm exec vitest run --poolOptions.threads.maxThreads=4 --poolOptions.threads.minThreads=1 semantic-compaction context-budget recent-trace-compression agent-token-estimate server-config token-usage cross-entry-loop-protection long-session-stability core/__tests__/agent.test.ts completion-guard session-restore persistent-agent runtime-history skill-empty-stop-recovery agent-manager-runtime-restore agent-session-restore empty-stop-recovery invalid-tool-retry
+```
+
+## OS.23-T4 模型窗口验证
+
+| 验收 | 输入与操作 | 预期 |
+| --- | --- | --- |
+| AC8 | 同服务两个完整模型 ID 分别返回 1,000,000 和 272,000，总输出预留各 16,384 | 压缩阈值分别为 750,000 和 204,000，输出配置不变 |
+| AC8 | 官方登记窗口和代理同名模型声明不同，另有未知部署和缺失窗口的模型 | 分别按可信来源取值，gpt-4.1 在有声明时使用服务值，缺失时使用内置 1,047,576，未知型号标识 512,000 估算。真实 128,000 的小窗口不放大。输出上限不充当窗口 |
+| AC9 | 真实 Pi 循环下切换服务、模型、鉴权，模拟旧响应迟到、并发和工具续轮 | 不串用旧值，相同配置不逐轮查询，正常计算输出和安全预留 |
+| AC10 | 模拟空列表、非法值、冲突字段、拒绝访问、超时、重定向和取消 | 可降级，冲突取较小有效值，取消后无推理，无跨服务查询或敏感诊断 |
+
+在 `packages/core` 执行 `pnpm exec vitest run server-config model-window context-budget semantic-compaction`。另以本机网关列表逐个对照完整 ID、窗口与预算值，只记录汇总数字。验证不依赖在线推理或更改用户配置。
+
+### 2026-12-22 验证结果
+
+验证目标为通过 OS.23-T4 定义的测试 case（AC8 至 AC10）。使用 Node 24、pnpm 9 和真实 Pi 循环。模型列表来自本机已配置的兼容网关，推理使用本地模拟的流式响应。只读查询不含对话内容，未用付费推理压测供应商的极限窗口。
+
+- **AC8** 对同一网关 41 个不同 ID 各运行两轮。改动前 82 次均按 128,000 计算，改动后 82 次全部匹配声明和预期阈值。共 6 种窗口，第二轮没有重复请求模型列表。当前 1,000,000 窗口在输出预留 16,384 时从 96,000 恢复到 750,000 的压缩阈值。核对 112 个不重复的内置完整 ID，10 个网关别名与当前列表逐一吻合。
+- **AC9** 在约 105,000 token 的同一段历史上按 1,000,000 → 128,000 → 1,000,000 切换。仅中间一轮触发一次语义摘要，切回后模型重新收到早期原文，原始历史无摘要。另在 10 种窗口下验证两种输出预留和阈值前、中、后三个边界，60 组通过。
+- **AC10** 14 组模型构建与 17 组请求回放通过，覆盖内置回退、512,000 估算、字段冲突、凭证隔离、无权限、列表错误和重定向。模拟超时、并发、取消及迟到响应由单测和 Pi 集成用例覆盖。
+- 隔离工作树回归 17 个文件、282 项通过。与未提交的 L2 集成后，使用下列命令回归 19 个文件、310 项通过。两条旧压测显式提供 128,000 窗口，保留原有 96,000 阈值和摘要缓存断言。
+- 全量 Pi 集成目录通过项由 861 增至 953。对照失败用例名称，原有 104 项失败未变，另有一个依赖 `@originos/pi-tasks` 的套件仍无法加载。桌面端严格编译通过。Core 全量类型检查保留本体迁移模块的 9 项既有错误。按仓库基础严格配置检查，生产改动和新增测试零诊断，两个存量测试文件的 27 项既有类型诊断未增加。
+- 架构扫描 1,085 个生产文件零诊断，自测、导出白名单和 OpenSpec 严格校验通过。Web lint 零错误，3,699 条既有警告。尚未进行 Windows 实机验证。人工复核时可在桌面客户端切换大小窗口模型，核对日志中的 `windowSource`、`contextWindow`、`triggerTokens` 和原始会话。服务未声明窗口时，实际限制仍有可能低于估算值。
+
+在 `packages/core` 运行
+
+```bash
+pnpm exec vitest run --poolOptions.threads.maxThreads=4 --poolOptions.threads.minThreads=1 model-window semantic-compaction context-budget recent-trace-compression agent-token-estimate server-config token-usage cross-entry-loop-protection long-session-stability core/__tests__/agent.test.ts completion-guard session-restore persistent-agent runtime-history skill-empty-stop-recovery agent-manager-runtime-restore agent-session-restore empty-stop-recovery invalid-tool-retry
+```
+
+## 2026-12-22 压缩逻辑复审
+
+使用 Node 24.22.2 和上述命令复验进程内路径。原有 310 项通过。补充 17 项后，按普通断言运行得到 **322 项通过、5 项失败**。下表记录修复前的失败条件。当时常规回归显示的 327 项通过包含 5 项预期失败。
+
+| 验收 | 复现条件和实际结果 | 回归文件 |
+| --- | --- | --- |
+| AC8 | 网关为 gpt-4o 声明 1,000,000，输入 520,000 个 ASCII 字符。预算允许输出 16,384，Pi 按内置 128,000 再限额，HTTP 请求的 `max_tokens` 为 1 | `agent-context-budget-request.test.ts` |
+| AC9 | 128,000 窗口下已生成摘要，保留的上一轮助手消息带有旧前缀的 140,001 token 用量。Pi 按旧用量计算新请求，`max_tokens` 为 1 | `agent-context-budget-request.test.ts` |
+| AC7 | 等待模型列表期间替换历史。旧轮次仍然发出摘要、主请求，且旧回复追加到新历史 | `agent-model-window.test.ts` |
+| AC5 | 恢复会话丢失助手消息的 `metadata.hidden`，隐藏正文进入摘要请求 | `agent-semantic-compaction.test.ts` |
+| AC2 | 工具仅在 `details` 返回 `success: false` 和非零退出码。后续调用成功后，投影裁掉最近一次失败及其调用 | `context-budget.test.ts` |
+
+另在 AC2 中验证恢复历史。用 `isError`、`details.success`、`details.exitCode`、`details.error` 分别表示失败，追加成功回执再压缩。修复前四种失败回执均被丢弃。修复后保留最近的失败和成功回执，截断提示标明失败，历史工具详情不进入恢复消息。成功对照仍可裁剪。
+
+通过的新增场景包括单条回执 40% 边界、并行回执仅保留标识、优先舍弃召回、摘要失败归还预留空间、循环警告和摘要共用预算、63/64 token 输出边界、重置时旧摘要迟到、任务合约与工具续轮、显式继续、无工具会话切换大小窗口。HTTP 用例运行真实 Pi 和 OpenAI 兼容适配器，仅模拟 `fetch`，检查序列化后的请求体。
+
+在上方命令附加 `--coverage.enabled --coverage.provider=v8 --coverage.reporter=text --coverage.include='src/lib/integrations/pi-agent/{context-budget,semantic-compaction,model-window,model-window-probe,builtin-model-windows,core/agent,server-config}.ts'`，7 个文件的行覆盖率为 93.27%，分支覆盖率为 87.86%。覆盖率计入已执行的失败路径。未验证线上模型的摘要质量、独立 worker 或 Windows 客户端。
+
+### 复审修复验证
+
+2026-12-22 在 macOS、Node 24.22.2 上验证 OS.23 的 AC2、AC5、AC7、AC8、AC9。上表 5 项均已恢复为普通断言，另补 21 项用例。沿用上方 T4 的命令和覆盖率范围，20 个文件 **348 项全部通过**。7 个文件行覆盖率 93.45%，分支覆盖率 88.12%。其中预算和语义摘要模块的行覆盖率均为 100%，分支覆盖率分别为 97.74% 和 97.77%。
+
+| 场景 | 操作与结果 |
+| --- | --- |
+| AC8、AC9 出站请求 | 用桌面编译产物和真实 Pi 适配器回放 560,000 个 ASCII 字符的长对话。只模拟 HTTP，按 1,000,000 → 128,000 → 1,000,000 切换。修复前 6 次主请求中 4 次只有 1 个输出 token，修复后 6 次均为 16,384。仅生成一次摘要，上限为 1,024。切回后原文仍在，原始用量 140,002 未变。小窗口且前缀完整时仍遵守 Pi 的安全余量。 |
+| AC7 旧轮次隔离 | 分别在召回、窗口查询、摘要、主请求、工具执行时替换历史。前两个阶段未发推理请求，后三个阶段没有追加请求。新历史仅包含替换消息，再提问时正常回答。 |
+| AC7 完成判定 | 延迟返回已完成、未完成或异常。修复前 3 项都复现旧事件或续发，修复后旧判定被取消，未重试、未产生新事件、未写回。 |
+| AC5 摘要可见性 | 恢复 4 种有效隐藏标记和一条可见决定。摘要输入保留决定，排除隐藏正文和其他私有元数据。 |
+| AC2 工具失败 | 以 4 种失败信号、实时与恢复历史、常规与两类重试、3 种正文长度和 1 至 5 个并行调用组合回放，360 组均通过。检查最近失败、调用配对、截断标识、预算上限和原文不变。历史文本不反序列化为工具调用。 |
+
+- 在 `packages/core` 执行 `pnpm exec vitest run agent-images.test.ts openai-thinking-request.test.ts tool-event-status.test.ts stable-prompt-prefix.test.ts progressive-context-catalog.test.ts chat-images.test.ts agent-completion-question.test.ts`，44 项通过。另用 `pnpm exec vitest run --config src/lib/integrations/pi-agent/__tests__/pi-task-runtime-boundary/vitest.contract.config.ts`，13 项通过。
+- 执行 `pnpm exec vitest run src/lib/integrations/pi-agent/`，对照修复前工作区，通过项从 970 增至 991，104 个失败用例的名称完全一致。默认配置下另有同一个契约套件不能解析 `@originos/pi-tasks`，专用配置结果见上。Core 全量类型检查仍有 `ontology/legacy-migration.ts` 的 9 项原有错误，诊断逐项一致。
+- 桌面编译、改动文件严格类型检查、架构扫描 1,085 个生产文件、架构自测、导出白名单及两个提案的严格校验通过。Web lint 零错误，3,699 条既有警告。在 9 × 80,000、75 × 16,000、400 × 600 字符的纯文本及 JSON 工具回执上各测 60 次，规则投影耗时 P95 均低于 2 ms，不含召回和模型耗时。
+- 未调用线上推理，未验证独立 worker 和 Windows 客户端。在这些环境复核时，用相同长历史切换大小窗口并追问两次，核对请求的输出上限、摘要复用和历史原文。在生成中切换会话，确认新会话没有旧回复或多余的完成事件。线上摘要质量和实际窗口仍由服务决定。

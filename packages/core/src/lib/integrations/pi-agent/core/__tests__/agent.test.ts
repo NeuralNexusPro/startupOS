@@ -1132,6 +1132,7 @@ describe("OriginOSAgent", () => {
 		});
 
 		it("keeps the execution contract intact across a long task working chain", async () => {
+			agent.setModel({ ...basicConfig.model, contextWindow: 128_000 });
 			const internalAgent = (agent as any).agent;
 			const objective = "完成供应商准入风险分析并输出可验证的结论";
 			const history: any[] = [{

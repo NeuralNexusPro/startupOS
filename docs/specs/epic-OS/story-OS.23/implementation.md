@@ -43,3 +43,17 @@
 - 是否任意调度路径绕过 pure budget API？
 - 被截断输出是否仍泄漏敏感内容或引用不存在的工具 ID？
 - 是否把估算值误当 provider 真实 token usage？
+
+## OS.23-T3
+
+按 add-pi-semantic-compaction 扩展 context-budget.ts、core/agent.ts 和内部摘要模块。独立的真实 Pi 测试覆盖调用隔离与失败，从规则投影对照预算。审查缓存与取消边界。无持久化迁移，回滚该改动可恢复原规则。
+
+## OS.23-T4
+
+在 Core 的 Pi 集成层由 `server-config.ts` 接入内置型号及登记值，`core/agent.ts` 在投影前按当前服务解析窗口，`context-budget.ts` 保持纯计算。按 AC8 至 AC10 验证网关优先、内置回退、512K 估算、服务切换、取消与短期复用。上线不改变会话格式、IPC、工具和输出设置。回滚可撤回窗口解析和内置表，恢复原本地默认值，无需迁移。
+
+## OS.23-T3 / T4 复审修复
+
+- T3 核对 `core/runtime-history.ts` 中的助手可见性和 `context-budget.ts`、`semantic-compaction.ts` 中的工具失败判断。恢复与正常对话共用摘要可见性规则，失败回执和原始调用成组保留。
+- T4 在 `core/agent.ts` 的 Pi 派发边界核对模型窗口、历史用量与轮次有效性。将历史失效信号传给 `core/agent-completion.ts`，阻止旧判定续发。使用真实 Pi 适配器和模拟 HTTP 响应验证输出配置，插入延迟验证切换历史的时序。沿用既有授权、服务查询缓存、完成判定规则和重试次数。
+- 仅调整请求生命周期和内存中的消息副本。无需迁移存量会话，回滚时要同步复核长对话输出截断和旧轮次回写风险。

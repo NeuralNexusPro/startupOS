@@ -5,7 +5,7 @@
  * 注意：此模块只能在服务端使用（API Routes, Server Components 等）
  */
 
-import type { Model } from "@originos/pi-agent-adapter/ai";
+import type { Api, Model } from "@originos/pi-agent-adapter/ai";
 import { getModel } from "@originos/pi-agent-adapter/ai";
 import {
 	getAnthropicApiKey,
@@ -25,53 +25,35 @@ import {
 	getAzureApiVersion,
 	getAzureApiFormat,
 } from "./config";
+import { factoryWindow } from "./model-window";
 import type { RuntimeLLMConfig, RuntimeLLMFieldMapping, RuntimeLLMInputModality } from "./llm-config";
 import { normalizeRuntimeLLMConfig, normalizeRuntimeLLMFieldMapping, normalizeRuntimeLLMInputModalities } from "./llm-config";
 
 export function sanitizeBaseUrlForLogging(value: unknown): string | undefined {
-	if (typeof value !== "string" || !value.trim()) {
-		return undefined;
-	}
-	try {
-		return new URL(value).origin;
-	} catch {
-		return "configured";
-	}
+	return typeof value === "string" && value.trim() ? "configured" : undefined;
 }
 
 // ============================================================================
 // 模型创建（服务端专用）
 // ============================================================================
 
-function findRegisteredModel(provider: string, modelId: string): Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> | undefined {
+type RuntimeApi = "anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses";
+
+function findRegisteredModel(provider: string, modelId: string): Model<Api> | undefined {
 	try {
 		const model = getModel(provider, modelId);
-		return model?.id === modelId ? model as Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> : undefined;
+		return model?.id === modelId ? model : undefined;
 	} catch {
 		// Registry misses throw in pi-ai 0.80; custom endpoint aliases are legitimate.
 		return undefined;
 	}
 }
 
-function resolveModelInput(provider: string, modelId: string): RuntimeLLMInputModality[] {
-	const registered = findRegisteredModel(provider, modelId);
+function resolveModelInput(registered?: Model<Api>): RuntimeLLMInputModality[] {
 	// Preserve known text-only capabilities. For an unknown endpoint alias, transport
 	// attached images instead of silently dropping them; the endpoint can reject an
 	// unsupported input. This is not a claim that an unknown model understands images.
 	return normalizeRuntimeLLMInputModalities(registered?.input) ?? ["text", "image"];
-}
-
-// 只对智谱官方来源应用模型窗口。同名代理可能有更小的上限，单次输出仍由 maxTokens 控制。
-function resolveContextWindow(modelId: string, baseUrl?: string, fallback = 128_000): number {
-	if (!baseUrl || modelId.trim().toLowerCase() !== "glm-5.3-flash") return fallback;
-	try {
-		const { protocol, host } = new URL(baseUrl);
-		return protocol === "https:" && (host === "open.bigmodel.cn" || host === "api.z.ai")
-			? 1_000_000
-			: fallback;
-	} catch {
-		return fallback;
-	}
 }
 
 /**
@@ -87,7 +69,7 @@ export function createAnthropicModel(
 	const apiKey = options?.apiKey || getAnthropicApiKey();
 	const credentialSource = options?.credentialSource || (options?.apiKey ? "runtime.options.apiKey" : getAnthropicApiKeySource());
 	const baseModel = findRegisteredModel("anthropic", actualModelId) as Model<"anthropic-messages"> | undefined;
-	const contextWindow = resolveContextWindow(actualModelId, baseUrl, baseModel?.contextWindow);
+	const windowInfo = factoryWindow("anthropic", actualModelId, baseUrl, baseModel);
 
 	// 如果模型不在注册表中（自定义模型名如 GLM），创建自定义模型配置
 	if (!baseModel) {
@@ -103,18 +85,18 @@ export function createAnthropicModel(
 			reasoning: false,
 			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow,
+			...windowInfo,
 			maxTokens: 16384,
 		} as Model<"anthropic-messages">;
 		return applyAnthropicCredentialMetadata(customModel, apiKey, credentialSource);
 	}
 
 	if (baseUrl || apiKey) {
-		const model = { ...baseModel, contextWindow, ...(baseUrl && { baseUrl }), ...(apiKey && { apiKey }), authToken: null } as Model<"anthropic-messages">;
+		const model = { ...baseModel, ...windowInfo, ...(baseUrl && { baseUrl }), ...(apiKey && { apiKey }), authToken: null } as Model<"anthropic-messages">;
 		return applyAnthropicCredentialMetadata(model, apiKey, credentialSource);
 	}
 
-	return baseModel;
+	return { ...baseModel, ...windowInfo };
 }
 
 function applyAnthropicCredentialMetadata<TApi extends "anthropic-messages">(
@@ -177,6 +159,7 @@ export function createOpenAICompatibleModel(
 		baseUrl = `${baseUrl.replace(/\/$/, "")}/v1`;
 	}
 	const apiKey = options?.apiKey || getAnthropicApiKey();
+	const registered = findRegisteredModel("openai", actualModelId);
 	const isGatewayGlmAlias = detectGatewayGlmAlias(actualModelId);
 	const thinkingFormat = isGatewayGlmAlias
 		? "openai"
@@ -194,14 +177,14 @@ export function createOpenAICompatibleModel(
 		// switch. Marking every custom model as false made the UI say "off" while
 		// omitting the actual disable field from GLM/Qwen/DeepSeek requests.
 		reasoning: supportsThinkingControl,
-		input: resolveModelInput("openai", actualModelId),
+		input: resolveModelInput(registered),
 		cost: {
 			input: 0,
 			output: 0,
 			cacheRead: 0,
 			cacheWrite: 0,
 		},
-		contextWindow: resolveContextWindow(actualModelId, baseUrl),
+		...factoryWindow("openai", actualModelId, baseUrl, registered),
 		maxTokens: 16384,
 		...(apiKey && { apiKey }),
 		compat: {
@@ -253,7 +236,7 @@ export function detectGatewayGlmAlias(modelId: string): boolean {
 	return normalized.startsWith("ep-") && normalized.includes("glm");
 }
 
-function applyRuntimeFieldMapping<TApi extends "anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses">(
+function applyRuntimeFieldMapping<TApi extends RuntimeApi>(
 	model: Model<TApi>,
 	mapping?: RuntimeLLMFieldMapping | null,
 ): Model<TApi> {
@@ -278,13 +261,17 @@ export function createGoogleModel(
 	options?: { apiKey?: string }
 ): Model<"google"> {
 	const apiKey = options?.apiKey || getGoogleApiKey();
-	const baseModel = getModel("google", modelId as any) as Model<"google">;
-
-	if (apiKey) {
-		return { ...baseModel, apiKey } as unknown as Model<"google">;
-	}
-
-	return baseModel;
+	const registered = findRegisteredModel("google", modelId);
+	const model = registered ?? {
+		id: modelId, name: modelId, provider: "google", api: "google-generative-ai", baseUrl: "",
+		reasoning: false, input: ["text", "image"] as Model<Api>["input"], maxTokens: 16384,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	// Keep the adapter's existing "google" type alias without rewriting Pi's runtime API identifier.
+	const configured: Model<Api> = {
+		...model, ...factoryWindow("google", modelId, model.baseUrl, registered), ...(apiKey && { apiKey }),
+	};
+	return configured as Model<"google">;
 }
 
 /**
@@ -308,13 +295,15 @@ export function createAzureModel(
 	const baseUrl = options?.baseUrl || getAzureBaseUrl();
 	const apiVersion = options?.apiVersion || getAzureApiVersion();
 
-	const baseModel = findRegisteredModel("azure-openai-responses", actualDeploymentName || "gpt-4o");
+	const id = actualDeploymentName || "gpt-4o";
+	const baseModel = findRegisteredModel("azure-openai-responses", id) as Model<"azure-openai-responses"> | undefined;
+	const windowInfo = factoryWindow("azure-openai-responses", id, baseUrl, baseModel);
 
 	// 如果基础模型不存在，创建自定义
 	if (!baseModel) {
 		const customModel = {
-			id: actualDeploymentName || "gpt-4o",
-			name: actualDeploymentName || "gpt-4o",
+			id,
+			name: id,
 			api: "azure-openai-responses",
 			provider: "azure-openai-responses",
 			...(baseUrl && { baseUrl }),
@@ -322,7 +311,7 @@ export function createAzureModel(
 			reasoning: false,
 			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
+			...windowInfo,
 			maxTokens: 16384,
 			compat: {
 				azureDeploymentName: actualDeploymentName,
@@ -333,11 +322,9 @@ export function createAzureModel(
 	}
 
 	// 否则覆盖配置
-	const model = { ...baseModel } as Model<"azure-openai-responses">;
-	if (apiKey) (model as any).apiKey = apiKey;
-	if (baseUrl) model.baseUrl = baseUrl;
-
-	return model;
+	return {
+		...baseModel, ...windowInfo, ...(apiKey && { apiKey }), ...(baseUrl && { baseUrl }),
+	};
 }
 
 /**
@@ -373,6 +360,7 @@ export function createAzureChatModel(
 		}
 	}
 
+	const registered = findRegisteredModel("azure-openai-responses", actualDeploymentName);
 	const chatModel = {
 		id: actualDeploymentName,
 		name: actualDeploymentName,
@@ -381,9 +369,9 @@ export function createAzureChatModel(
 		baseUrl: `${baseUrl}?api-version=${apiVersion}`,
 		apiKey,
 		reasoning: false,
-		input: resolveModelInput("azure-openai-responses", actualDeploymentName),
+		input: resolveModelInput(registered),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
+		...factoryWindow("azure-openai-responses", actualDeploymentName, baseUrl, registered),
 		maxTokens: 16384,
 		// Azure Chat Completions 用 api-key header 而非 Authorization: Bearer
 		headers: { "api-key": apiKey },
@@ -411,11 +399,11 @@ export function createAzureChatModel(
 export function createAutoModel(
 	modelId?: string,
 	options?: { baseUrl?: string; apiKey?: string; maxTokens?: number; mapping?: RuntimeLLMFieldMapping }
-): Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> {
+): Model<RuntimeApi> {
 	const configStatus = getConfigStatus();
 	const maxTokens = options?.maxTokens ?? getLLMMaxTokens();
 
-	let model: Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses">;
+	let model: Model<RuntimeApi>;
 
 	// 如果检测到需要 OpenAI 兼容 API
 	if (configStatus.useOpenAICompatible || shouldUseOpenAICompatible()) {
@@ -458,7 +446,7 @@ export function createAutoModel(
  */
 export function createRuntimeModel(
 	llmConfig: RuntimeLLMConfig
-): Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses"> {
+): Model<RuntimeApi> {
 	const explicitVision = llmConfig.supportsVision;
 	llmConfig = normalizeRuntimeLLMConfig(llmConfig) ?? llmConfig;
 	const modelId = llmConfig.model?.trim() || undefined;
@@ -492,7 +480,7 @@ export function createRuntimeModel(
 		? anthropicAuthToken || anthropicApiKey
 		: llmConfig.authToken?.trim() || llmConfig.apiKey?.trim() || undefined;
 
-	let model: Model<"anthropic-messages" | "openai-completions" | "google" | "azure-openai-responses">;
+	let model: Model<RuntimeApi>;
 
 	if (llmConfig.provider === "openai-compatible" || llmConfig.provider === "openai") {
 		model = createOpenAICompatibleModel(modelId, options);

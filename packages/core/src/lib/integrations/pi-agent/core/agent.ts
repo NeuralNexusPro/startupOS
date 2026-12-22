@@ -8,10 +8,9 @@ import type {
 	AgentEvent,
 	AgentMessage,
 	AgentTool,
-	StreamFn,
 } from "@originos/pi-agent-adapter";
 import { Agent } from "@originos/pi-agent-adapter";
-import type { AssistantMessage, Model } from "@originos/pi-agent-adapter/ai";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@originos/pi-agent-adapter/ai";
 import * as piAi from "@originos/pi-agent-adapter/ai";
 import type {
 	OriginOSAgentConfig,
@@ -23,10 +22,13 @@ import type {
 } from "../system/config";
 import type { HealthMonitor, AgentHealthStatus } from "../health";
 import { createHealthMonitor } from "../health";
+import type { BudgetModel } from "../model-window";
+import { resolveModelWindow } from "../model-window-probe";
 import { sanitizeBaseUrlForLogging } from "../server-config";
 import {
 	CONTEXT_TOO_LARGE,
 	ContextBudgetError,
+	contextBudget,
 	groupHistory,
 	isHumanRequest,
 	isProviderContextError,
@@ -34,6 +36,7 @@ import {
 	type ContextBudgetDiagnostic,
 	type ContextRetry,
 } from "../context-budget";
+import { SemanticCompaction } from "../semantic-compaction";
 import { getLoopDetector, removeLoopDetector } from "../tools/loop-detector";
 import { findSuitableShell } from "../tools/bash-tools";
 import { getVisibleStreamDelta } from "../stream-dedupe";
@@ -75,12 +78,39 @@ import {
 	type SessionData,
 } from "./agent-factory";
 
+type RuntimeModel = Model<Api> & {
+	apiKey?: string | null;
+	authToken?: string | null;
+	credentialSource?: string;
+	credentialAuthMode?: string;
+};
+
 export type AgentCompletionPolicy = "chat_guard" | "task_runtime";
 
 export interface AgentExecutionOptions {
 	completionPolicy?: AgentCompletionPolicy;
 	internalMessage?: boolean;
 	internalMessageIndexes?: readonly number[];
+}
+
+/** Pi reuses the last nonzero assistant usage as the cost of its entire prefix. */
+function requestMessages(history: AgentMessage[], projection: ReturnType<typeof projectContext>): Context["messages"] {
+	const { messages, diagnostic } = projection;
+	if (history.length === diagnostic.retainedMessages && !diagnostic.oversizedToolResults) return messages;
+
+	// The projection retains original objects except where it omits or shortens history.
+	// Keep measurements before the first cut. Pi must estimate the changed prefix again.
+	const changedPrefix = new Set<AgentMessage>(messages);
+	for (const original of history) {
+		if (!changedPrefix.delete(original)) break;
+	}
+	return messages.map(message => message.role === "assistant" && changedPrefix.has(message) ? {
+		...message,
+		usage: {
+			input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	} : message);
 }
 
 // ============================================================================
@@ -143,6 +173,10 @@ export class OriginOSAgent {
 		timestamp?: number;
 		value: Promise<string>;
 	};
+	private readonly compaction = new SemanticCompaction();
+	private modelChanged = new AbortController();
+	// Pi's run signal ends before the completion judge and its recovery prompts.
+	private historyChanged = new AbortController();
 	private contextBudgetDiagnostic?: ContextBudgetDiagnostic;
 	private contextRetry?: ContextRetry;
 	private turnHistoryStart = 0;
@@ -206,13 +240,7 @@ export class OriginOSAgent {
 		this.healthMonitor.setStatus(AgentStatus.INITIALIZING);
 		this.setSessionContext(this.config.sessionContext ?? "");
 
-		const getRuntimeModel = (): Model<any> => {
-			const currentModel = (this.agent?.state as { model?: Model<any> } | undefined)?.model;
-			return currentModel ?? this.config?.model ?? ({} as Model<any>);
-		};
-
-		// 提取凭证：bearer 模式下 token 保留在 authToken，不能再注入 options.apiKey。
-		const initialModel = getRuntimeModel() as any;
+		const initialModel: RuntimeModel = this.config.model;
 		const modelApiKey = initialModel?.apiKey;
 		const modelAuthToken = initialModel?.authToken;
 		const modelCredentialSource = initialModel?.credentialSource;
@@ -231,25 +259,37 @@ export class OriginOSAgent {
 			credentialAuthMode: modelCredentialAuthMode || (modelApiKey?.includes?.('sk-ant-oat') ? 'oauth' : 'api-key'),
 		});
 
-		// 包装 streamFn，注入 toolChoice 确保工具调用被启用
-		const streamFnWithToolChoice: StreamFn = (model, context, options) => {
-			const opts = { ...(options || {}) } as Record<string, unknown>;
-			(opts as Record<string, unknown>)['toolChoice'] = 'auto';
-			const currentModel = (getRuntimeModel() as any) ?? model;
+		this.agent = this.createPiAgent({
+			systemPrompt: this.config.systemPrompt,
+			model: initialModel,
+			thinkingLevel: initialModel?.reasoning === false ? "off" : (this.config.thinkingLevel ?? "low"),
+			tools: this.config.tools ?? [],
+			messages: [],
+		});
+		this.state.isInitialized = true;
+		this.logStablePromptDiagnostic("initial");
+		this.healthMonitor.markAsRunning();
+	}
+
+	private createPiAgent(initialState: Pick<Agent["state"], "systemPrompt" | "model" | "thinkingLevel" | "tools" | "messages">): Agent {
+		// Pi snapshots the model at loop start. Each projection prepares exactly one dispatch,
+		// including tool continuations, without writing the resolved window back to the model.
+		let prepared: { model: RuntimeModel; changed: AbortSignal } | undefined;
+		const streamWithCredentials = (
+			currentModel: RuntimeModel, context: Context, opts: SimpleStreamOptions & { toolChoice?: "auto" },
+		) => {
+			opts.signal?.throwIfAborted();
 			const currentModelApiKey = currentModel?.apiKey;
 			const currentModelAuthToken = currentModel?.authToken;
 			const currentModelCredentialAuthMode = currentModel?.credentialAuthMode;
 			const currentModelUsesBearerAuth = currentModelCredentialAuthMode === "bearer" || currentModelCredentialAuthMode === "oauth";
-			let streamModel = {
-				...model,
-				...currentModel,
-			};
+			let streamModel: RuntimeModel = { ...currentModel };
 			if (currentModelUsesBearerAuth && currentModelAuthToken) {
 				opts['apiKey'] = currentModelAuthToken;
 				// pi-ai 的 Anthropic provider 从 options.headers 读取自定义 header（不是 model.headers），
 				// 所以 Bearer Authorization 必须放在 opts 中传递。
 				opts['headers'] = {
-					...((streamModel as any).headers ?? {}),
+					...streamModel.headers,
 					authorization: `Bearer ${currentModelAuthToken}`,
 				};
 				streamModel = {
@@ -260,43 +300,36 @@ export class OriginOSAgent {
 					provider: 'github-copilot',
 					apiKey: null,
 					authToken: null,
-				} as typeof model & { apiKey: null; authToken: null };
+				};
 			} else if (currentModelApiKey && !opts['apiKey']) {
 				opts['apiKey'] = currentModelApiKey;
 			}
-			const finalCredential = opts['apiKey'] || (streamModel as any)?.apiKey || (streamModel as any)?.authToken;
-			logInfo(`[streamFn] credential check: hasOptsApiKey=${!!opts['apiKey']}, modelApiKey=${currentModelApiKey ? 'set' : 'null'}, model.authToken=${(streamModel as any)?.authToken ? 'set' : 'null'}, bearer=${currentModelUsesBearerAuth}, hasFinalCredential=${!!finalCredential}`);
-			logInfo(`[streamFn] Calling pi-ai streamSimple with model:`, {
-				id: streamModel.id,
-				api: streamModel.api,
-				provider: streamModel.provider,
-					baseUrl: sanitizeBaseUrlForLogging((streamModel as any).baseUrl),
-				thinking: {
-					level: opts['reasoningEffort'] ?? 'off',
-					requestFormat: (streamModel as any)?.compat?.thinkingFormat ?? 'none',
-					explicitControl: Boolean((streamModel as any)?.reasoning),
-				},
-			});
-			logInfo(`[streamFn] Context messages count:`, context.messages?.length);
+			if (opts.toolChoice) {
+				const finalCredential = opts.apiKey || streamModel.apiKey || streamModel.authToken;
+				logInfo(`[streamFn] credential check: hasOptsApiKey=${!!opts.apiKey}, modelApiKey=${currentModelApiKey ? 'set' : 'null'}, model.authToken=${streamModel.authToken ? 'set' : 'null'}, bearer=${currentModelUsesBearerAuth}, hasFinalCredential=${!!finalCredential}`);
+				logInfo("[streamFn] Calling pi-ai streamSimple with model:", {
+					id: streamModel.id,
+					api: streamModel.api,
+					provider: streamModel.provider,
+					baseUrl: sanitizeBaseUrlForLogging(streamModel.baseUrl),
+					thinking: {
+						level: opts.reasoning ?? 'off',
+						requestFormat: streamModel.compat && 'thinkingFormat' in streamModel.compat
+							? streamModel.compat.thinkingFormat : 'none',
+						explicitControl: Boolean(streamModel.reasoning),
+					},
+				});
+				logInfo("[streamFn] Context messages count:", context.messages?.length);
+			}
 
 			const stream = piAi.streamSimple(streamModel, context, opts);
 
-			return currentModelUsesBearerAuth ? normalizeStreamProvider(stream, model.provider) : stream;
+			return currentModelUsesBearerAuth ? normalizeStreamProvider(stream, currentModel.provider) : stream;
 		};
 
-		// 检查模型是否支持 thinking（reasoning: false 表示不支持）
-		const modelReasoning = (this.config.model as any)?.reasoning;
-		const thinkingLevel = modelReasoning === false ? "off" : (this.config.thinkingLevel ?? "low");
-
-		this.agent = new Agent({
+		const agent: Agent = new Agent({
 			sessionId: this.sessionId,
-			initialState: {
-				systemPrompt: this.config.systemPrompt,
-				model: this.config.model,
-				thinkingLevel,
-				tools: this.config.tools ?? [],
-				messages: [],
-			},
+			initialState,
 			// Pi calls transformContext before every request, including tool continuations.
 			// Its default convertToLlm only filters non-provider roles. Never trim the projected tail.
 			beforeToolCall: async ({ toolCall }) => {
@@ -306,53 +339,72 @@ export class OriginOSAgent {
 				}
 				return undefined;
 			},
-			transformContext: async (history) => {
+			transformContext: async (history, signal) => {
+				signal?.throwIfAborted();
 				// Recovery instructions from prior turns must not influence the next user request.
 				const messages = history.filter((message, index) =>
 					index >= this.turnHistoryStart || message.role !== "user" || !this.hiddenMessages.has(message)
 					|| getMessageText(message).startsWith("[Internal Task Runtime]"));
-				const turnRecall = await this.prefetchTurnContext(messages);
-				const state = this.agent!.state;
+				const turnRecall = await this.prefetchTurnContext(messages, signal);
+				signal?.throwIfAborted();
+				const { state } = agent;
+				// A switch interrupts only this waiter. Resolve again before projecting onto the new service.
+				let changed: AbortSignal;
+				let model: BudgetModel;
+				do {
+					changed = this.modelChanged.signal;
+					model = await resolveModelWindow(state.model, signal ? AbortSignal.any([signal, changed]) : changed);
+					signal?.throwIfAborted();
+				} while (changed.aborted);
+				const requestModel = { ...state.model, ...model, contextWindow: contextBudget(model).contextWindow };
 				try {
-					const projection = projectContext({
-						messages, model: state.model, stableSystem: state.systemPrompt,
+					const input = {
+						messages, model, stableSystem: state.systemPrompt,
 						sessionContext: this.sessionContext, tools: state.tools, turnRecall,
 						loopWarning: this.loopWarning, retry: this.contextRetry,
-					});
+					};
+					// An explicit continue() replays existing input without appending a prompt.
+					const projection = history.length <= this.turnHistoryStart || this.chatRecovery
+						? projectContext(input)
+						: await this.compaction.project(
+							input, (context, options) => streamWithCredentials(requestModel, context, options).result(),
+							signal, this.hiddenMessages,
+						);
+					signal?.throwIfAborted();
+					changed.throwIfAborted();
+					prepared = { model: requestModel, changed };
 					this.recordBudget(projection.diagnostic);
 					this.contextTokenEstimate = estimateAgentContextTokens({
 						stableSystem: state.systemPrompt, sessionContext: this.sessionContext,
 						turnRecall, history: messages,
 					});
-					return projection.messages;
+					return requestMessages(history, projection);
 				} catch (error) {
 					if (error instanceof ContextBudgetError) this.recordBudget(error.diagnostic);
 					throw error;
 				}
 			},
-			// 提供 getApiKey 回调，确保 API key 可用于所有 provider
-			getApiKey: async (_provider: string) => {
-				// 优先使用当前模型配置中的 API key，支持 setModel() 后热切换
-				return (getRuntimeModel() as any)?.apiKey;
-			},
+			// Bind the credential and window to the same projection even on a model switch.
+			getApiKey: () => prepared?.model.apiKey ?? undefined,
 			// 使用包装的 streamFn 注入 toolChoice
-			streamFn: streamFnWithToolChoice,
+			streamFn: (model, context, options) => {
+				const request = prepared;
+				prepared = undefined;
+				request?.changed.throwIfAborted();
+				return streamWithCredentials(request?.model ?? model, context, { ...options, toolChoice: "auto" });
+			},
 		});
 
 		// 订阅 Agent 事件并转发到我们的事件发射器
-		this.agent.subscribe((event) => {
+		agent.subscribe((event) => {
+			if (agent !== this.agent) return;
 			this.handleAgentEvent(event);
 			this.routeAgentEvent(event);
 		});
-
-		this.state.isInitialized = true;
-		this.logStablePromptDiagnostic("initial");
-
-		// 标记为运行状态
-		this.healthMonitor.markAsRunning();
+		return agent;
 	}
 
-	private async prefetchTurnContext(messages: AgentMessage[]): Promise<string> {
+	private async prefetchTurnContext(messages: AgentMessage[], signal?: AbortSignal): Promise<string> {
 		if (!this.turnContextProvider) return "";
 		const index = messages.map(isHumanRequest).lastIndexOf(true);
 		const message = messages[index];
@@ -365,7 +417,20 @@ export class OriginOSAgent {
 				(timestamp === undefined || cached.index !== index || cached.timestamp !== timestamp))) {
 				this.turnContextCache = { message, index, timestamp, value: this.turnContextProvider(query) };
 			}
-			return await this.turnContextCache!.value;
+			const { value } = this.turnContextCache!;
+			if (!signal) return await value;
+			// Providers have no cancellation parameter. Stop waiting even if one never settles.
+			let stop: (() => void) | undefined;
+			const interrupted = new Promise<string>((resolve) => {
+				stop = () => resolve("");
+				if (signal.aborted) stop();
+				else signal.addEventListener("abort", stop, { once: true });
+			});
+			try {
+				return await Promise.race([value, interrupted]);
+			} finally {
+				if (stop) signal.removeEventListener("abort", stop);
+			}
 		} catch (error) {
 			console.warn("[OriginOSAgent] Turn context prefetch failed", {
 				sessionId: this.sessionId,
@@ -409,7 +474,9 @@ export class OriginOSAgent {
 
 	/** A failed Pi run already owns the user input and every completed tool. Only prompt for continuation. */
 	private async runWithContextRetry(start: () => Promise<void>): Promise<void> {
+		const { signal } = this.historyChanged;
 		await start();
+		if (signal.aborted) return;
 		if (this.lastModelError && this.contextRetry?.reason === "provider_context_error") {
 			this.lastModelError = null;
 			const resume: AgentMessage = {
@@ -418,6 +485,7 @@ export class OriginOSAgent {
 			};
 			this.hiddenMessages.add(resume);
 			await this.agent!.prompt(resume);
+			if (signal.aborted) return;
 			if (this.pendingCompletionCandidate?.text.trim() === "") {
 				this.pendingCompletionCandidate = null;
 				this.lastModelError = new Error(CONTEXT_TOO_LARGE);
@@ -590,6 +658,7 @@ export class OriginOSAgent {
 	private createCompletionCtx(): AgentCompletionContext {
 		const self = this;
 		return {
+			historySignal: this.historyChanged.signal,
 			get chatRecovery() { return self.chatRecovery; },
 			set chatRecovery(value) { self.chatRecovery = value; },
 			get pendingCompletionCandidate() {
@@ -647,8 +716,9 @@ export class OriginOSAgent {
 	private async runTurn(start: () => Promise<void>): Promise<void> {
 		const run = () => this.runWithContextRetry(start);
 		if (this.activeCompletionPolicy === "task_runtime") {
+			const { signal } = this.historyChanged;
 			await run();
-			this.throwIfModelStreamFailed();
+			if (!signal.aborted) this.throwIfModelStreamFailed();
 		} else if (this.isEmptyStopRecoveryEnabled()) {
 			await this.runWithEmptyStopRecovery(run);
 		} else {
@@ -982,6 +1052,7 @@ export class OriginOSAgent {
 			throw new Error("Agent 已销毁");
 		}
 
+		const { signal } = this.historyChanged;
 		let imageContent: ChatImageContent[] | undefined;
 		let imageCount = 0;
 		let imageBytes = 0;
@@ -989,6 +1060,7 @@ export class OriginOSAgent {
 			assertChatVision(this.agent.state.model);
 			const refs = images.filter((item): item is ChatImageReference => 'path' in item);
 			imageContent = refs.length ? await readChatImages(this.chatImageRoot ?? this.projectContext.currentPath, refs) : images as ChatImageContent[];
+			if (signal.aborted) return;
 			imageCount = imageContent.length;
 			imageBytes = imageContent.reduce((sum, image) => sum + Buffer.byteLength(image.data, "base64"), 0);
 			if (imageCount > CHAT_IMAGE_LIMITS.maxCount || imageBytes > CHAT_IMAGE_LIMITS.maxTotalBytes
@@ -1025,9 +1097,11 @@ export class OriginOSAgent {
 			try { restored = await readChatImages(this.chatImageRoot ?? this.projectContext.currentPath, stored.metadata.images); }
 			catch (error) {
 				// Deleted or changed historical uploads must not block a later text-only turn.
+				if (signal.aborted) return;
 				if (error instanceof ChatImageError) continue;
 				throw error;
 			}
+			if (signal.aborted) return;
 			const size = restored.reduce((sum, image) => sum + Buffer.byteLength(image.data, 'base64'), 0);
 			if (imageBytes + size > CHAT_IMAGE_LIMITS.maxTotalBytes) continue;
 			stored.content = [{ type: 'text', text: String(stored.content) }, ...restored];
@@ -1091,7 +1165,7 @@ export class OriginOSAgent {
 		} finally {
 			this.activeOperationCount -= 1;
 			this.lastOperationFinishedAt = Date.now();
-			this.activeCompletionPolicy = "chat_guard";
+			if (!this.isBusy()) this.activeCompletionPolicy = "chat_guard";
 		}
 	}
 
@@ -1118,7 +1192,7 @@ export class OriginOSAgent {
 		} finally {
 			this.activeOperationCount -= 1;
 			this.lastOperationFinishedAt = Date.now();
-			this.activeCompletionPolicy = "chat_guard";
+			if (!this.isBusy()) this.activeCompletionPolicy = "chat_guard";
 		}
 	}
 
@@ -1213,6 +1287,12 @@ export class OriginOSAgent {
 		if (!this.agent) {
 			throw new Error("Agent 未初始化");
 		}
+		// The launcher can reapply the same configuration on each new user turn.
+		if (!isDeepStrictEqual(this.agent.state.model, model)) {
+			this.compaction.reset();
+			this.modelChanged.abort();
+			this.modelChanged = new AbortController();
+		}
 		this.agent.state.model = model;
 	}
 
@@ -1259,10 +1339,7 @@ export class OriginOSAgent {
 	 * 清空所有消息
 	 */
 	clearMessages(): void {
-		if (!this.agent) {
-			throw new Error("Agent 未初始化");
-		}
-		this.agent.state.messages = [];
+		this.replaceMessages([]);
 	}
 
 	/**
@@ -1272,7 +1349,23 @@ export class OriginOSAgent {
 		if (!this.agent) {
 			throw new Error("Agent 未初始化");
 		}
-		this.agent.state.messages = messages;
+		this.historyChanged.abort();
+		this.historyChanged = new AbortController();
+		// Pi appends a terminal assistant message even when a cancelled transform throws.
+		// Give the replacement history its own Pi state before the old loop unwinds.
+		if (this.agent.signal) {
+			const { model, systemPrompt, thinkingLevel, tools } = this.agent.state;
+			this.abort();
+			this.agent = this.createPiAgent({ model, systemPrompt, thinkingLevel, tools, messages });
+			this.state.uiState.isThinking = false;
+			this.state.uiState.activeTools = [];
+			this.healthMonitor.markProcessingEnd();
+		} else {
+			this.agent.state.messages = messages;
+		}
+		this.compaction.reset();
+		this.turnContextCache = undefined;
+		this.contextBudgetDiagnostic = undefined;
 	}
 
 	/**
@@ -1287,7 +1380,7 @@ export class OriginOSAgent {
 			toRestorableRuntimeModel(this.agent.state.model),
 			this.sessionId,
 		);
-		this.agent.state.messages = runtimeMessages;
+		this.replaceMessages(runtimeMessages);
 		return runtimeMessages.length;
 	}
 
@@ -1364,6 +1457,9 @@ export class OriginOSAgent {
 		if (this.sessionId) {
 			removeLoopDetector(this.sessionId);
 		}
+		this.historyChanged.abort();
+		if (this.agent?.signal) this.abort();
+		this.compaction.reset();
 		this.isDestroyed = true;
 		this.eventEmitter.clear();
 		this.healthMonitor.markAsStopped();

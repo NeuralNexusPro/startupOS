@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { AgentMessage } from '@originos/pi-agent-adapter';
 import type { AssistantMessage } from '@originos/pi-agent-adapter/ai';
 import { contextBudget, projectContext, ContextBudgetError } from '../context-budget';
@@ -30,7 +30,12 @@ function receipt(toolCallId: string, text: string, isError = false): AgentMessag
 
 describe('Pi context budget', () => {
   it('triggers at exactly 75%, with a tighter cap when the output reserve dominates', () => {
-    expect(contextBudget({})).toMatchObject({ contextWindow: 128_000, fallbackWindow: true });
+    expect(contextBudget({})).toMatchObject({
+      contextWindow: 512_000, triggerTokens: 384_000, windowSource: 'fallback', fallbackWindow: true,
+    });
+    expect(contextBudget(model)).toMatchObject({
+      contextWindow: 128_000, triggerTokens: 96_000, windowSource: 'explicit', fallbackWindow: false,
+    });
     expect(contextBudget({ ...model, maxTokens: 40_000 })).toMatchObject({
       triggerTokens: 84_000, usableTokens: 84_000, safetyReserveTokens: 4_000,
     });
@@ -40,6 +45,16 @@ describe('Pi context budget', () => {
     expect(at(95_999).diagnostic.reason).toBe('within_budget');
     expect(at(96_000).diagnostic).toMatchObject({ reason: 'pressure', omittedMessages: 1 });
     expect(at(96_000).messages).toEqual([messages[1]]);
+  });
+
+  it('distinguishes an explicit 512K window and never enlarges a small window to fit the output', () => {
+    expect(contextBudget({ contextWindow: 512_000 })).toMatchObject({ windowSource: 'explicit', fallbackWindow: false });
+    for (const contextWindow of [0, -1, 2.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(contextBudget({ contextWindow })).toMatchObject({ contextWindow: 512_000, fallbackWindow: true });
+    }
+    const small = { contextWindow: 16_384, maxTokens: 16_384 };
+    expect(contextBudget(small)).toMatchObject({ contextWindow: 16_384, triggerTokens: 0, fallbackWindow: false });
+    expect(() => projectContext({ messages: [user('task')], model: small })).toThrow(ContextBudgetError);
   });
 
   it('projects nine large results under budget before 20 messages, from unchanged originals each time', () => {
@@ -54,6 +69,71 @@ describe('Pi context budget', () => {
     expect(JSON.stringify(projection.messages)).not.toContain('1'.repeat(10_000));
     expect(projectContext({ messages, model })).toEqual(projection);
     expect(JSON.stringify(messages)).toEqual(source);
+  });
+
+  it('caps a single receipt only above 40% of the usable input limit, including its header', () => {
+    const constrained = { contextWindow: 10_000, maxTokens: 4_500 };
+    // The output reserve reduces the limit to 5,000. The receipt header costs 4 + 2 + 1.
+    const project = (size: number) => projectContext({
+      model: constrained, messages: [user('task'), call('abc'), receipt('abc', '文'.repeat(size))],
+    });
+    expect(project(1_993).diagnostic).toMatchObject({ reason: 'within_budget', oversizedToolResults: 0 });
+    const above = project(1_994);
+    expect(above.diagnostic).toMatchObject({ reason: 'oversized_tool', oversizedToolResults: 1 });
+    expect(above.messages.at(-1)).not.toHaveProperty('details');
+    expect(JSON.stringify(above.messages.at(-1))).toContain('调用 ID abc，原文 1994 字符');
+  });
+
+  it('keeps a parallel batch as markers when even the shortened excerpts cannot fit', () => {
+    const original = '正文'.repeat(2_000);
+    const messages = [user('task'), call('a', 'b'), receipt('b', original, true), receipt('a', original)];
+    const result = projectContext({
+      model: { contextWindow: 4_096, maxTokens: 512 }, stableSystem: '文'.repeat(2_500), messages,
+    });
+    expect(result.diagnostic).toMatchObject({ retainedMessages: 4, oversizedToolResults: 2, omittedMessages: 0 });
+    expect(result.diagnostic.retainedTokens).toBeLessThan(result.diagnostic.budget.limit);
+    expect(result.messages.slice(-3)).toMatchObject([
+      messages[1], { toolCallId: 'b', isError: true }, { toolCallId: 'a', isError: false },
+    ]);
+    const projected = JSON.stringify(result.messages);
+    expect(projected).toContain('调用 ID b，原文 4000 字符，0 张图，含失败信息');
+    expect(projected).toContain('调用 ID a，原文 4000 字符');
+    expect(projected).not.toContain('正文');
+    expect(messages.slice(-2)).toEqual([receipt('b', original, true), receipt('a', original)]);
+  });
+
+  it('retains the last structured tool failure even after a later successful call', () => {
+    const failed = { ...receipt('build', 'permission denied'), details: { success: false, exitCode: 1 } };
+    const messages = [
+      call('build'), failed, user('文'.repeat(4_000)),
+      user('check status'), call('status'), receipt('status', 'ok'), reply('done'), user('continue'),
+    ];
+    const result = projectContext({ model: { contextWindow: 4_096, maxTokens: 512 }, messages });
+    expect(result.messages).toEqual(expect.arrayContaining([call('build'), failed]));
+  });
+
+  it.each([
+    { success: false }, { exitCode: 127 }, { error: 'permission denied' },
+  ])('retains the full batch and marks a truncated failure on retry (%j)', details => {
+    const body = JSON.stringify({ log: 'x'.repeat(100_000) });
+    const failed = { ...receipt('build', body), details: { ...details, stderr: 'private-details' } };
+    const check = { ...receipt('check', 'ok'), details: { success: true, exitCode: 0, error: ' ' } };
+    const batch = [call('build', 'lint'), receipt('lint', 'ok'), failed];
+    const messages = [...batch, user('文'.repeat(4_000)), user('task'), call('check'), check];
+    const original = JSON.stringify(messages);
+    const parse = vi.spyOn(JSON, 'parse');
+    const result = projectContext({
+      messages, model: { contextWindow: 4_096, maxTokens: 512 },
+      retry: { reason: 'provider_context_error', previousTokens: 1_000 },
+    });
+    expect(parse.mock.calls.some(([text]) => text === body)).toBe(false);
+    expect(result.messages.slice(0, 2)).toEqual(batch.slice(0, 2));
+    const summary = result.messages[2];
+    expect(summary).toMatchObject({ role: 'toolResult', toolCallId: 'build' });
+    expect(summary).not.toHaveProperty('details');
+    expect(JSON.stringify(summary)).toContain('含失败信息');
+    expect(JSON.stringify(result)).not.toContain('private-details');
+    expect(JSON.stringify(messages)).toBe(original);
   });
 
   it('keeps complete parallel batches and removes incomplete, duplicate, or unrelated results', () => {

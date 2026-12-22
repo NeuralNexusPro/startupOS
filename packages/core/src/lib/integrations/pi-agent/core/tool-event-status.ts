@@ -80,19 +80,25 @@ function getReason(record: UnknownRecord, exitCode?: number | null): string | un
 		: undefined;
 }
 
+function isStructuredToolFailure(value: unknown): boolean {
+	const record = asRecord(value);
+	return !!record && (record["success"] === false
+		|| (typeof record["exitCode"] === "number" && record["exitCode"] !== 0)
+		|| (typeof record["error"] === "string" && record["error"].trim().length > 0));
+}
+
+/** Replaying history must not parse potentially large tool bodies. */
+export function hasToolFailureStatus(receipt: { isError?: boolean; details?: unknown }): boolean {
+	return receipt.isError === true || isStructuredToolFailure(receipt.details) || isStructuredToolFailure(receipt);
+}
+
 export function getToolEventStatus(event: {
 	isError?: boolean;
 	result?: unknown;
 }): ToolEventStatus {
 	for (const candidate of getStructuredResult(event.result)) {
-		const exitCode = typeof candidate["exitCode"] === "number"
-			? candidate["exitCode"]
-			: undefined;
-		const failed = candidate["success"] === false
-			|| (exitCode !== undefined && exitCode !== 0)
-			|| (typeof candidate["error"] === "string" && candidate["error"].trim().length > 0);
-
-		if (failed) {
+		if (isStructuredToolFailure(candidate)) {
+			const exitCode = typeof candidate["exitCode"] === "number" ? candidate["exitCode"] : undefined;
 			return {
 				failed: true,
 				exitCode,
