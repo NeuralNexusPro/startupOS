@@ -127,6 +127,20 @@ const tool = { toolCallId: 'tool-1', toolName: 'preview' };
 const question = { toolCallId: 'question-1', toolName: 'ask_user_question' };
 
 describe('OS.26 assistant window', () => {
+  it('T09/T13 leaves renderer destruction to Electron without registering Web listeners or sending DELETE', async () => {
+    const { manager, watches, streams } = fixture();
+    const addEventListener = vi.fn();
+    Object.assign(window, { addEventListener, removeEventListener: vi.fn() });
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    await manager.select('A');
+    await manager.send('A', 'hello');
+    manager.dispose();
+    expect(addEventListener).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(watches.size + streams.size).toBe(0);
+  });
+
   it.each(['A', 'B'])('T01 accepts both questions before the first delta, %s settles first', async first => {
     const { manager, calls, requests, streams, watches, finish, contents, summary } = fixture();
     const events: string[] = [];
