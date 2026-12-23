@@ -40,6 +40,9 @@ export class AssistantTurn {
     this.target = { sessionId: channel.id, streamId: requestId(), requestId: requestId() };
     this.first = channel.read().messages.length;
     this.renderer = new StreamRenderScheduler({
+      // Browser timer methods must not receive the scheduler as their receiver.
+      setTimer: (callback, delay) => globalThis.setTimeout(callback, delay),
+      clearTimer: timer => globalThis.clearTimeout(timer),
       onCommit: (content, isStreaming) => {
         if (this.closed) return;
         const messages = channel.read().messages.slice();

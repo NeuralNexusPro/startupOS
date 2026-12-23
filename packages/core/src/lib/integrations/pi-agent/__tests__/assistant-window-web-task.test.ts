@@ -36,8 +36,8 @@ function gate() {
 const windows: SessionManager[] = [];
 afterEach(() => {
   windows.splice(0).forEach(manager => manager.dispose());
-  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 // Real V1 fetch, SSE decoder and abort signals. Fail immediately on admission
@@ -157,6 +157,56 @@ function webDocument() {
   const mayLeave = () => page.dispatchEvent(new Event('beforeunload', { cancelable: true }));
   return { page, added, removed, hide, mayLeave, ...web() };
 }
+
+it('T02 renders a long Web delta across switches and clears browser timers on final flush and disposal', async () => {
+  vi.useFakeTimers();
+  // Chromium rejects timer methods invoked with a scheduler instance as their receiver.
+  const timers = {
+    apply(timer: typeof setTimeout | typeof clearTimeout, receiver: unknown, args: unknown[]) {
+      if (receiver != null && receiver !== globalThis) throw new TypeError('Illegal invocation');
+      return Reflect.apply(timer, globalThis, args);
+    },
+  };
+  vi.stubGlobal('setTimeout', new Proxy(globalThis.setTimeout, timers));
+  vi.stubGlobal('clearTimeout', new Proxy(globalThis.clearTimeout, timers));
+  const { manager, chats, requests, streamEvent } = webDocument();
+  const reply = (id: string) => manager.state.sessions.get(id)?.messages[1];
+  for (const id of ['A', 'B']) {
+    await manager.select(id);
+    expect(await manager.send(id, 'hello')).toBe(true);
+  }
+  await manager.select('A');
+  const idleTimers = vi.getTimerCount();
+  streamEvent('A', { type: 'text_delta', data: { delta: 'A-progress' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reply('A')?.content).toBe('A-pr');
+  await manager.select('B');
+  await vi.advanceTimersByTimeAsync(64);
+  expect(reply('A')).toMatchObject({ content: 'A-progress', isStreaming: true });
+  expect(reply('B')).toBeUndefined();
+  expect(chats.size).toBe(2);
+
+  streamEvent('B', { type: 'text_delta', data: { delta: 'B-progress' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vi.getTimerCount()).toBe(idleTimers + 1);
+  streamEvent('B', { type: 'done', data: { content: 'B-progress-final' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reply('B')).toMatchObject({ content: 'B-progress-final', isStreaming: false });
+  expect(vi.getTimerCount()).toBe(idleTimers);
+  streamEvent('B', { type: 'settled', data: {
+    ...assistantTurnRef(requests('send')[1]!), kind: 'chat', state: 'completed', saved: true,
+  } });
+  streamEvent('A', { type: 'text_delta', data: { delta: '-more' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect([...chats.keys()]).toEqual(['A']);
+  expect(vi.getTimerCount()).toBe(idleTimers + 1);
+  manager.dispose();
+  expect(vi.getTimerCount()).toBe(0);
+  expect(chats.size).toBe(0);
+  expect(requests('send')).toHaveLength(2);
+  expect(requests('status')).toHaveLength(0);
+  expect(requests('stop')).toHaveLength(0);
+});
 
 describe('Web task subscriptions', () => {
   it('T13 rotates 12 idle histories within six connections and retains A/B through status, cancel and close', async () => {
