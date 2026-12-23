@@ -1,3 +1,6 @@
+import { currentToolCall, type ToolExecutionContext } from "./execution-scope";
+export type { ToolExecutionContext } from "./execution-scope";
+
 /**
  * 工具执行上下文管理器
  * 提供工具执行时需要的上下文信息
@@ -6,57 +9,76 @@
  * workingDirectory 由上游（agent-manager）统一解析后传入。
  */
 
-/**
- * 工具执行上下文
- */
-export interface ToolExecutionContext {
-	/**
-	 * 会话ID
-	 */
-	sessionId?: string;
-
-	/** Trusted runtime ownership. Tool parameters must never override these values. */
-	projectId?: string;
-	entryId?: string;
-	agentType?: string;
-
-	/**
-	 * 工具执行时的工作目录 — 唯一基准路径
-	 * 由 agent-manager 在创建会话时根据 agentType/agentBaseDir 统一解析
-	 */
-	workingDirectory?: string;
+interface ToolSession {
+	readonly lifetime: AbortController;
+	context?: Readonly<ToolExecutionContext>;
 }
 
-/**
- * 上下文管理器类
- */
 class ToolContextManager {
-	private contexts = new Map<string, ToolExecutionContext>();
+	private contexts = new Map<string, ToolSession>();
 	private defaultContext: ToolExecutionContext = {};
 
+	// PersistentAgent 先安装工具再注入上下文。绑定持有这一代会话的引用，
+	// 同代刷新只影响下次调用，移除后复用 ID 也不能重新激活旧工具。
+	private sessionFor(sessionId: string): ToolSession {
+		if (!sessionId.trim()) throw new Error("TOOL_CONTEXT_MISSING");
+		let session = this.contexts.get(sessionId);
+		if (!session) {
+			session = { lifetime: new AbortController() };
+			this.contexts.set(sessionId, session);
+		}
+		return session;
+	}
+
+	bindSession(sessionId: string) {
+		const parent = currentToolCall();
+		if (parent && parent.context.sessionId !== sessionId) throw new Error("TOOL_CONTEXT_MISMATCH");
+		const session = this.sessionFor(sessionId);
+		return {
+			lifetime: session.lifetime.signal,
+			get context() { return session.context; },
+		};
+	}
+
 	setContext(sessionId: string, context: ToolExecutionContext): void {
-		this.contexts.set(sessionId, context);
+		if (context.sessionId !== undefined && context.sessionId !== sessionId) {
+			throw new Error("TOOL_CONTEXT_MISMATCH");
+		}
+		const session = this.sessionFor(sessionId);
+		session.context = Object.freeze({ ...context, sessionId });
 	}
 
 	getContext(sessionId?: string): ToolExecutionContext {
-		if (!sessionId) {
-			return this.defaultContext;
+		const call = currentToolCall();
+		if (call) {
+			if (sessionId !== undefined && sessionId !== call.context.sessionId) {
+				throw new Error("TOOL_CONTEXT_MISMATCH");
+			}
+			return call.context;
 		}
-		return this.contexts.get(sessionId) || this.defaultContext;
+
+		// 仅兼容未绑定的旧调用。显式查找缺失的会话时不能借用默认权限。
+		if (sessionId === undefined) return this.defaultContext;
+		return this.contexts.get(sessionId)?.context ?? {};
 	}
 
 	removeContext(sessionId: string): void {
+		const session = this.contexts.get(sessionId);
 		this.contexts.delete(sessionId);
+		if (this.defaultContext.sessionId === sessionId) this.defaultContext = {};
+		session?.lifetime.abort();
 	}
 
 	clear(): void {
+		const sessions = [...this.contexts.values()];
 		this.contexts.clear();
+		this.defaultContext = {};
+		for (const session of sessions) session.lifetime.abort();
 	}
 
 	setDefaultContext(context: ToolExecutionContext): void {
-		this.defaultContext = context;
+		this.defaultContext = Object.freeze({ ...context });
 	}
-
 }
 
 const globalContextManager = new ToolContextManager();
