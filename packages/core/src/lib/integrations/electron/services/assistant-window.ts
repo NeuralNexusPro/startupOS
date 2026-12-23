@@ -2,6 +2,7 @@ import { getElectronBridge, isElectron } from '../env';
 import {
   ASSISTANT_WINDOW_VERSION,
   assistantWindowFailure,
+  parseAssistantWindowDetach,
   parseAssistantWindowRequest,
   readAssistantStreamFrame,
   readAssistantTaskEvent,
@@ -9,12 +10,33 @@ import {
   type AssistantStreamEventV1,
   type AssistantTaskEventV1,
   type AssistantWindowFailureV1,
+  type AssistantWindowIdentityV1,
   type AssistantWindowOperation,
   type AssistantWindowRequestV1,
   type AssistantWindowResponseV1,
 } from '../../pi-agent/assistant-window';
 
 export const ASSISTANT_WINDOW_ENDPOINT = '/api/agent/sessions/window';
+
+/** Best effort during Web document teardown. Normal closes still require preflight and confirmation. */
+export function detachAssistantWindowDocument(identity: AssistantWindowIdentityV1): void {
+  try {
+    if (typeof window === 'undefined' || isElectron()) return;
+    const body = parseAssistantWindowDetach({ version: ASSISTANT_WINDOW_VERSION, window: identity });
+    if (!body) return;
+    void fetch(ASSISTANT_WINDOW_ENDPOINT, {
+      method: 'DELETE',
+      mode: 'same-origin',
+      credentials: 'same-origin',
+      redirect: 'error',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch(() => undefined);
+  } catch {
+    // A closing document may no longer be able to start a request.
+  }
+}
 
 type StreamRequest = AssistantWindowRequestV1<'send' | 'task-watch'>;
 type ControlRequest = AssistantWindowRequestV1<Exclude<AssistantWindowOperation, StreamRequest['op']>>;

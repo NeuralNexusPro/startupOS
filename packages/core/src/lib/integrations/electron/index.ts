@@ -25,12 +25,14 @@ export {
   assistantTurnRef,
   assistantWindowFailure,
   assistantWindowSuccess,
+  parseAssistantWindowDetach,
   parseAssistantWindowRequest,
   isAssistantWindowErrorCode,
 } from '../pi-agent/assistant-window';
 export type {
   AssistantWindowScopeV1,
   AssistantWindowIdentityV1,
+  AssistantWindowDetachV1,
   AssistantTurnV1,
   AssistantWindowOperation,
   AssistantWindowRequestV1,
@@ -144,6 +146,7 @@ export type { LocalAgentConfig, LocalAgentEventEnvelope } from './local-agent';
 
 export {
   ASSISTANT_WINDOW_ENDPOINT,
+  detachAssistantWindowDocument,
   requestAssistantWindow,
   sendAssistantWindowStream,
   watchAssistantWindowTask,
