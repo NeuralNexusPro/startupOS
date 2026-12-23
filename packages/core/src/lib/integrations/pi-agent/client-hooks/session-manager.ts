@@ -41,6 +41,8 @@ export class SessionManager {
   private readonly controllers = new Map<string, Controller>();
   private readonly selections = new Map<string, Promise<boolean>>();
   private readonly releases = new Map<string, Promise<boolean>>();
+  private readonly unused = new Set<string>();
+  private selectionUnconfirmed = false;
   private readonly listeners = new Set<EventListener>();
   private readonly subscriptions = new Set<() => void>();
   private readonly close: AssistantWindowClose;
@@ -181,7 +183,7 @@ export class SessionManager {
     const seq = this.state.selectionSeq + 1;
     this.store.setState({ switchingId: id, selectionSeq: seq, selectionError: null });
     // Serialize work for the same binding only. A slow A never queues B behind it.
-    const prior = this.releases.get(id) ?? this.selections.get(id);
+    const prior = this.selections.get(id) ?? this.releases.get(id);
     const pending = this.activate(id, seq, prior, options).finally(() => {
       if (this.selections.get(id) === pending) this.selections.delete(id);
     });
@@ -189,10 +191,28 @@ export class SessionManager {
     return pending;
   }
 
+  // A superseded select can already have committed on the host. Fence it
+  // with a newer sequence before enabling input on the preserved foreground.
+  private async repairSelection(error: AssistantWindowState['selectionError']): Promise<void> {
+    const { selectedId, selectionSeq } = this.state;
+    if (!this.selectionUnconfirmed || !this.open || !selectedId || !this.owner) {
+      this.store.setState({ selectionError: error, switchingId: null });
+      return;
+    }
+    const seq = selectionSeq + 1;
+    this.store.setState({ selectionSeq: seq, switchingId: selectedId });
+    const result = await requestAssistantWindow({
+      ...command(this.owner), op: 'select', sessionId: selectedId, selectionSeq: seq,
+    });
+    if (this.disposed || this.state.selectionSeq !== seq || this.state.close.phase === 'closed') return;
+    this.selectionUnconfirmed = !result.success;
+    this.store.setState({ switchingId: null, selectionError: result.success === false ? result.error : error });
+  }
+
   private async activate(id: string, seq: number, prior?: Promise<boolean>, options?: AssistantCreateOptions): Promise<boolean> {
     const current = () => !this.disposed && this.state.close.phase !== 'closed' && this.state.selectionSeq === seq;
-    const fail = (error: AssistantWindowState['selectionError']) => {
-      if (current()) this.store.setState({ selectionError: error, switchingId: null });
+    const fail = async (error: AssistantWindowState['selectionError']) => {
+      if (current()) await this.repairSelection(error);
       return false;
     };
     if (prior) await prior;
@@ -202,34 +222,40 @@ export class SessionManager {
     const existing = this.controllers.get(id);
     let snapshot: AssistantWindowSessionV1 | undefined;
     let releasable = false;
+    const abandon = async (error: AssistantWindowState['selectionError']) => {
+      if (releasable) await this.releaseUnused(owner, id);
+      return fail(error);
+    };
     if (!existing) {
+      if (this.unused.has(id)) {
+        if (!await this.releaseUnused(owner, id)) return fail(failure('RELEASE_FAILED'));
+        if (!current() || !this.open) return fail(failure('WINDOW_CLOSING'));
+      }
       const base = { ...command(owner), sessionId: id };
       const load = await requestAssistantWindow(options
         ? { ...options, ...base, op: 'create' }
         : { ...base, op: 'restore' });
-      if (!current()) return false;
       if (load.success === false) return fail(load.error);
-      if (!validDisplay(load.data)) return fail(failure('CORRUPT_SESSION'));
+      // Successful load already reserved and pinned the runtime, before bind.
+      releasable = true;
+      if (!current() || !this.open) return abandon(failure('WINDOW_CLOSING'));
+      if (!validDisplay(load.data)) return abandon(failure('CORRUPT_SESSION'));
       snapshot = load.data;
-      if (!this.open) return fail(failure('WINDOW_CLOSING'));
       const binding = await requestAssistantWindow({ ...command(owner), sessionId: id, op: 'bind' });
-      if (binding.success === false) return fail(binding.error);
+      if (binding.success === false) return abandon(binding.error);
       releasable = !binding.data.execution || binding.data.execution.saved;
-      if (!current() || !this.open) {
-        if (releasable) await this.releaseUnused(owner, id);
-        return fail(failure('WINDOW_CLOSING'));
-      }
+      if (!current() || !this.open) return abandon(failure('WINDOW_CLOSING'));
     }
 
+    this.selectionUnconfirmed = true;
     const result = await requestAssistantWindow({ ...command(owner), op: 'select', sessionId: id, selectionSeq: seq });
     if (!current() || result.success === false) {
-      if (releasable && (result.success === false || !result.data.execution || result.data.execution.saved)) {
-        await this.releaseUnused(owner, id);
-      }
+      if (result.success && result.data.execution && !result.data.execution.saved) releasable = false;
       if (current() && existing && result.success === false && result.error.code === 'NOT_FOUND' &&
           !isBusy(existing.channel.read()) && this.state.selectedId !== id) this.forget(id);
-      return result.success === false ? fail(result.error) : false;
+      return abandon(result.success === false ? result.error : null);
     }
+    this.selectionUnconfirmed = false;
     const previous = this.controllers.get(this.state.selectedId ?? '');
     if (previous) previous.lastUsed = Date.now();
     if (snapshot) {
@@ -257,8 +283,42 @@ export class SessionManager {
     return current();
   }
 
-  private async releaseUnused(owner: AssistantWindowIdentityV1, sessionId: string): Promise<void> {
-    if (this.open) await requestAssistantWindow({ ...command(owner), op: 'release', sessionId });
+  private releaseUnused(owner: AssistantWindowIdentityV1, id: string): Promise<boolean> {
+    const pending = this.releases.get(id);
+    if (pending) return pending;
+    if (this.controllers.has(id) || this.state.close.phase === 'closed') return Promise.resolve(false);
+    // Preflight freezes release too. Confirm owns all reservations, while
+    // cancellation hands the outstanding ones back to the normal idle sweep.
+    if (!this.open && !this.disposed) {
+      this.unused.add(id);
+      this.syncSweep();
+      return Promise.resolve(false);
+    }
+    const release = requestAssistantWindow({ ...command(owner), op: 'release', sessionId: id }).then(result => {
+      const gone = result.success === true || result.error.code === 'NOT_FOUND' || result.error.code === 'OWNERSHIP_MISMATCH';
+      if (!this.disposed && this.state.close.phase !== 'closed') {
+        if (gone) this.unused.delete(id);
+        else this.unused.add(id);
+        this.syncSweep();
+      }
+      return gone;
+    }).finally(() => { this.releases.delete(id); });
+    this.releases.set(id, release);
+    return release;
+  }
+
+  private async releaseDeferred(): Promise<void> {
+    const owner = this.owner;
+    if (!owner || !this.open) return;
+    await Promise.all([...this.unused].filter(id => !this.selections.has(id) && this.state.deletingId !== id)
+      .map(id => this.releaseUnused(owner, id)));
+  }
+
+  private syncSweep(): void {
+    if (!this.controllers.size && !this.unused.size) {
+      clearInterval(this.sweep);
+      this.sweep = undefined;
+    } else this.sweep ??= setInterval(() => { void this.collectIdle(); }, 60_000);
   }
 
   private attach(id: string, owner: AssistantWindowIdentityV1): Controller {
@@ -278,8 +338,7 @@ export class SessionManager {
     };
     const controller: Controller = { channel, tasks: new AssistantTaskSubscription(channel), lastUsed: Date.now() };
     this.controllers.set(id, controller);
-    // Match AgentManager's sweep cadence. Only bound, cold sessions are candidates.
-    this.sweep ??= setInterval(() => { void this.collectIdle(); }, 60_000);
+    this.syncSweep();
     return controller;
   }
 
@@ -299,7 +358,7 @@ export class SessionManager {
   }
 
   private foreground(id: string): Controller | undefined {
-    if (!this.open || this.state.selectedId !== id || this.state.switchingId || this.state.deletingId) return undefined;
+    if (!this.open || this.selectionUnconfirmed || this.state.selectedId !== id || this.state.switchingId || this.state.deletingId) return undefined;
     return this.controllers.get(id);
   }
 
@@ -314,11 +373,16 @@ export class SessionManager {
     const session = controller.channel.read();
     if (isBusy(session) || (taskBlocksChat(session) && !(replyTo && 'taskId' in replyTo)) ||
       (session.pendingQuestionId && !replyTo)) return Promise.resolve(false);
+    const taskReply = replyTo && 'taskId' in replyTo;
     const turn = new AssistantTurn(controller.channel, () => {
-      if (controller.turn === turn) controller.turn = undefined;
+      if (controller.turn !== turn) return;
+      controller.turn = undefined;
+      if (taskReply) controller.tasks.finishWebReply();
     });
     controller.turn = turn;
-    return turn.send(content, images, replyTo);
+    const sending = turn.send(content, images, replyTo);
+    if (taskReply) controller.tasks.followWebTask();
+    return sending;
   }
 
   answer(id: string, toolCallId: string, content: string): Promise<boolean> {
@@ -411,6 +475,7 @@ export class SessionManager {
       return false;
     }
     this.listSeq++;
+    this.unused.delete(id);
     this.forget(id, true);
     return true;
   }
@@ -435,6 +500,7 @@ export class SessionManager {
 
   async collectIdle(now = Date.now()): Promise<void> {
     if (!this.open) return;
+    await this.releaseDeferred();
     const idle = [...this.controllers.values()].filter(({ channel }) =>
       channel.id !== this.state.selectedId && !isBusy(channel.read())).sort((a, b) => a.lastUsed - b.lastUsed);
     const { maxIdleSessions = 50, idleTimeoutMs = 30 * 60_000 } = this.options;
@@ -443,7 +509,9 @@ export class SessionManager {
   }
 
   private detachAll(): void {
+    this.unused.clear();
     this.controllers.forEach((_, id) => this.detach(id));
+    this.syncSweep();
     this.owner = undefined;
   }
 
@@ -452,10 +520,7 @@ export class SessionManager {
     this.controllers.delete(id);
     controller?.tasks.dispose();
     controller?.turn?.dispose();
-    if (!this.controllers.size) {
-      clearInterval(this.sweep);
-      this.sweep = undefined;
-    }
+    this.syncSweep();
   }
 
   private forget(id: string, deleted = false): void {
@@ -477,7 +542,12 @@ export class SessionManager {
   preflightClose() { return this.close.preflight(); }
   confirmClose() { return this.close.confirm(); }
   retryClose() { return this.close.confirm(true); }
-  cancelClose() { return this.close.cancel(); }
+  async cancelClose(): Promise<boolean> {
+    if (!await this.close.cancel()) return false;
+    if (!this.state.switchingId && this.selectionUnconfirmed) await this.repairSelection(this.state.selectionError);
+    await this.releaseDeferred();
+    return true;
+  }
 
   /** Final local teardown, after host close or actual unmount. Never use for switching/minimizing. */
   dispose(): void {

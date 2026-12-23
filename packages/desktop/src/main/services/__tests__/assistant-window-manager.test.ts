@@ -557,29 +557,91 @@ it('T11 obtains a fresh preview before accepting a changed target set, and unloc
   await a.settled;
 });
 
+function failFirstReleaseOfB() {
+  const prepare = agentManager.prepareAssistantRelease.bind(agentManager);
+  const attempts: string[] = [];
+  vi.spyOn(agentManager, 'prepareAssistantRelease').mockImplementation(async (id, agent) => {
+    const first = !attempts.includes(id);
+    attempts.push(id);
+    if (id === 'b' && first) return false;
+    return prepare(id, agent);
+  });
+  return attempts;
+}
+
 it('T12 keeps every window and Dock entry until the unsuccessful release alone has been retried', async () => {
   const a = await issue(await create('one')), b = await issue(await create('two'));
   await a.open('a');
   await b.open('b');
-  const release = agentManager.finalizeAndRemoveAgent.bind(agentManager);
-  const attempts: string[] = [];
+  const attempts = failFirstReleaseOfB();
   const failed = gate(), retry = gate();
-  vi.spyOn(agentManager, 'finalizeAndRemoveAgent').mockImplementation(async (id: string) => {
-    const first = !attempts.includes(id);
-    attempts.push(id);
-    if (id === 'b' && first) return false;
-    return release(id);
-  });
   dialog.mockImplementationOnce(async () => { failed.open(); await retry.promise; return { response: 1 }; });
   const quit = manager.confirmAssistantExit();
-  await failed.promise;
+  await Promise.race([failed.promise, quit]);
   expect(a.win.destroyed || b.win.destroyed).toBe(false);
   expect(home.send).not.toHaveBeenCalled();
   expect(dialog.mock.calls[0]?.[1]).toMatchObject({ detail: expect.stringContaining('释放会话失败') });
+  expect(attempts.sort()).toEqual(['a', 'b']);
+  expect(service.isManaged('a') && service.isManaged('b')).toBe(true);
   retry.open();
   expect(await quit).toBe(true);
   expect(attempts.sort()).toEqual(['a', 'b', 'b']);
+  expect(service.isManaged('a') || service.isManaged('b')).toBe(false);
   manager.closeAllWindows();
+  expect(a.win.destroyed && b.win.destroyed).toBe(true);
   expect(home.send).toHaveBeenCalledTimes(2);
+  expect(home.send).toHaveBeenCalledWith(IPC.WINDOW_CLOSED, 'one');
+  expect(home.send).toHaveBeenCalledWith(IPC.WINDOW_CLOSED, 'two');
   expect(dialog).toHaveBeenCalledOnce();
+});
+
+it('T12 returns both windows to their original sessions and receipts after a partial quit failure', async () => {
+  const a = await issue(await create('one')), b = await issue(await create('two'));
+  await a.open('a');
+  await b.open('b');
+  const first = await run(a, 'a'), second = await run(b, 'b');
+  first.delta('甲');
+  second.delta('乙');
+  const attempts = failFirstReleaseOfB();
+  const remove = vi.spyOn(agentManager, 'removeAgent');
+  dialog.mockResolvedValueOnce({ response: 1 }).mockResolvedValueOnce({ response: 0 });
+  const { createAssistantExitHandler } = await import('../assistant-window-close');
+  const cleanup = vi.fn(async () => { manager.closeAllWindows(); });
+  const quit = vi.fn();
+  const exit = createAssistantExitHandler(() => manager.confirmAssistantExit(), cleanup, quit);
+  exit.beforeQuit({ preventDefault: vi.fn() });
+  expect(await exit.requestExit()).toBe(false);
+  expect(dialog).toHaveBeenCalledTimes(2);
+  expect(dialog.mock.calls[0]?.[1]).toMatchObject({ message: '还有 2 个会话正在运行' });
+  expect(dialog.mock.calls[1]?.[1]).toMatchObject({
+    detail: expect.stringContaining('释放会话失败'), buttons: ['返回窗口', '重试'], cancelId: 0, defaultId: 0,
+  });
+  expect(attempts.sort()).toEqual(['a', 'b']);
+  expect(cleanup).not.toHaveBeenCalled();
+  expect(quit).not.toHaveBeenCalled();
+  expect(remove).not.toHaveBeenCalled();
+  expect(home.send).not.toHaveBeenCalled();
+
+  for (const [c, turn, partial] of [[a, first, '甲'], [b, second, '乙']] as const) {
+    const { target } = turn;
+    const { sessionId } = target;
+    const receipt = { ...target, state: 'stopped', saved: true };
+    expect(c.win.destroyed).toBe(false);
+    expect(service.isManaged(sessionId)).toBe(true);
+    expect(turn.abort).toHaveBeenCalledOnce();
+    expect(await c.select(sessionId)).toMatchObject({ success: true, data: { sessionId, execution: receipt } });
+    expect(await c.call('send', turn.body)).toMatchObject({ success: true, data: receipt });
+    expect(turn.prompt).toHaveBeenCalledOnce();
+
+    const next = await run(c, sessionId);
+    expect(await c.call('stop', { target })).toMatchObject({ success: true, data: receipt });
+    expect(await c.call('status', { target: next.target })).toMatchObject({ data: { ...next.target, saved: false } });
+    next.delta('继续');
+    next.finish();
+    await next.settled;
+    expect(await c.call('status', { target: next.target })).toMatchObject({ data: { state: 'completed', saved: true } });
+    expect((await agentSessionService.getSession(sessionId, 'reader'))?.messages.map(item => item.content))
+      .toEqual(['你好', partial, '你好', '继续']);
+  }
+  expect(home.send).not.toHaveBeenCalled();
 });

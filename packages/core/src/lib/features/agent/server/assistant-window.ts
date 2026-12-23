@@ -141,7 +141,7 @@ class AssistantWindowService {
     const sessions = new Map<string, AssistantWindowSession>();
     const window: WindowState = {
       host: { ...host, scope: { ...request.scope } }, identity, sessions, sequence: -1, pending: new Set(), destroyed: false, issueId: request.requestId,
-      close: new AssistantWindowClose(sessions, session => this.release(window, session), () => this.windows.delete(identity.windowId)),
+      close: new AssistantWindowClose(sessions, session => this.commitRelease(window, session), () => this.windows.delete(identity.windowId)),
     };
     this.windows.set(identity.windowId, window);
     return { ...identity };
@@ -265,6 +265,7 @@ class AssistantWindowService {
     requireWindow(!session.active, 'SESSION_BUSY');
     session.checkTask(request);
     // No await above admission. Closing sees even image validation and the very first file write.
+    session.invalidatePreparation();
     const turn = new AssistantWindowTurn(session, request, options, digest);
     turn.start();
     if (request.op === 'send') {
@@ -395,13 +396,9 @@ class AssistantWindowService {
     session.releasing = true;
     const work = (async () => {
       try {
-        await session.agent.waitForIdle();
-        requireWindow(agentManager.getAgent(session.id) === session.agent, 'RELEASE_FAILED');
-        requireWindow(await agentManager.finalizeAndRemoveAgent(session.id), 'RELEASE_FAILED');
-        for (const dispose of session.watchers) dispose();
-        window.sessions.delete(session.id);
-        if (window.selected === session.id) window.selected = undefined;
-        if (!deleting) this.owners.delete(key(session.id));
+        await session.prepareRelease();
+        requireWindow(session.canRelease(), 'RELEASE_FAILED');
+        this.commitRelease(window, session, deleting);
       } catch {
         session.releasing = false;
         throw new WindowError('RELEASE_FAILED');
@@ -409,6 +406,15 @@ class AssistantWindowService {
     })();
     this.releases.set(session, work);
     return work;
+  }
+
+  private commitRelease(window: WindowState, session: AssistantWindowSession, deleting = false): void {
+    session.releasing = true;
+    agentManager.removeAgent(session.id);
+    window.sessions.delete(session.id);
+    if (window.selected === session.id) window.selected = undefined;
+    if (!deleting) this.owners.delete(key(session.id));
+    for (const dispose of session.watchers) dispose();
   }
 
   /** Main process only. Pass the verified host for a single close, omit it for app exit. */
@@ -422,16 +428,21 @@ class AssistantWindowService {
     const plans = windows.map(w => ({ w, preview: w.close.preflight() }));
     const previews = plans.map(({ w, preview }) => ({ windowId: w.identity.windowId, preview: structuredClone(preview) }));
     const finish = async (op: 'cancel' | 'confirm' | 'retry', timeoutMs = timeout) => {
-      if (!host && op !== 'cancel') requireWindow([...this.windows.values()].every(w =>
-        w.host.kind !== 'electron' || windows.includes(w)), 'CLOSE_CHANGED');
-      return Promise.all(plans.filter(({ w }) => this.windows.has(w.identity.windowId)).map(async ({ w, preview }) => {
+      const checkWindows = () => {
+        if (!host && op !== 'cancel') requireWindow([...this.windows.values()].every(w =>
+          w.host.kind !== 'electron' || windows.includes(w)), 'CLOSE_CHANGED');
+      };
+      checkWindows();
+      const remaining = plans.filter(({ w }) => this.windows.has(w.identity.windowId) && !(w.destroyed && op === 'cancel'));
+      const commands = remaining.map(({ w, preview }) => {
         const request = { version: 1 as const, window: w.identity, requestId: randomUUID(),
           closeId: preview.closeId, revision: preview.revision };
-        const result = await w.close.resolve(op === 'confirm'
+        return { close: w.close, request: op === 'confirm'
           ? { ...request, op, targets: preview.executions.map(assistantTurnRef) }
-          : { ...request, op }, timeoutMs);
-        return { windowId: w.identity.windowId, result };
-      }));
+          : { ...request, op } };
+      });
+      const results = await AssistantWindowClose.resolveAll(commands, timeoutMs, checkWindows);
+      return remaining.map(({ w }, index) => ({ windowId: w.identity.windowId, result: results[index]! }));
     };
     return { previews, finish };
   }
@@ -448,9 +459,16 @@ class AssistantWindowService {
         if (session.active && !session.active.terminal) void session.active.stop(timeoutMs);
       }
       await Promise.allSettled(w.pending);
-      const result = await w.close.resolve({ version: 1, op: 'confirm', window: w.identity, requestId: randomUUID(),
-        closeId: preview.closeId, revision: preview.revision, targets: preview.executions.map(assistantTurnRef) }, timeoutMs);
-      if (result.outcome === 'incomplete') {
+      const confirm = (snapshot: typeof preview) => w.close.resolve({
+        version: 1, op: 'confirm', window: w.identity, requestId: randomUUID(),
+        closeId: snapshot.closeId, revision: snapshot.revision, targets: snapshot.executions.map(assistantTurnRef),
+      }, timeoutMs);
+      const result = await confirm(preview).catch((error: unknown) => {
+        // A new native window invalidated the joined quit. Finish this destroyed window alone.
+        if (error instanceof WindowError && error.code === 'CLOSE_CHANGED') return confirm(w.close.preflight());
+        throw error;
+      });
+      if (result.outcome !== 'closed') {
         // Only unexpected destruction can abandon a failed receipt. Never tell a
         // normal close that an unverified process tree or a failed save succeeded.
         const drain = async () => {

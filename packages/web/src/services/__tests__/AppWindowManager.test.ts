@@ -99,6 +99,8 @@ describe('AppWindowManager native lifecycle', () => {
 
     expect(electron.closeNativeWindow).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
+    expect(sessionService.destroyAgentSession).toHaveBeenCalledOnce();
+    expect(sessionService.consolidateMemory).toHaveBeenCalledWith('skill', 'research');
     expect(useAppWindowStore.getState().windows).toEqual({});
     expect(useDockStore.getState().apps).toEqual([
       expect.objectContaining({ id: 'home-research', isRunning: false, isMinimized: false }),
@@ -129,7 +131,7 @@ describe('AppWindowManager native lifecycle', () => {
 
   });
 
-  it('routes assistant dialog windows opened with canonical agent entryType and consolidates memory on close', () => {
+  it('keeps the assistant and Dock until WINDOW_CLOSED and leaves session teardown to the host', () => {
     const manager = AppWindowManager.getInstance();
 
     manager.openComponentWindow(
@@ -159,13 +161,16 @@ describe('AppWindowManager native lifecycle', () => {
       })
     );
 
-    manager.closeWindow('agent-dialog-3d-modeler');
-
-    expect(sessionService.destroyAgentSession).toHaveBeenCalledWith({
-      sessionId: '3d-modeler',
-      projectId: '3d-modeler',
-      entryType: 'agent',
-    });
-    expect(sessionService.consolidateMemory).toHaveBeenCalledWith('agent', '3d-modeler');
+    const id = 'agent-dialog-3d-modeler';
+    manager.closeWindow(id);
+    manager.closeWindow(id);
+    expect(electron.closeNativeWindow).toHaveBeenCalledOnce();
+    expect(manager.isWindowOpen(id)).toBe(true);
+    expect(useDockStore.getState().apps.some(app => app.windowId === id)).toBe(true);
+    manager.handleNativeWindowClosed(id);
+    expect(manager.isWindowOpen(id)).toBe(false);
+    expect(useDockStore.getState().apps.some(app => app.windowId === id)).toBe(false);
+    expect(sessionService.destroyAgentSession).not.toHaveBeenCalled();
+    expect(sessionService.consolidateMemory).not.toHaveBeenCalled();
   });
 });
