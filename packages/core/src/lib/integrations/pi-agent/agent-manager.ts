@@ -57,6 +57,8 @@ interface AgentEntry {
   createdAt: number;
   lastAccessedAt: number;
   isWindowBound: boolean;
+  assistantWindow?: boolean;
+  sessionEnd?: Promise<void>;
 }
 
 /**
@@ -335,6 +337,16 @@ export class AgentManager {
     );
   }
 
+  /** Hold the validated runtime (including its launcher context) through final persistence. */
+  pinAssistantRuntime(sessionId: string, agent: OriginOSAgent): void {
+    const entry = this.agents.get(sessionId);
+    if (!entry || entry.agent !== agent || entry.assistantWindow || agent.isBusy()) {
+      throw new Error('WINDOW_CONFLICT');
+    }
+    entry.assistantWindow = true;
+    entry.isWindowBound = true;
+  }
+
   async getOrCreateTaskRuntime(
     session: AgentSession,
     options: AgentTaskRuntimeBindingOptions,
@@ -344,7 +356,8 @@ export class AgentManager {
       return existing;
     }
 
-    const agent = await this.getOrRestoreAgentRuntime(session);
+    const entry = this.agents.get(session.sessionId);
+    const agent = entry?.assistantWindow ? entry.agent : await this.getOrRestoreAgentRuntime(session);
     const runtime = new AgentTaskRuntimeCoordinator({
       sessionId: session.sessionId,
       projectId: session.projectContext.projectId,
@@ -352,7 +365,13 @@ export class AgentManager {
       initialState: session.taskRuntime,
       ...options,
     });
-    await runtime.initialize();
+    try {
+      await runtime.initialize();
+      if (entry?.assistantWindow) await runtime.waitForWindowIdle();
+    } catch (error) {
+      runtime.destroy();
+      throw error;
+    }
     this.taskRuntimes.set(session.sessionId, runtime);
     return runtime;
   }
@@ -572,7 +591,7 @@ export class AgentManager {
   removeAgent(sessionId: string): boolean {
     const entry = this.agents.get(sessionId);
     const taskRuntime = this.taskRuntimes.get(sessionId);
-    taskRuntime?.destroy();
+    taskRuntime?.destroy(!!entry?.assistantWindow && !entry.agent.isBusy());
     this.taskRuntimes.delete(sessionId);
     if (!entry) {
       return Boolean(taskRuntime);
@@ -602,7 +621,12 @@ export class AgentManager {
       return false;
 	}
 
-    await this.flushCognitiveSessionEnd(entry);
+    entry.sessionEnd ??= this.flushCognitiveSessionEnd(entry).catch(error => {
+      entry.sessionEnd = undefined;
+      throw error;
+    });
+    await entry.sessionEnd;
+    if (this.agents.get(sessionId) !== entry) return false;
     return this.removeAgent(sessionId);
   }
 
@@ -644,6 +668,7 @@ export class AgentManager {
       const state = await entry.agent.getSessionState();
       await cognitiveManager.on_session_end(state.messages ?? []);
     } catch (error) {
+      if (entry.assistantWindow) throw error;
       console.error(`[AgentManager] Cognitive session_end error for ${entry.sessionId}:`, error);
     }
   }

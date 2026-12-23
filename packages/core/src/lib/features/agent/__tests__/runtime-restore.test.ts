@@ -37,7 +37,7 @@ function controlledAgent(systemPrompt = '', sessionContext = '') {
     setTurnContextProvider: vi.fn((provider?: (query: string) => Promise<string>) => {
       state.turnContextProvider = provider;
     }),
-    setTools: vi.fn(), registerTool: vi.fn(),
+    setChatImageRoot: vi.fn(), setTools: vi.fn(), registerTool: vi.fn(),
     subscribe: vi.fn(() => () => {}), destroy: vi.fn(),
     waitForIdle: async () => {},
     replacePersistedMessages: vi.fn((messages: AgentMessage[]) => { state.messages = messages; return messages.length; }),
