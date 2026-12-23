@@ -1,7 +1,7 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.9
-**日期：** 2026-12-18
+**版本：** 2.6.10
+**日期：** 2026-12-23
 **状态：** 强制执行
 
 > **单一事实源声明：** 本文件是 OriginOS 唯一的架构规约。根目录 `CLAUDE.md` 仅为工具兼容指针（内容为 `@AGENTS.md` 导入），不承载任何规约内容。历史版本（≤ 2.6.2）中与本文冲突的描述一律以本文为准。
@@ -1115,7 +1115,7 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 3. 每次合并后运行受影响测试；全部工作包合并后运行 Proposal 的完整回归测试。
 4. 更新 `tasks.md`，只有真实完成并有 Evidence 的项目才能标记为 `[x]`。
 5. 再次运行 `openspec validate {change-id} --strict`、Story 测试验证 goal 和架构检查。
-6. Proposal 完整验证和审查通过后，才能将 `proposal/{change-id}` 合并到 `dev`。
+6. 已批准的开发工作可按规约创建、切换分支并提交。Proposal 完整验证和审查通过后，**必须先询问用户是否从 `proposal/{change-id}` 向 `dev` 提 PR、是否同意合并**，仅执行用户明确同意的操作。若只获准提 PR，未经再次确认不得合并或启用自动合并。禁止绕过 PR 直接合入 `dev`，包括本地快进合并。
 7. 合并后清理 Proposal/Task worktree 和已合并分支；部署完成后按 OpenSpec 流程归档 Proposal。
 
 #### 禁止与例外
@@ -1293,7 +1293,7 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-15（v2.6.8：ACB.5 明确独立协作与项目目录的边界）
+**最后更新：** 2026-12-23（v2.6.10，明确提 PR 和合并前的用户确认要求）
 
 **上次更新：** 2026-09-30（v2.6.6：AG.11 完成——`packages/service` 空壳删除、`packages/web/data` 运行数据副本移出 git、`.teamai/docs` 快照移出 git（`.gitignore` 增 `.teamai/`）、knip dead-code 基线入库（`knip.json` + story AG.11 基线报告，只记录不阻塞）；目录树与数据存储章节同步）
 **下次审查：** Story AG.10 / AG.11 完成后
