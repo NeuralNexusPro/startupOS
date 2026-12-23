@@ -79,6 +79,7 @@
 | OS.21 | 统一系统调度运行时与后台周期任务 | ✅ Implemented（Windows 人工验收待完成） | High | System Runtime | 3-5 天 |
 | OS.22 | 统一 Agent Channel 消息入口与多 Runtime 双工输出协议 | 📋 Planning | Critical | Agent / Project / Collaboration Runtime | 5-8 天 |
 | OS.23 | 令牌预算感知的会话上下文压缩与可观测性 | 🚧 In Progress | Critical | Agent Runtime | 3-5 天 |
+| [OS.26](story-OS.26/README.md) | 助手窗口多会话并发与关闭确认 | 提案待评审，依赖 OS.20 和 OS.25 会话导航，尚未实施 | High | Agent Runtime / Desktop UX | 待评审 |
 
 ---
 
