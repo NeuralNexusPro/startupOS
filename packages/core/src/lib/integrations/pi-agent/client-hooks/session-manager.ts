@@ -1,6 +1,7 @@
 import type { SessionListItem } from '../../../../types/agent';
 import type { ChatImageReference } from '../../../../types/chat-image';
-import { requestAssistantWindow } from '../../electron/services/assistant-window';
+import { isElectron } from '../../electron/env';
+import { detachAssistantWindowDocument, requestAssistantWindow } from '../../electron/services/assistant-window';
 import { assistantTurnRef } from '../assistant-window';
 import type {
   AssistantClosePreviewV1, AssistantTurnV1, AssistantWindowIdentityV1, AssistantWindowRequestV1,
@@ -32,6 +33,43 @@ interface Controller {
 
 type EventListener = (sessionId: string, event: AssistantSessionEvent) => void;
 
+function hasUnfinishedWork(state: AssistantWindowState): boolean {
+  for (const session of state.sessions.values()) {
+    // Loading an idle history's task snapshot alone should not prompt on navigation.
+    if (session.execution && !session.execution.saved) return true;
+    if (!session.taskLoading && isBusy(session)) return true;
+  }
+  return false;
+}
+
+/** Only pagehide commits a navigation. A beforeunload prompt may be cancelled. */
+function observeDocument(page: Window, store: AssistantWindowStore, dispose: () => void): () => void {
+  if (typeof page.addEventListener !== 'function' || typeof page.removeEventListener !== 'function') return () => {};
+  const hide = (event: PageTransitionEvent) => {
+    if (!event.persisted) dispose();
+  };
+  const warn = (event: BeforeUnloadEvent) => {
+    event.preventDefault();
+    event.returnValue = true;
+  };
+  page.addEventListener('pagehide', hide);
+  // Avoid keeping a beforeunload handler on idle documents eligible for BFCache.
+  let warning = false;
+  const unsubscribe = store.subscribe((state, previous) => {
+    if (state.sessions === previous.sessions) return;
+    const busy = hasUnfinishedWork(state);
+    if (busy === warning) return;
+    warning = busy;
+    if (warning) page.addEventListener('beforeunload', warn);
+    else page.removeEventListener('beforeunload', warn);
+  });
+  return () => {
+    unsubscribe();
+    page.removeEventListener('pagehide', hide);
+    if (warning) page.removeEventListener('beforeunload', warn);
+  };
+}
+
 /**
  * One instance per ordinary assistant window. The injected store is the sole
  * display state. Controllers only own subscriptions, leases and pending work.
@@ -47,6 +85,7 @@ export class SessionManager {
   private readonly subscriptions = new Set<() => void>();
   private readonly close: AssistantWindowClose;
   private owner?: AssistantWindowIdentityV1;
+  private unwatchDocument?: () => void;
   private issuing?: Promise<AssistantWindowIdentityV1 | null>;
   private sweep?: ReturnType<typeof setInterval>;
   private listSeq = 0;
@@ -98,15 +137,20 @@ export class SessionManager {
   private async authorize(): Promise<AssistantWindowIdentityV1 | null> {
     if (this.disposed || this.state.close.phase === 'closed') return null;
     if (this.owner) return this.owner;
+    const page = typeof window !== 'undefined' && !isElectron() ? window : undefined;
     return this.issuing ??= requestAssistantWindow({
       version: 1, op: 'issue', requestId: requestId(), scope: this.options.scope,
     }).then(result => {
-      if (this.disposed) return null;
+      if (this.disposed) {
+        if (page && result.success) detachAssistantWindowDocument(result.data);
+        return null;
+      }
       if (result.success === false) {
         this.store.setState({ operationError: result.error });
         return null;
       }
       this.owner = result.data;
+      if (page) this.unwatchDocument = observeDocument(page, this.store, () => this.dispose());
       this.store.setState({ operationError: null });
       return this.owner;
     }).finally(() => { this.issuing = undefined; });
@@ -509,6 +553,8 @@ export class SessionManager {
   }
 
   private detachAll(): void {
+    this.unwatchDocument?.();
+    this.unwatchDocument = undefined;
     this.unused.clear();
     this.controllers.forEach((_, id) => this.detach(id));
     this.syncSweep();
@@ -549,11 +595,13 @@ export class SessionManager {
     return true;
   }
 
-  /** Final local teardown, after host close or actual unmount. Never use for switching/minimizing. */
+  /** Final teardown after host close or actual unmount. Never use for switching/minimizing. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.close.dispose();
+    // A successful normal close has already released the owner and listeners.
+    if (this.owner && this.unwatchDocument) detachAssistantWindowDocument(this.owner);
     this.detachAll();
     this.listeners.clear();
     this.subscriptions.forEach(release => release());

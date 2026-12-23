@@ -47,6 +47,7 @@ function web() {
   const manager = new SessionManager({ scope, store });
   windows.push(manager);
   const calls: Request[] = [];
+  const deletes: RequestInit[] = [];
   const blocked: Request['op'][] = [];
   const watches = new Map<string, Stream>();
   const chats = new Map<string, Stream>();
@@ -74,6 +75,10 @@ function web() {
   }
 
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    if (init.method === 'DELETE') {
+      deletes.push(init);
+      return new Response(null, { status: 204 });
+    }
     const req: Request = JSON.parse(String(init.body));
     if (inUse >= 6) {
       blocked.push(req.op);
@@ -91,6 +96,7 @@ function web() {
       await hooks.get(req.op)?.(req);
       switch (req.op) {
         case 'issue': return result(owner);
+        case 'list': return result({ sessions: [], count: 0 });
         case 'restore': return result({ contractVersion: 1, sessionId: req.sessionId, projectContext: scope,
           messages: [], runtime: { restored: true, resumable: true } });
         case 'bind': return result({ sessionId: req.sessionId, execution: null });
@@ -138,7 +144,18 @@ function web() {
     write(chats.get(id)!, { version: 1, windowId: owner.windowId, ...assistantTurnRef(turn),
       type: 'batch_events', events: [event] });
   };
-  return { manager, requests, chats, watches, blocked, hooks, notify, set, phase, disconnect, streamEvent, inUse: () => inUse };
+  return { manager, requests, chats, watches, blocked, hooks, notify, set, phase, disconnect, streamEvent,
+    deletes, inUse: () => inUse };
+}
+
+function webDocument() {
+  const page = new EventTarget();
+  const added = vi.spyOn(page, 'addEventListener');
+  const removed = vi.spyOn(page, 'removeEventListener');
+  vi.stubGlobal('window', page);
+  const hide = (persisted: boolean) => page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted }));
+  const mayLeave = () => page.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  return { page, added, removed, hide, mayLeave, ...web() };
 }
 
 describe('Web task subscriptions', () => {
@@ -361,5 +378,122 @@ describe('Web task subscriptions', () => {
     expect(watches.size).toBe(0);
     expect(requests('task-watch')).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('Web document lifetime', () => {
+  it('T09/T13 installs nothing for discarded renders, keeps cached pages and detaches once on final pagehide', async () => {
+    const { manager, requests, deletes, page, added, removed, hide, mayLeave } = webDocument();
+    const discarded = new SessionManager({ scope, store: createStore<AssistantWindowState>(createAssistantWindowState) });
+    discarded.dispose();
+    expect(added).not.toHaveBeenCalled();
+    expect(requests('issue')).toHaveLength(0);
+    expect(await manager.select('A')).toBe(true);
+    await manager.list();
+    const unsubscribe = manager.subscribeSession('A', vi.fn());
+    unsubscribe();
+    manager.setVisible(false);
+    page.dispatchEvent(new Event('blur'));
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(mayLeave()).toBe(true);
+    hide(true);
+    expect(deletes).toHaveLength(0);
+    expect(manager.state.selectedId).toBe('A');
+    expect(await manager.select('B')).toBe(true);
+    expect(requests('issue')).toHaveLength(1);
+    expect(added.mock.calls.filter(([type]) => type === 'pagehide')).toHaveLength(1);
+    hide(false);
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]).toMatchObject({ method: 'DELETE', keepalive: true, credentials: 'same-origin' });
+    expect(JSON.parse(String(deletes[0]?.body))).toEqual({ version: 1, window: owner });
+    expect(manager.state.sessions.size).toBe(0);
+    hide(false);
+    manager.dispose();
+    expect(deletes).toHaveLength(1);
+    expect(removed.mock.calls).toEqual(added.mock.calls);
+    expect(requests('preflight')).toHaveLength(0);
+    expect(requests('stop')).toHaveLength(0);
+  });
+
+  it('T09 prompts on a background chat but only actual disposal disconnects it', async () => {
+    const { manager, requests, deletes, chats, added, removed, hide, mayLeave } = webDocument();
+    await manager.select('A');
+    await manager.send('A', 'hello');
+    await manager.select('B');
+    manager.setVisible(false);
+    expect(mayLeave()).toBe(false);
+    expect(deletes).toHaveLength(0);
+    expect(chats.has('A')).toBe(true);
+    expect(await manager.queryStatus('A')).toBe(true);
+    expect(requests('send')).toHaveLength(1);
+    expect(requests('stop')).toHaveLength(0);
+    manager.dispose();
+    expect(deletes).toHaveLength(1);
+    expect(chats.size).toBe(0);
+    expect(mayLeave()).toBe(true);
+    expect(removed.mock.calls).toEqual(expect.arrayContaining(added.mock.calls));
+    hide(false);
+    manager.dispose();
+    expect(deletes).toHaveLength(1);
+  });
+
+  it('T09 stops warning after the final active task settles and never detaches on normal close', async () => {
+    vi.useFakeTimers();
+    const { manager, set, notify, requests, deletes, added, removed, hide, mayLeave } = webDocument();
+    set('A', 'running', 1);
+    await manager.select('A');
+    await manager.select('B');
+    expect(mayLeave()).toBe(false);
+    notify('A', 'completed', 2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mayLeave()).toBe(true);
+    expect(await manager.preflightClose()).not.toBeNull();
+    expect(await manager.cancelClose()).toBe(true);
+    expect(deletes).toHaveLength(0);
+    await manager.preflightClose();
+    expect(await manager.confirmClose()).toMatchObject({ outcome: 'closed' });
+    expect(removed.mock.calls).toEqual(expect.arrayContaining(added.mock.calls));
+    hide(false);
+    manager.dispose();
+    expect(requests('preflight')).toHaveLength(2);
+    expect(requests('cancel')).toHaveLength(1);
+    expect(requests('confirm')).toHaveLength(1);
+    expect(deletes).toHaveLength(0);
+  });
+
+  it('T13 detaches a late shared issue once without starting requests or installing listeners', async () => {
+    const { manager, requests, hooks, deletes, added } = webDocument();
+    const issue = gate();
+    hooks.set('issue', () => issue.promise);
+    const listing = manager.list();
+    const selecting = manager.select('A');
+    expect(requests('issue')).toHaveLength(1);
+    manager.dispose();
+    expect(deletes).toHaveLength(0);
+    issue.resolve();
+    expect(await listing).toBeNull();
+    expect(await selecting).toBe(false);
+    manager.dispose();
+    expect(deletes).toHaveLength(1);
+    expect(added).not.toHaveBeenCalled();
+    expect(requests('list')).toHaveLength(0);
+    expect(requests('restore')).toHaveLength(0);
+  });
+
+  it('T13 installs no listeners or detach request on an unsuccessful issue', async () => {
+    const { manager, added, hooks, deletes } = webDocument();
+    hooks.set('issue', async () => { throw new Error('offline'); });
+    expect(await manager.select('A')).toBe(false);
+    manager.dispose();
+    expect(added).not.toHaveBeenCalled();
+    expect(deletes).toHaveLength(0);
+  });
+
+  it('T13 remains usable outside a DOM without attempting Web teardown', async () => {
+    const { manager, deletes } = web();
+    expect(typeof window).toBe('undefined');
+    expect(await manager.select('A')).toBe(true);
+    manager.dispose();
+    expect(deletes).toHaveLength(0);
   });
 });
