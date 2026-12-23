@@ -7,7 +7,7 @@
 | task-id | OS.26-T1 |
 | owner | Agent Runtime / Desktop UX |
 | 来源 | [助手窗口多会话并发与关闭确认](../../../docs/specs/epic-OS/story-OS.26/README.md) · [验收用例](../../../docs/specs/epic-OS/story-OS.26/testing.md) |
-| 状态 | 待评审，尚未实施 |
+| 状态 | 2026-12-23 已批准实施，集成验证中 |
 
 ## 为什么改
 

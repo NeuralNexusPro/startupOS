@@ -1,6 +1,6 @@
 # OS.26 验收矩阵
 
-状态为计划，尚未实施或执行。使用临时数据根、同名的 A 和 B、第二个窗口 C、两个独立工具目录和同目录共享文件。用可控制首字、分段、工具、终止及落盘时序的模拟提供方，记录脱敏的请求次数和事件次序。禁止使用真实业务工作区或依赖固定延时判定并发。
+使用临时数据根、同名的 A 和 B、第二个窗口 C、两个独立工具目录和同目录共享文件。用可控制首字、分段、工具、终止及落盘时序的模拟提供方，记录脱敏的请求次数和事件次序。禁止使用真实业务工作区或依赖固定延时判定并发。
 
 | 用例 | 覆盖 | 操作与可验证结果 |
 | --- | --- | --- |
@@ -32,3 +32,11 @@ openspec validate enable-concurrent-assistant-sessions --strict
 ```
 
 在有图形环境的 macOS 和 Windows 复验原生关闭、快捷键、最小化、应用退出及 400 × 300 键盘操作。若平台不可用，记录未执行项、复验步骤与风险。强杀进程和已发生的外部副作用无法保证弹窗或撤销。实施完创建目标“通过该 Story 中定义的测试 case”，将实际结果、失败证据和剩余风险补入本页。
+
+## 实施前基线
+
+2026-12-23 在 macOS、Node 24.22.2、pnpm 9.15.9 上验证 `b7e35780`。基于 `de0a095d`，已含 OS.25 侧栏、可选工作台和本轮静态欢迎语保留。仅普通助手替换 OS.20 的切换取消行为，保留入口归属、乱序选择和其他单会话入口。此时本地 dev 为 `7797dd01`，尚未包含 OS.25。
+
+- 先构建 `pnpm --filter @originos/pi-agent-adapter build`，再执行上列三组 Vitest，去掉待新增的 assistant-window 过滤词，Web 补测 AppWindowManager 和 appWindowStore。Core 68/68，Web 189/189，Desktop 16/17。唯一失败为 agent-task-runtime-ipc 的 waiting_user 回复断言，实际传递了第二个 undefined 参数，原测试预期只有一个参数。
+- Core 的 client-hooks-session-isolation 用例 TC-U4/TC-I1 在 A 发起后、首字前恢复 B，监听数从 2 降到 1，A 的迟到增量和完成消息丢弃。普通助手原先调用相同的 usePiAgent.restoreSession，内部 detachActiveStream(true) 在读取 B 前取消 A 订阅并调用 abortAgentSession，桌面旧中止处理调用 removeAgent。原生关窗原先在发出请求后立即调用 handleNativeWindowClosed，无法保留取消时的 Dock。
+- 四项架构与 lint 检查通过。Web lint 既有 3628 条警告，架构扫描 1088 个生产文件、零诊断。
