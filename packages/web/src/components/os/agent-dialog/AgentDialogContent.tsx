@@ -17,7 +17,6 @@ import { launchEntry } from '@originos/core/lib/integrations/electron/services/m
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { AgentStatus } from '@originos/core/types';
-import { PanelLeft, PanelRight, PenSquare } from 'lucide-react';
 
 import {
   createAgentTaskRequestId,
@@ -74,7 +73,35 @@ import type { EntryType } from '@originos/core/lib/features/services/launcher/ba
 import type { RestoreAgentSessionResult } from '@originos/core/lib/integrations/pi-agent/session-restore';
 import type { ChatImageReference } from '@originos/core/types/chat-image';
 
-const headerButton = 'native-no-drag inline-flex h-8 shrink-0 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-black/5 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white';
+const headerButton = 'native-no-drag group inline-flex h-8 shrink-0 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-black/5 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white';
+
+// Use a native 20px grid so straight 2px strokes land on pixel boundaries.
+const HeaderIcon = ({ name }: { name: 'panel-left' | 'new-session' | 'panel-right' }): JSX.Element => (
+  <svg
+    aria-hidden="true"
+    width="20"
+    height="20"
+    viewBox="0 0 20 20"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={2}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className="text-gray-700 transition-colors group-hover:text-inherit dark:text-gray-200"
+  >
+    {name === 'new-session' ? (
+      <>
+        <path d="M10 3H5a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h9a3 3 0 0 0 3-3v-5" />
+        <path d="M15 2.5a1.77 1.77 0 0 1 2.5 2.5L10 12.5 7 13l.5-3Z" />
+      </>
+    ) : (
+      <>
+        <rect x="2" y="3" width="16" height="14" rx="3" />
+        <path d={name === 'panel-left' ? 'M7 3v14' : 'M13 3v14'} />
+      </>
+    )}
+  </svg>
+);
 
 interface AgentDialogContentProps {
   agentId: string;
@@ -879,7 +906,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
             aria-expanded={historyOpen}
             className={`${headerButton} w-8 ${historyOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
           >
-            <PanelLeft className="h-5 w-5" />
+            <HeaderIcon name="panel-left" />
           </button>
           <button
             type="button"
@@ -889,7 +916,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
             title="新建会话"
             className={`${headerButton} w-8`}
           >
-            <PenSquare className="h-5 w-5" />
+            <HeaderIcon name="new-session" />
           </button>
         </div>
         <span aria-hidden="true" className="h-4 w-px shrink-0 bg-gray-400/40" />
@@ -916,7 +943,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
             aria-expanded={workbenchOpen}
             className={`${headerButton} text-sm font-medium ${compactHeader ? 'w-8' : 'gap-1.5 px-2'} ${workbenchOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
           >
-            <PanelRight className="h-5 w-5" />
+            <HeaderIcon name="panel-right" />
             {!compactHeader && '工作台'}
           </button>
         )}
