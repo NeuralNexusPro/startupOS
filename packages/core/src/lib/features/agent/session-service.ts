@@ -4,10 +4,16 @@
  * Handles persistence of agent sessions using local file system (JSON)
  */
 
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 
+import { parseChatImages, type ChatImageReference } from '../../../types/chat-image';
+import { mapSessionDisplayMessages, projectSessionMessageUsage } from '../../integrations/pi-agent/session-restore';
+import { getDataRoot } from '../../paths';
 import { jsonStore } from '../../storage/json-store';
 import { readUserConfigWithProductDefaults, userLLMConfigToRuntimeLLMConfig } from '../user-config';
+import { createPresentationToolReceipt } from './presentation';
 
 import type {
   AgentSession,
@@ -18,6 +24,7 @@ import type {
   SessionStatistics,
   AgentMessage,
 } from '../../../types/agent';
+import type { AssistantTurnV1 } from '../../integrations/pi-agent/assistant-window';
 import type { AgentTaskRuntimePersistenceV1 } from '../../integrations/pi-agent/task-runtime';
 
 /**
@@ -33,7 +40,7 @@ const GENERIC_ACTION = /^(?:打开|打开了么|开始授权|创建(?:一个|一
  * 会话元数据索引（sidecar）。listSessions 高频且只依赖这些字段，
  * 全量读每个会话文件（含全部 messages）在历史变大后会造成主进程同步 JSON.parse 卡顿
  * （Windows 上叠加 Defender 每文件扫描可直接触发未响应）。
- * saveSession 是会话文件的唯一写入口，写会话时顺手维护索引；
+ * 发布会话文件时同步维护索引；
  * 索引与文件 mtime/size 失配时回退全量扫描并重建。
  */
 interface SessionIndexEntry {
@@ -57,11 +64,62 @@ interface SessionIndexFile {
   entries: SessionIndexEntry[];
 }
 
+// 同 ID 在同一毫秒删除又重建时，createdAt 和 updatedAt 都可能相同。
+// 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
+type StoredSession = AgentSession & { storageGeneration?: string };
+
+function sameSnapshot(current: StoredSession, previous: StoredSession): boolean {
+  return current.sessionId === previous.sessionId
+    && current.projectContext?.projectId === previous.projectContext?.projectId
+    && current.storageGeneration === previous.storageGeneration
+    && current.createdAt === previous.createdAt
+    && current.updatedAt === previous.updatedAt;
+}
+
 export interface AgentTaskRuntimeSessionRecord {
   readonly sessionId: string;
   readonly projectId: string;
   readonly updatedAt: number;
   readonly taskRuntime: AgentTaskRuntimePersistenceV1;
+}
+
+// Next 的不同路由 bundle、热重载及独立服务实例必须共享同一组文件队列。
+const queuesKey = Symbol.for('originos.agentSession.fileQueues');
+const shared = globalThis as typeof globalThis & { [queuesKey]?: Map<string, Promise<void>> };
+const queues = shared[queuesKey] ??= new Map<string, Promise<void>>();
+
+function serialize<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+  const key = path.resolve(getDataRoot(), filePath);
+  const result = (queues.get(key) ?? Promise.resolve()).then(operation);
+  // 失败只交给本次调用者，后继操作仍可重读已提交版本并重试。
+  const tail = result.then(() => undefined, () => undefined);
+  queues.set(key, tail);
+  void tail.then(() => {
+    if (queues.get(key) === tail) queues.delete(key);
+  });
+  return result;
+}
+
+type AssistantTurnReceipt =
+  | { type: 'user'; content: string; images?: ChatImageReference[] }
+  | { type: 'tool'; toolCallId: string; toolName: string; result?: unknown; isError?: boolean }
+  | {
+      type: 'final';
+      state: 'completed' | 'stopped' | 'failed';
+      content?: string;
+      images?: ChatImageReference[];
+      usage?: AgentMessage['usage'];
+      contextTokenEstimate?: AgentMessage['contextTokenEstimate'];
+    };
+
+function sessionError(code: 'REQUEST_CONFLICT' | 'STALE_EXECUTION' | 'NOT_FOUND' | 'INVALID_REQUEST'): never {
+  throw Object.assign(new Error(code), { code });
+}
+
+function withRuntimeModel(session: AgentSession): AgentSession {
+  if (session.llmConfig) return session;
+  const llmConfig = userLLMConfigToRuntimeLLMConfig(readUserConfigWithProductDefaults().llm);
+  return llmConfig ? { ...session, llmConfig } : session;
 }
 
 function userMessageText(message: AgentMessage): string {
@@ -110,6 +168,79 @@ function sessionTitle(messages: readonly AgentMessage[]): string | undefined {
     : normalized;
 }
 
+function appendMessage(session: AgentSession, message: Omit<AgentMessage, 'id' | 'timestamp'>): void {
+  session.messages.push({ ...message, id: uuidv4(), timestamp: Date.now() });
+  if (!session.summary && message.role === 'user') {
+    session.summary = sessionTitle(session.messages);
+  }
+}
+
+/** 仅使用已核验的原发送轮次。消息 ID 在首次提交时生成，重放时保留原记录。 */
+function applyAssistantReceipt(
+  session: AgentSession,
+  { requestId, streamId }: AssistantTurnV1,
+  receipt: AssistantTurnReceipt,
+): boolean {
+  const binding = { assistantRequestId: requestId, assistantStreamId: streamId };
+  const messages = session.messages.filter(message => message.metadata?.['assistantRequestId'] === requestId);
+  if (messages.some(message => message.metadata?.['assistantStreamId'] !== streamId)) {
+    sessionError('REQUEST_CONFLICT');
+  }
+  const user = messages.find(message => message.role === 'user');
+  if (receipt.type === 'user') {
+    const images = parseChatImages(receipt.images);
+    if (user) {
+      if (user.content !== receipt.content || JSON.stringify(user.metadata?.['images'] ?? []) !== JSON.stringify(images)) {
+        sessionError('REQUEST_CONFLICT');
+      }
+      return false;
+    }
+    if (!receipt.content.trim() && !images.length) sessionError('INVALID_REQUEST');
+    appendMessage(session, {
+      role: 'user', content: receipt.content, metadata: { ...binding, ...(images.length ? { images } : {}) },
+    });
+    return true;
+  }
+  if (!user) sessionError('STALE_EXECUTION');
+  if (receipt.type === 'tool' && messages.some(message =>
+    message.role === 'toolResult' && message.toolCallId === receipt.toolCallId
+  )) return false;
+
+  const settled = messages.find(message => message.metadata?.['assistantTurnState']);
+  if (settled) {
+    if (receipt.type === 'final' && settled.metadata?.['assistantTurnState'] === receipt.state) return false;
+    sessionError('STALE_EXECUTION');
+  }
+  // 旧轮的迟到通知不能追加到新一轮的历史末尾。
+  if (session.messages.slice(session.messages.indexOf(user) + 1).some(message => message.role === 'user')) {
+    sessionError('STALE_EXECUTION');
+  }
+  if (receipt.type === 'tool') {
+    const tool = createPresentationToolReceipt({ ...receipt, sessionId: session.sessionId });
+    if (!tool) return false;
+    appendMessage(session, { ...tool, metadata: { ...tool.metadata, ...binding } });
+    return true;
+  }
+
+  const metadata = { ...binding, assistantTurnState: receipt.state };
+  const usage = projectSessionMessageUsage(receipt.usage, receipt.contextTokenEstimate);
+  const [visible] = mapSessionDisplayMessages([{
+    role: 'assistant', content: receipt.content ?? '', metadata: { images: receipt.images },
+  }]);
+  if (visible) {
+    appendMessage(session, {
+      role: 'assistant', content: visible.content,
+      metadata: { ...metadata, ...(visible.images ? { images: visible.images } : {}) },
+      ...usage,
+    });
+  } else {
+    // 首字前停止或仅有工具回执时，保留原提问，绝不合成助手回复。
+    user.metadata = { ...user.metadata, ...metadata };
+    Object.assign(user, usage);
+  }
+  return true;
+}
+
 /**
  * Get project-specific session directory
  */
@@ -146,8 +277,9 @@ export class AgentSessionService {
     const sessionId = request.sessionId || uuidv4();
     const now = Date.now();
 
-    const session: AgentSession = {
+    const session: StoredSession = {
       sessionId,
+      storageGeneration: uuidv4(),
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -167,25 +299,83 @@ export class AgentSessionService {
       ...(request.llmConfig ? { llmConfig: request.llmConfig } : {}),
     };
 
-    await this.saveSession(session);
+    const sessionPath = this.getSessionPath(sessionId, session.projectContext.projectId);
+    await serialize(sessionPath, async () => {
+      if (await this.store.exists(sessionPath)) sessionError('REQUEST_CONFLICT');
+      await this.writeSession(sessionPath, session);
+    });
 
     return session;
   }
 
   /**
-   * Save session (create or update)
+   * 保存已读取的完整快照。新建必须走 createSession，删除后的迟到保存不能重建会话。
    */
   async saveSession(session: AgentSession): Promise<void> {
-    session.updatedAt = Date.now();
-
-    // Use project-specific path if projectId is available
     const projectId = session.projectContext?.projectId;
     const sessionPath = this.getSessionPath(session.sessionId, projectId);
+    await serialize(sessionPath, async () => {
+      // 旧入口仍会 getSession 后整份保存，拒绝用过期快照覆盖期间提交的消息或任务。
+      const current = await this.getSession(session.sessionId, projectId, { skipLlmConfigBackfill: true });
+      if (!current) sessionError('NOT_FOUND');
+      if (!sameSnapshot(current, session)) sessionError('REQUEST_CONFLICT');
+      await this.writeSession(sessionPath, session);
+    });
+  }
 
-    // Note: jsonStore.write() wraps data in DataFile structure automatically
-    // We only pass the session object directly
-    await this.store.write(sessionPath, session);
-    await this.upsertIndexEntry(session, sessionPath);
+  private async mutateSession(
+    sessionId: string,
+    projectId: string | undefined,
+    apply: (session: AgentSession) => boolean,
+  ): Promise<AgentSession | null> {
+    const sessionPath = this.getSessionPath(sessionId, projectId);
+    return serialize(sessionPath, async () => {
+      // 用户配置只在读取时回填，避免把运行时凭据随消息或任务快照写入历史。
+      const session = await this.getSession(sessionId, projectId, { skipLlmConfigBackfill: true });
+      if (!session) return null;
+      if (session.sessionId !== sessionId || (projectId && session.projectContext?.projectId !== projectId)) {
+        sessionError('REQUEST_CONFLICT');
+      }
+      const changed = apply(session);
+      const result = withRuntimeModel(session);
+      if (changed) {
+        await this.writeSession(sessionPath, session);
+        result.updatedAt = session.updatedAt;
+      }
+      return result;
+    });
+  }
+
+  /**
+   * 先在同目录落完整的 DataFile，再原子替换。临时文件不以 .json 结尾，
+   * 扫描与直接读取只能看到已发布版本。正文可并行准备，发布与索引扫描互斥。
+   */
+  private async replaceFile(
+    filePath: string,
+    data: AgentSession | SessionIndexFile,
+    publish: (rename: () => Promise<void>) => Promise<void> = rename => rename(),
+  ): Promise<void> {
+    const temporary = `${filePath}.${uuidv4()}.tmp`;
+    const root = getDataRoot();
+    try {
+      await this.store.write(temporary, data);
+      await publish(() => fs.rename(path.join(root, temporary), path.join(root, filePath)));
+    } catch (error) {
+      await this.store.delete(temporary);
+      throw error;
+    }
+  }
+
+  // 锁顺序固定为会话 → 索引。索引内只读已发布的快照，绝不反向等待会话队列。
+  private async writeSession(sessionPath: string, session: AgentSession): Promise<void> {
+    const indexPath = this.getIndexPath(path.posix.dirname(sessionPath));
+    const updatedAt = Math.max(Date.now(), (session.updatedAt ?? 0) + 1);
+    const snapshot = { ...session, updatedAt };
+    await this.replaceFile(sessionPath, snapshot, rename => serialize(indexPath, async () => {
+      await rename();
+      await this.upsertIndexEntry(snapshot, sessionPath, indexPath);
+    }));
+    session.updatedAt = updatedAt;
   }
 
   /**
@@ -204,9 +394,7 @@ export class AgentSessionService {
 
     const sessionData = await this.store.read<AgentSession>(sessionPath);
     const session = sessionData?.data ?? null;
-    if (!session || session.llmConfig || options?.skipLlmConfigBackfill) return session;
-    const llmConfig = userLLMConfigToRuntimeLLMConfig(readUserConfigWithProductDefaults().llm);
-    return llmConfig ? { ...session, llmConfig } : session;
+    return session && !options?.skipLlmConfigBackfill ? withRuntimeModel(session) : session;
   }
 
   /**
@@ -217,40 +405,22 @@ export class AgentSessionService {
     updates: UpdateSessionRequest,
     projectId?: string,
   ): Promise<AgentSession | null> {
-    const session = await this.getSession(sessionId, projectId);
-    if (!session) {
-      return null;
-    }
-
-    // Apply updates
-    if (updates.messages) {
-      session.messages = updates.messages;
-      if (!session.summary) {
-        session.summary = sessionTitle(updates.messages);
+    return this.mutateSession(sessionId, projectId, session => {
+      if (updates.messages) {
+        session.messages = updates.messages;
+        if (!session.summary) session.summary = sessionTitle(updates.messages);
       }
-    }
-    if (updates.status) {
-      session.status = updates.status;
-    }
-    if (updates.projectContext) {
-      session.projectContext = {
-        ...session.projectContext,
-        ...updates.projectContext,
-      };
-    }
-    if (updates.summary !== undefined) {
-      session.summary = updates.summary;
-    }
-    if (updates.llmConfig !== undefined) {
-      session.llmConfig = updates.llmConfig;
-    }
-    if (updates.taskRuntime !== undefined) {
-      session.taskRuntime = updates.taskRuntime;
-    }
-
-    await this.saveSession(session);
-
-    return session;
+      if (updates.status) session.status = updates.status;
+      if (updates.projectContext) {
+        if (updates.projectContext.projectId !== undefined
+          && updates.projectContext.projectId !== session.projectContext.projectId) sessionError('REQUEST_CONFLICT');
+        session.projectContext = { ...session.projectContext, ...updates.projectContext };
+      }
+      if (updates.summary !== undefined) session.summary = updates.summary;
+      if (updates.llmConfig !== undefined) session.llmConfig = updates.llmConfig;
+      if (updates.taskRuntime !== undefined) session.taskRuntime = updates.taskRuntime;
+      return true;
+    });
   }
 
   /**
@@ -261,25 +431,22 @@ export class AgentSessionService {
     message: Omit<AgentMessage, 'id' | 'timestamp'>,
     projectId?: string,
   ): Promise<AgentSession | null> {
-    const session = await this.getSession(sessionId, projectId);
-    if (!session) {
-      return null;
-    }
+    return this.mutateSession(sessionId, projectId, session => {
+      appendMessage(session, message);
+      return true;
+    });
+  }
 
-    const newMessage: AgentMessage = {
-      ...message,
-      id: uuidv4(),
-      timestamp: Date.now(),
-    };
-
-    session.messages.push(newMessage);
-    if (!session.summary && newMessage.role === 'user') {
-      session.summary = sessionTitle(session.messages);
-    }
-    session.updatedAt = Date.now();
-
-    await this.saveSession(session);
-
+  /** 由宿主先验证归属并仲裁终态。重复回执不改写历史，写入失败可按原轮次重试。 */
+  async saveAssistantTurn(
+    turn: AssistantTurnV1,
+    projectId: string,
+    receipt: AssistantTurnReceipt,
+  ): Promise<AgentSession> {
+    if (!projectId || !turn.sessionId || !turn.streamId || !turn.requestId) sessionError('INVALID_REQUEST');
+    const session = await this.mutateSession(turn.sessionId, projectId, current =>
+      applyAssistantReceipt(current, turn, receipt));
+    if (!session) sessionError('NOT_FOUND');
     return session;
   }
 
@@ -288,16 +455,13 @@ export class AgentSessionService {
    */
   async deleteSession(sessionId: string, projectId?: string): Promise<boolean> {
     const sessionPath = this.getSessionPath(sessionId, projectId);
-    const existed = await this.store.exists(sessionPath);
-    if (!existed) {
-      return false;
-    }
-
-    const deleted = await this.store.delete(sessionPath);
-    if (deleted) {
-      await this.removeIndexEntry(sessionId, sessionPath);
-    }
-    return deleted;
+    const indexPath = this.getIndexPath(path.posix.dirname(sessionPath));
+    return serialize(sessionPath, () => serialize(indexPath, async () => {
+      if (!await this.store.exists(sessionPath)) return false;
+      const deleted = await this.store.delete(sessionPath);
+      if (deleted) await this.removeIndexEntry(sessionId, indexPath);
+      return deleted;
+    }));
   }
 
   /**
@@ -307,13 +471,15 @@ export class AgentSessionService {
    * 索引缺失/损坏/与文件 mtime+size 失配时回退全量扫描并重建索引。
    */
   async listSessions(projectId?: string): Promise<SessionListItem[]> {
-    const requestKey = projectId ?? '__global__';
+    const sessionsDir = projectId ? getProjectSessionsDir(projectId) : SESSIONS_DIR;
+    const indexPath = this.getIndexPath(sessionsDir);
+    const requestKey = path.resolve(getDataRoot(), indexPath);
     const existing = this.listSessionsInFlight.get(requestKey);
     if (existing) {
       return existing;
     }
 
-    const request = this.listSessionsInternal(projectId);
+    const request = serialize(indexPath, () => this.listSessionsInternal(projectId));
     this.listSessionsInFlight.set(requestKey, request);
     try {
       return await request;
@@ -343,10 +509,6 @@ export class AgentSessionService {
 
     // Fallback: full scan (reads every session file) then rebuild the index
     const sessions: SessionListItem[] = [];
-    // user-config 全程只读一次：循环内逐会话回填是同步 readFileSync，
-    // 会话数大时在 Windows（Defender 实时扫描）下会长时间阻塞主进程
-    let fallbackLlmConfig: AgentSession['llmConfig'] | undefined;
-
     const loadedSessions: Array<AgentSession | null> = [];
     // Keep disk reads concurrent, but yield between bounded batches. On Windows an
     // old role can contain hundreds of session files and Defender adds latency to
@@ -378,12 +540,7 @@ export class AgentSessionService {
           continue;
         }
 
-        if (!session.llmConfig) {
-          fallbackLlmConfig ??= userLLMConfigToRuntimeLLMConfig(readUserConfigWithProductDefaults().llm) || undefined;
-        }
-        sessions.push(this.toSessionListItem({
-          ...(fallbackLlmConfig ? { ...session, llmConfig: fallbackLlmConfig } : session),
-        }));
+        sessions.push(this.toSessionListItem(session));
       }
     }
 
@@ -534,6 +691,10 @@ export class AgentSessionService {
    * If projectId is available in session, use project-specific path
    */
   private getSessionPath(sessionId: string, projectId?: string): string {
+    // 保留 sidecar 路径，避免正文队列以索引为键并再次等待自身。
+    if (/[/\\]/.test(sessionId) || sessionId.toLowerCase() === '.sessions-index') {
+      sessionError('INVALID_REQUEST');
+    }
     if (projectId) {
       return `${getProjectSessionsDir(projectId)}/${sessionId}.json`;
     }
@@ -549,7 +710,7 @@ export class AgentSessionService {
    * 不会与真实会话文件混淆。
    */
   private getIndexPath(sessionsDir: string): string {
-    return `${sessionsDir}.sessions-index.json`;
+    return path.posix.join(sessionsDir, '.sessions-index.json');
   }
 
   /**
@@ -571,7 +732,7 @@ export class AgentSessionService {
       }
 
       const entries = new Map(indexData.data.entries.map((entry) => [entry.sessionId, entry]));
-      if (entries.size !== sessionIds.length) {
+      if (entries.size !== sessionIds.length || entries.size !== indexData.data.entries.length) {
         return null;
       }
 
@@ -649,27 +810,21 @@ export class AgentSessionService {
           fileSize: stat.size,
         });
       }
-      await this.store.write(this.getIndexPath(sessionsDir), {
+      await this.replaceFile(this.getIndexPath(sessionsDir), {
         version: '1' as const,
         updatedAt: new Date().toISOString(),
         entries,
       });
-    } catch (error) {
-      console.warn('[AgentSessionService] Failed to rebuild session index:', error);
+    } catch {
+      console.warn('[AgentSessionService] Failed to rebuild session index');
     }
   }
 
-  /**
-   * saveSession 是会话文件唯一写入口：写文件后同步维护索引条目，
-   * 保证下次 listSessions 命中索引。
-   */
-  private async upsertIndexEntry(session: AgentSession, sessionPath: string): Promise<void> {
+  private async upsertIndexEntry(session: AgentSession, sessionPath: string, indexPath: string): Promise<void> {
     try {
-      const sessionsDir = sessionPath.slice(0, sessionPath.lastIndexOf('/') + 1);
       const stat = await this.store.stat(sessionPath);
-      if (!stat) return;
+      if (!stat) throw new Error('SESSION_STAT_FAILED');
 
-      const indexPath = this.getIndexPath(sessionsDir);
       const indexData = await this.store.read<SessionIndexFile>(indexPath);
       const entries = (indexData?.data?.version === '1' && Array.isArray(indexData.data.entries))
         ? indexData.data.entries
@@ -682,21 +837,20 @@ export class AgentSessionService {
         fileMtimeMs: stat.mtimeMs,
         fileSize: stat.size,
       });
-      await this.store.write(indexPath, {
+      await this.replaceFile(indexPath, {
         version: '1' as const,
         updatedAt: new Date().toISOString(),
         entries: next,
       });
-    } catch (error) {
-      // 索引维护失败不影响会话写入本身；下次 listSessions 会回退全量扫描重建
-      console.warn('[AgentSessionService] Failed to update session index entry:', error);
+    } catch {
+      // 即使新旧文件在低精度文件系统上同大小、同 mtime，也不再信任旧索引。
+      await this.store.delete(indexPath);
+      console.warn('[AgentSessionService] Failed to update session index entry');
     }
   }
 
-  private async removeIndexEntry(sessionId: string, sessionPath: string): Promise<void> {
+  private async removeIndexEntry(sessionId: string, indexPath: string): Promise<void> {
     try {
-      const sessionsDir = sessionPath.slice(0, sessionPath.lastIndexOf('/') + 1);
-      const indexPath = this.getIndexPath(sessionsDir);
       const indexData = await this.store.read<SessionIndexFile>(indexPath);
       if (indexData?.data?.version !== '1' || !Array.isArray(indexData.data.entries)) {
         return;
@@ -707,13 +861,14 @@ export class AgentSessionService {
         return;
       }
 
-      await this.store.write(indexPath, {
+      await this.replaceFile(indexPath, {
         version: '1' as const,
         updatedAt: new Date().toISOString(),
         entries: next,
       });
-    } catch (error) {
-      console.warn('[AgentSessionService] Failed to remove session index entry:', error);
+    } catch {
+      await this.store.delete(indexPath);
+      console.warn('[AgentSessionService] Failed to remove session index entry');
     }
   }
 
