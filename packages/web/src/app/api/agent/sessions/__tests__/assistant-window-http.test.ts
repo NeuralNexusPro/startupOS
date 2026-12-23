@@ -16,7 +16,7 @@ import type {
 const root = await mkdtemp(path.join(os.tmpdir(), 'os26-web-'));
 vi.stubEnv('DATA_ROOT', root);
 vi.stubEnv('ANTHROPIC_API_KEY', 'fixture-key');
-const { POST } = await import('../window/route');
+const { POST, DELETE } = await import('../window/route');
 const { agentManager, assistantWindowService: service, agentSessionService: store } =
   await import('@originos/core/lib/features/agent/server');
 const { assistantTurnRef, assistantWindowSuccess, assistantWindowFailure } = await import('@originos/core/lib/integrations/electron');
@@ -30,6 +30,13 @@ let seq = 0;
 function request(body: unknown, cookie = '', signal?: AbortSignal, headers: Record<string, string> = {}) {
   return POST(new NextRequest(endpoint, {
     method: 'POST', body: JSON.stringify(body), signal,
+    headers: { 'content-type': 'application/json', origin, cookie, ...headers },
+  }));
+}
+
+function detach(body: unknown, cookie: string, headers: Record<string, string> = {}): Promise<Response> {
+  return DELETE(new NextRequest(endpoint, {
+    method: 'DELETE', body: JSON.stringify(body), keepalive: true,
     headers: { 'content-type': 'application/json', origin, cookie, ...headers },
   }));
 }
@@ -250,6 +257,108 @@ it('T06 authenticates simultaneous first issues, scopes, visitor cookies and exp
   expect(await (await a.post('list')).json()).toMatchObject({ error: { code: 'WINDOW_EXPIRED' } });
   expect((await other.call('list')).count).toBe(1);
   expect((await other.close()).outcome).toBe('closed');
+});
+
+it('T06 rejects forged document detaches before calling destroy, even with both window cookies', async () => {
+  const [a, b] = await Promise.all([issue(), issue()]);
+  const cookies = [a.cookie, b.cookie].join('; ');
+  const retry = await request(a.body, cookies);
+  expect(data(await retry.json(), 'issue')).toEqual(a.window);
+  expect(retry.headers.get('set-cookie')?.split(';')[0]).toBe(a.cookie);
+  const destroy = vi.spyOn(service, 'destroy');
+  const body = { version: 1, window: a.window };
+  const forged = (changes: Partial<AssistantWindowIdentityV1>): Promise<Response> =>
+    detach({ ...body, window: { ...a.window, ...changes } }, cookies);
+  for (const response of await Promise.all([
+    detach(body, ''), detach(body, b.cookie), detach(body, `${a.cookie}x`),
+    detach(body, b.cookie.replace(b.window.windowId, a.window.windowId)),
+    forged({ windowToken: 'forged' }), forged({ windowToken: b.window.windowToken }),
+    forged({ windowId: b.window.windowId }), forged({ entryId: 'legacy', projectId: 'legacy' }),
+    detach(body, cookies, { origin: 'https://untrusted.test' }),
+    detach(body, cookies, { 'sec-fetch-site': 'cross-site' }),
+    detach(body, cookies, { origin: '' }),
+  ])) {
+    expect(response.status).toBe(403);
+    expect(response.headers.has('set-cookie')).toBe(false);
+    expect(await response.text()).not.toMatch(/windowToken|fixture|forged|private/);
+  }
+  for (const invalid of [
+    { ...body, version: 2 }, { ...body, visitorId: 'forged' }, { ...body, sessionId: randomUUID() },
+    { ...body, op: 'confirm' }, { ...body, window: scope }, { ...body, window: { ...a.window, windowId: '' } },
+  ]) {
+    expect((await detach(invalid, cookies)).status).toBe(400);
+  }
+  expect((await detach(body, cookies, { 'content-type': 'text/plain' })).status).toBe(415);
+  expect((await request(body, cookies)).status).toBe(400);
+  expect((await a.close()).outcome).toBe('closed');
+  expect((await detach(body, cookies)).status).toBe(403);
+  expect((await b.close()).outcome).toBe('closed');
+  expect(destroy).not.toHaveBeenCalled();
+});
+
+it('T06/T13 redacts failed document teardown and permits an authenticated retry', async () => {
+  const c = await issue();
+  const body = { version: 1, window: c.window };
+  vi.spyOn(service, 'destroy').mockRejectedValueOnce(new Error(`private ${c.window.windowToken} ${c.cookie}`));
+  const failed = await detach(body, c.cookie);
+  expect(failed.status).toBe(500);
+  expect(failed.headers.has('set-cookie')).toBe(false);
+  const payload = await failed.json();
+  expect(payload).toMatchObject({ success: false, error: { code: 'INTERNAL_ERROR' } });
+  expect(JSON.stringify(payload)).not.toContain('private');
+  expect(JSON.stringify(payload)).not.toContain(c.window.windowToken);
+  expect(JSON.stringify(payload)).not.toContain(c.cookie);
+  const retry = await detach(body, c.cookie, { origin: '', 'sec-fetch-site': 'same-origin' });
+  expect(retry.status).toBe(204);
+  expect((await c.post('list')).status).toBe(403);
+});
+
+it('T10/T13 document loss saves and releases only that window, including idle sessions and task watchers', async () => {
+  const a = await issue(), b = await issue();
+  const cookies = [a.cookie, b.cookie].join('; ');
+  const idle = randomUUID(), active = randomUUID(), sibling = randomUUID();
+  await a.open(idle);
+  const completed = await send(a, idle);
+  completed.done('保留已保存的回复');
+  await drain(completed.reader);
+  const watch = (await a.post('task-watch', { sessionId: idle })).body!.getReader();
+  expect(await frame(watch)).toMatchObject({ op: 'task-watch' });
+  await a.open(active);
+  await b.open(sibling);
+  const A = await send(a, active), B = await send(b, sibling);
+  A.delta('部分回复');
+  const destroy = vi.spyOn(service, 'destroy');
+  const body = { version: 1, window: a.window };
+  const response = await detach(body, cookies);
+  expect(response.status).toBe(204);
+  expect(await response.text()).toBe('');
+  expect(response.headers.has('x-middleware-set-cookie')).toBe(false);
+  const cleared = response.headers.get('set-cookie')!;
+  expect(cleared.split('=')[0]).toBe(a.cookie.split('=')[0]);
+  expect(cleared).toContain('Max-Age=0');
+  expect(cleared).toContain('Path=/api/agent/sessions/window');
+  expect(cleared).not.toContain(b.window.windowId);
+  expect(destroy).toHaveBeenCalledWith(hosts[0], a.window.windowId);
+  expect(A.abort).toHaveBeenCalledOnce();
+  expect(completed.abort).not.toHaveBeenCalled();
+  expect((await drain(A.reader)).at(-1)).toMatchObject({ type: 'settled', data: { state: 'stopped', saved: true } });
+  expect(await frame(watch)).toBeNull();
+  expect(service.isManaged(active)).toBe(false);
+  expect(service.isManaged(idle)).toBe(false);
+  expect((await a.post('list')).status).toBe(403);
+  const reopened = await issue();
+  expect((await reopened.open(idle, true)).messages.map(m => m.content)).toEqual(['你好', '保留已保存的回复']);
+  expect((await reopened.open(active, true)).messages).toMatchObject([
+    { role: 'user', content: '你好' }, { role: 'assistant', content: '部分回复', stopped: true },
+  ]);
+  expect((await detach(body, cookies)).status).toBe(403);
+  expect(destroy).toHaveBeenCalledOnce();
+  expect((await reopened.call('preflight')).executions).toEqual([]);
+  expect((await reopened.close()).outcome).toBe('closed');
+  expect(B.abort).not.toHaveBeenCalled();
+  B.done('继续完成');
+  expect((await drain(B.reader)).at(-1)).toMatchObject({ type: 'settled', data: { state: 'completed', saved: true } });
+  expect((await b.close()).outcome).toBe('closed');
 });
 
 it.each(['cancel', 'disconnect'])('T10 %s interrupts only its original turn, watch cancellation releases only the subscription', async mode => {
