@@ -29,4 +29,28 @@
 - `pnpm --filter @originos/web test` 666 项通过，独立 Skill 测试仍为同样 4 项失败。Web 类型检查仍为上述两处，不涉及本次文件。
 - lint 无错误，存在 3632 条警告。架构扫描 1087 个文件零诊断，检查器自测、exports 和 OpenSpec 严格校验通过。
 
-尚未使用真实 Electron 原生窗口或实际模型生成结果。960 px 临时打开历史会收起右侧分栏，视图保留，计划随入口模式配置完善独立开关行为。
+尚未使用真实 Electron 原生窗口或实际模型生成结果。960 px 临时打开历史会收起右侧分栏，视图保留，该问题已在 OS.25-T2 修复并回归验证。
+
+## OS.25-T2 配置验证
+
+| 用例 | 操作与预期 |
+|---|---|
+| AC7 | 模拟三种 workbench、已有视图和有效工具，检查空会话入口、自动打开与 off 不弹出 |
+| AC8 | 注入含执行规则的欢迎语、角色会话和已有消息，确认首段静态显示，无额外模型请求 |
+| AC9 | 模拟缺省、非法、读取失败和窗口切换，验证默认问候、初始消息优先和配置隔离 |
+
+复用上述测试命令。使用样例 Agent.md 重开窗口，在 Web 与 Electron 确认模式和问候。真实环境使用用户目录时避免覆盖既有配置。
+补充 AC7，960 px 分栏打开历史再按 Esc，验证原工作台仍在。
+
+### OS.25-T2 验证记录
+
+2026-12-23 在集成提交 09e262bd 验证 AC7 至 AC9 并回归 AC1 至 AC6。独立用例 197bcf4e 在旧宿主上有 13 项预期失败、8 项通过。合入 2dacc12d 后原有和新增定向测试共 147 项通过。合入独立用例后有 3 项发送测试失败，原因是测试替身直接改写初始化标志，未触发 React 更新。改用与真实 Hook 一致的状态更新后，21 项独立用例全部通过。
+
+- `pnpm --filter @originos/web test src/components/os/agent-dialog src/components/workbench src/components/ui/__tests__/chat-` 17 个文件 168 项通过。复验了新建、恢复、发送、加载失败、切换 Agent、静态问候与初始任务的优先级。
+- `pnpm --filter @originos/core exec vitest run session-restore.test.ts session-index.test.ts session-presentation.test.ts` 3 个文件 52 项通过。
+- 隔离 Chromium 运行真实对话窗及配置读取适配器，分别模拟 Web HTTP 和 Electron IPC。三种工作台模式与非法值回退均符合预期。只读加载本机 engine-3d 已有的 Agent.md，两个适配器均仅展示欢迎语首段，后续执行规则没有显示。未改动本地 Agent 数据。
+- 1350 px 复验左右分栏、深浅色与收起状态。960 px 右侧保持 420 px 分栏，打开历史再按 Esc，聊天区仍为 540 px，工作台保持打开。400 × 300 时两侧抽屉互斥，收起后聊天区恢复 400 px，无横向滚动。
+- `pnpm --filter @originos/web test` 721 项通过，与 7797dd01 对照仍为同样 4 项 Skill 历史用例失败。Web 类型检查仍为对照中的两处错误。
+- `pnpm lint` 0 错误、3627 条警告。`pnpm lint:boundaries` 扫描 1088 个生产文件，零诊断。架构检查器自测、Core exports 白名单检查与 `openspec validate configure-agent-dialog-presentation --strict` 通过。
+
+隔离环境未启动原生 Electron 窗口或调用真实模型，无法覆盖打包后的 IPC 连接、原生拖动和真实工具事件。实机复核时可在测试 Agent 中依次配置三种模式，关闭并重开窗口，确认问候只出现首段，再生成模型结果并切换历史，核对入口与视图恢复。

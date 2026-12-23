@@ -10,9 +10,9 @@
  * - Uses Launcher API for agent initialization
  */
 
-import { useEffect, useRef, useCallback, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useCallback, useMemo, useState } from 'react';
 
-import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { bindAgentWindowSession, deleteAgentSession, getAgentContent, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
@@ -29,7 +29,7 @@ import {
   createConversationWorkbenchPolicy,
   getReplayablePresentationToolEvents,
   getPendingQuestionToolEvents,
-  type ReplayablePresentationToolEvent,
+  type PresentationToolEndEvent,
 } from '@/services/conversation-workbench';
 import { useAgentRegistryStore } from '@/store/agentRegistry';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
@@ -45,6 +45,7 @@ import { WorkbenchSidebar } from '@/components/workbench';
 
 import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 
+import { parseAgentDialogPresentation, type AgentDialogPresentation } from './agent-dialog-presentation';
 import { shouldShowAgentTaskPanel } from './agent-task-panel-visibility';
 import { AgentSessionSidebar, getSessionTitle, type SessionHistoryItem } from './AgentSessionSidebar';
 import { AgentTaskCard } from './AgentTaskCard';
@@ -82,7 +83,59 @@ interface AgentDialogContentProps {
   initialMessage?: string;
 }
 
-export default function AgentDialogContent({ agentId, agentName, agentType: propAgentType, initialMessage }: AgentDialogContentProps): JSX.Element {
+async function loadPresentation(agentId: string): Promise<AgentDialogPresentation> {
+  try {
+    const { success, data } = await getAgentContent(agentId);
+    if (success && typeof data?.content === 'string') {
+      return parseAgentDialogPresentation(data.content);
+    }
+  } catch {
+    // An unavailable Agent.md must not prevent a conversation.
+  }
+  return { workbench: 'auto', welcome: '' };
+}
+
+function useAgentPresentation(agentId: string, agentType: string, name: string, initialMessage?: string): {
+  workbenchMode: AgentDialogPresentation['workbench'] | undefined;
+  workbenchEnabled: boolean;
+  welcome: string | undefined;
+  openingMessage: string | undefined;
+} {
+  const isAssistant = ['assistant', 'agent', 'unknown'].includes(agentType);
+  const isDialogAgent = isAssistant || agentType === 'role-agent';
+  const [presentation, setPresentation] = useState<AgentDialogPresentation | null>(null);
+  const request = useRef<Promise<AgentDialogPresentation>>();
+  useEffect(() => {
+    if (!isDialogAgent) {
+      return;
+    }
+    request.current ??= loadPresentation(agentId);
+    void request.current.then(setPresentation);
+  }, [agentId, isDialogAgent]);
+
+  const workbenchMode = isDialogAgent ? presentation?.workbench : 'auto';
+  const workbenchEnabled = workbenchMode === 'always' || workbenchMode === 'auto';
+  // Tasks can start immediately. A role's introduction must wait until we know
+  // that the agent did not specify a static welcome.
+  let openingMessage = initialMessage?.trim() ? initialMessage : undefined;
+  let welcome = isDialogAgent && !openingMessage ? presentation?.welcome : undefined;
+  if (welcome === '') {
+    if (isAssistant) {
+      welcome = `你好，我是${name} AI 助手，有什么可以帮你？`;
+    } else {
+      openingMessage = '你好！请根据你的人设做一段简短有趣的自我介绍。';
+    }
+  }
+  return { workbenchMode, workbenchEnabled, welcome, openingMessage };
+}
+
+// Keep requests, session guards and the one-time role introduction scoped to one agent.
+const AgentDialogContent = (props: AgentDialogContentProps): JSX.Element => (
+  <AgentDialogSession key={props.agentId} {...props} />
+);
+export default AgentDialogContent;
+
+const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, initialMessage }: AgentDialogContentProps): JSX.Element => {
   const agents = useAgentRegistryStore((state) => state.agents);
   const agent = agents ? Object.values(agents).filter(Boolean).find((a) => a?.id === agentId) : undefined;
   const setAgentStatus = useAgentRegistryStore((state) => state.setAgentStatus);
@@ -90,6 +143,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   // Resolve display name and type from props or registry
   const displayName = agentName || agent?.displayName || agent?.name || agentId;
   const resolvedAgentType = propAgentType === 'unknown' ? 'agent' : (propAgentType || agent?.type || 'agent');
+  const { workbenchMode, workbenchEnabled, welcome, openingMessage } = useAgentPresentation(
+    agentId, resolvedAgentType, displayName, initialMessage,
+  );
   let exportEntryType: 'agent' | 'role-agent' | null = 'agent';
   if (resolvedAgentType === 'role-agent') {
     exportEntryType = 'role-agent';
@@ -142,7 +198,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   const switching = isRestoring || Boolean(switchingSessionId);
   const sessionBusy = !sessionId || switching || deleting;
-  const runtimeReady = isInitialized && (!runtimeSessionId || runtimeSessionId === sessionId);
+  const runtimeReady = Boolean(sessionId) && isInitialized && (!runtimeSessionId || runtimeSessionId === sessionId);
   const taskRuntime = useAgentTaskRuntime({
     sessionId,
     enabled: taskRuntimeSupported && runtimeReady && !switching,
@@ -202,22 +258,24 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   }, []);
 
   // Restored receipts outlive transient tool rows and are never auto-played.
-  const [replayableEvents, setReplayableEvents] = useState<ReplayablePresentationToolEvent[]>([]);
+  const [restoredSession, setRestoredSession] = useState<RestoreAgentSessionResult | null>(null);
+  const pendingToolResults = useRef<PresentationToolEndEvent[]>([]);
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([]);
   const visibleToolExecutions = selectVisibleToolExecutions(toolExecutions);
   const toolCallIdRef = useRef(0);
 
   useEffect(() => {
     toolCallIdRef.current = 0;
+    pendingToolResults.current = [];
   }, [sessionId]);
 
   const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
-  const workbenchState = useConversationWorkbenchStore((state) => state.sessions[sessionId]);
+  const workbenchState = useConversationWorkbenchStore((state) => workbenchEnabled ? state.sessions[sessionId] : undefined);
   const hasViews = Boolean(workbenchState?.views.length);
   const workbenchOpen = hasViews && Boolean(workbenchState?.isOpen);
-  const hasWorkbench = hasViews || replayableEvents.some((item) => item.sessionId === sessionId);
   const {
-    hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, historyOpen, toggleHistory, dismissDrawer,
+    hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, workbenchDrawer, compactHeader,
+    historyOpen, toggleHistory, dismissDrawer,
   } = useAgentDialogPanels(workbenchOpen);
   const openWorkbenchWorkspace = useConversationWorkbenchStore((state) => state.openWorkspace);
   const openWorkbench = useConversationWorkbenchStore((state) => state.open);
@@ -231,9 +289,36 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     },
   }), [agentId, resolvedAgentType]);
 
+  const replayableEvents = useMemo(() => {
+    if (!workbenchEnabled || restoredSession?.sessionId !== sessionId) {
+      return [];
+    }
+    return getReplayablePresentationToolEvents({
+      host: 'agent', restoredSession, policy: createWorkbenchPolicy(),
+    });
+  }, [createWorkbenchPolicy, restoredSession, sessionId, workbenchEnabled]);
+  const hasWorkbench = workbenchMode === 'always' || hasViews || replayableEvents.length > 0;
+
+  useLayoutEffect(() => {
+    if (workbenchEnabled && restoredSession?.sessionId === sessionId) {
+      closeWorkbench(sessionId);
+    }
+  }, [closeWorkbench, restoredSession, sessionId, workbenchEnabled]);
+
   useEffect(() => {
     if (!sessionId) {
       return;
+    }
+    const present = (event: PresentationToolEndEvent): void => {
+      consumePresentationToolEvent({ host: 'agent', sessionId, event, policy: createWorkbenchPolicy() });
+    };
+    // A first task can finish before the Agent.md request. Only replay results
+    // from this session once the agent's preference is known.
+    if (workbenchEnabled) {
+      pendingToolResults.current.forEach(present);
+    }
+    if (workbenchMode !== undefined) {
+      pendingToolResults.current = [];
     }
     const unsubscribe = subscribe?.((event: ClientAgentEvent) => {
       if (event.type === 'tool_execution_start') {
@@ -246,12 +331,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           timestamp: Date.now(),
         }));
       } else if (event.type === 'tool_execution_end') {
-        consumePresentationToolEvent({
-          host: 'agent',
-          sessionId,
-          event,
-          policy: createWorkbenchPolicy(),
-        });
+        if (workbenchMode === undefined) {
+          pendingToolResults.current.push(event);
+        } else if (workbenchEnabled) {
+          present(event);
+        }
         setToolExecutions(prev => finishVisibleToolExecution(prev, event));
       } else if (event.type === 'turn_end' || event.type === 'agent_end') {
         setToolExecutions(clearActiveToolExecution);
@@ -261,16 +345,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       }
     });
     return unsubscribe || undefined;
-  }, [createWorkbenchPolicy, loadSessionHistory, sessionId, subscribe]);
+  }, [createWorkbenchPolicy, loadSessionHistory, sessionId, subscribe, workbenchEnabled, workbenchMode]);
 
   const activateRestoredSession = useCallback((restored: RestoreAgentSessionResult): void => {
     const { sessionId: restoredId } = restored;
-    closeWorkbench(restoredId);
-    setReplayableEvents(getReplayablePresentationToolEvents({
-      host: 'agent',
-      restoredSession: restored,
-      policy: createWorkbenchPolicy(),
-    }));
+    setRestoredSession(restored);
     setToolExecutions(getPendingQuestionToolEvents(restored).map(({ event, timestamp }) => ({
       id: event.toolCallId!,
       name: event.toolName,
@@ -280,7 +359,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     })));
     initializedSessionRef.current = restoredId;
     setActiveSessionId(restoredId);
-  }, [closeWorkbench, createWorkbenchPolicy]);
+  }, []);
 
   const messages: Message[] = agentMessages
     ?.map((msg, idx: number) => ({
@@ -303,16 +382,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   // Presentation only: the greeting must not create a turn or make an empty
   // session non-reusable. Session lifecycle checks keep using real messages.
-  const isAssistant = ['assistant', 'agent', 'unknown'].includes(resolvedAgentType);
-  const displayMessages: Message[] = isAssistant
-    && messages.length === 0
-    && !initialMessage?.trim()
-    && !isRestoring
-    && !switchingSessionId
+  const displayMessages: Message[] = welcome && sessionId && !agentMessages?.length && !switching
     ? [{
       id: `assistant-welcome-${agentId}`,
       role: 'assistant',
-      content: `你好，我是${displayName} AI 助手，有什么可以帮你？`,
+      content: welcome,
     }]
     : messages;
 
@@ -557,7 +631,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         initializedSessionRef.current = sessionId;
 
         setActiveSessionId(sessionId);
-        setReplayableEvents([]);
+        setRestoredSession(null);
         const now = Date.now();
         updateHistory((history) => history.some((item) => item.sessionId === sessionId)
           ? history
@@ -592,7 +666,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   useEffect(() => {
     if (
-      !initialMessage?.trim()
+      !openingMessage
       || !shouldAutoStartSession({
         isInitialized: runtimeReady,
         isRestoring,
@@ -601,63 +675,25 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         messageCount: messages.length,
         isThinking,
       })
-    ) return;
+    ) {
+      return;
+    }
 
     hasAutoStartedRef.current = true;
-    const sendInitialMessage = async (): Promise<void> => {
+    const sendOpeningMessage = async (): Promise<void> => {
       try {
-        await sendMessageStream(initialMessage);
+        await sendMessageStream(openingMessage);
       } catch (error) {
-        console.error('[AgentDialogContent] Failed to send initial message:', error);
+        console.error('[AgentDialogContent] Failed to send opening message:', error);
       }
     };
-
-    sendInitialMessage();
+    void sendOpeningMessage();
   }, [
-    initialMessage,
+    openingMessage,
     runtimeReady,
     isRestoring,
     isThinking,
     messages.length,
-    sendMessageStream,
-    switchingSessionId,
-  ]);
-
-  // Assistants use the presentation-only greeting above.
-  useEffect(() => {
-    if (
-      initialMessage?.trim()
-      || resolvedAgentType !== 'role-agent'
-      || !shouldAutoStartSession({
-        isInitialized: runtimeReady,
-        isRestoring,
-        switchingSessionId,
-        hasAutoStarted: hasAutoStartedRef.current,
-        messageCount: messages.length,
-        isThinking,
-      })
-    ) return;
-
-    hasAutoStartedRef.current = true;
-
-    const generateWelcome = async (): Promise<void> => {
-      try {
-        await sendMessageStream(
-          '你好！请根据你的人设做一段简短有趣的自我介绍。'
-        );
-      } catch (error) {
-        console.error('[AgentDialogContent] Failed to generate welcome:', error);
-      }
-    };
-
-    generateWelcome();
-  }, [
-    initialMessage,
-    runtimeReady,
-    isRestoring,
-    isThinking,
-    messages.length,
-    resolvedAgentType,
     sendMessageStream,
     switchingSessionId,
   ]);
@@ -689,7 +725,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
-  const handleOpenDirectory = () => {
+  const handleOpenDirectory = useCallback((): void => {
     const windowManager = AppWindowManager.getInstance();
     windowManager.openComponentWindow(
       `workspace-agent-${agentId}`,
@@ -709,13 +745,17 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         },
       }
     );
-  };
+  }, [agentId, displayName, resolvedAgentType]);
 
-  const handleOpenWorkspaceInWorkbench = useCallback((): void => {
+  const handleOpenWorkspace = useCallback((): void => {
     if (!sessionId) {
       return;
     }
     dismissDrawer();
+    if (!workbenchEnabled) {
+      handleOpenDirectory();
+      return;
+    }
     openWorkbenchWorkspace(sessionId, {
       viewId: `workspace-agent-${agentId}`,
       kind: 'workspace',
@@ -725,11 +765,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         entryId: agentId,
       },
     });
-  }, [agentId, dismissDrawer, displayName, openWorkbenchWorkspace, resolvedAgentType, sessionId]);
+  }, [agentId, dismissDrawer, displayName, handleOpenDirectory, openWorkbenchWorkspace, resolvedAgentType, sessionId, workbenchEnabled]);
 
   const handleToggleHistory = (): void => {
     if (!historyOpen && sessionId) {
-      if (narrow && workbenchOpen) {
+      if (workbenchDrawer && workbenchOpen) {
         closeWorkbench(sessionId);
       }
       void loadSessionHistory();
@@ -738,11 +778,20 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   };
 
   const handleToggleWorkbench = (): void => {
+    if (!workbenchEnabled || !sessionId) {
+      return;
+    }
     if (workbenchOpen) {
       closeWorkbench(sessionId);
       return;
     }
-    dismissDrawer();
+    if (!hasViews && !replayableEvents.length) {
+      handleOpenWorkspace();
+      return;
+    }
+    if (workbenchDrawer) {
+      dismissDrawer();
+    }
     if (hasViews) {
       openWorkbench(sessionId);
       return;
@@ -831,7 +880,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   return (
     <div ref={hostRef} className="flex h-full min-h-0 min-w-0 flex-col text-gray-800 dark:text-gray-200">
-      <header className="native-drag-region relative z-50 flex h-12 shrink-0 items-center gap-2 whitespace-nowrap border-b border-black/5 bg-white/30 px-3 backdrop-blur-acrylic dark:border-white/10 dark:bg-gray-900/30">
+      <header className={`native-drag-region relative z-50 flex h-12 shrink-0 items-center whitespace-nowrap border-b border-black/5 bg-white/30 backdrop-blur-acrylic dark:border-white/10 dark:bg-gray-900/30 ${compactHeader ? 'gap-1 px-2' : 'gap-2 px-3'}`}>
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
@@ -877,10 +926,10 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
             title={workbenchLabel}
             aria-label={workbenchLabel}
             aria-expanded={workbenchOpen}
-            className={`${headerButton} gap-1.5 px-2 text-sm font-medium ${workbenchOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
+            className={`${headerButton} text-sm font-medium ${compactHeader ? 'w-8' : 'gap-1.5 px-2'} ${workbenchOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
           >
             <PanelRight className="h-5 w-5" />
-            工作台
+            {!compactHeader && '工作台'}
           </button>
         )}
       </header>
@@ -914,7 +963,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
               onRetry={retryHistory}
               onSelect={selectSession}
               onDelete={deleteSession}
-              onOpenWorkspace={handleOpenWorkspaceInWorkbench}
+              onOpenWorkspace={handleOpenWorkspace}
             />
           </div>
         )}
@@ -971,4 +1020,4 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       </div>
     </div>
   );
-}
+};

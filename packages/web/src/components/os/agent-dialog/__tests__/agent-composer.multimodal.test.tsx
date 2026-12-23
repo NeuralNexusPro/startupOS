@@ -16,7 +16,12 @@ vi.mock('@/store/settingsStore', () => {
 });
 vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({ normalizeRuntimeLLMConfig: () => ({}) }));
 vi.mock('@originos/core/lib/integrations/electron/services/misc', () => ({ launchEntry: async () => ({ success: true, data: { baseDir: '/actual/agent' } }) }));
-vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({ bindAgentWindowSession: vi.fn().mockResolvedValue({ success: true }), deleteAgentSession: vi.fn(), listAgentSessions: async () => ({ success: true, data: { sessions: [{ sessionId: 's', messageCount: 0 }] } }) }));
+vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({
+  getAgentContent: vi.fn().mockResolvedValue({ success: true, data: { content: '' } }),
+  bindAgentWindowSession: vi.fn().mockResolvedValue({ success: true }),
+  deleteAgentSession: vi.fn(),
+  listAgentSessions: async () => ({ success: true, data: { sessions: [{ sessionId: 's', messageCount: 0 }] } }),
+}));
 vi.mock('@originos/core/lib/integrations/electron/services/workspace', () => ({ uploadWorkspaceFiles: mocks.upload }));
 vi.mock('../MessageList', () => ({ default: () => null }));
 vi.mock('../StatusIndicator', () => ({ default: () => null }));

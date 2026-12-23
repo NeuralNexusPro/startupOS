@@ -588,4 +588,4 @@ OS.12 (Office Reader) ← OS.7 + OS.10
 
 ## OS.25 Agent 对话窗双侧栏与单行标题栏
 
-[Story OS.25](story-OS.25/README.md) 布局已实现并通过定向验证。依赖 OS.20 会话恢复和现有会话工作台。唯一任务 OS.25-T1 对应 redesign-agent-dialog-panels。
+[Story OS.25](story-OS.25/README.md) 对话窗布局和 Agent.md 配置已实现并通过定向验证。依赖 OS.20 会话恢复和现有会话工作台。OS.25-T1 对应 redesign-agent-dialog-panels。OS.25-T2 对应 configure-agent-dialog-presentation。

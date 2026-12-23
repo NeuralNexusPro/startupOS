@@ -1,3 +1,5 @@
+import { parseAgentDialogPresentation } from './agent-dialog-presentation';
+
 export interface UploadHintFile {
   name: string;
   path?: string;
@@ -5,14 +7,7 @@ export interface UploadHintFile {
 }
 
 export function extractAgentWelcomeMessage(agentMarkdown: string): string {
-  const normalized = agentMarkdown.replace(/\r\n/g, '\n');
-  const welcomeSection = /^##\s+欢迎语\s*$\n([\s\S]*?)(?=^##\s+|(?![\s\S]))/m.exec(normalized)?.[1]?.trim();
-  if (welcomeSection) return welcomeSection;
-
-  const body = normalized.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
-  return body.split(/\n\s*\n/)
-    .map(paragraph => paragraph.trim())
-    .find(paragraph => paragraph.length > 0 && !paragraph.startsWith('#')) ?? '';
+  return parseAgentDialogPresentation(agentMarkdown).welcome;
 }
 
 export function buildUploadHint(files: readonly UploadHintFile[]): string {

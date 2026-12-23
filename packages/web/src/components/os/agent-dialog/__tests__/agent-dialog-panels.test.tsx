@@ -20,6 +20,7 @@ const subscribe: UseClientPiAgentState['subscribe'] = (listener) => {
 };
 
 const mocks = vi.hoisted(() => ({
+  content: vi.fn(),
   restore: vi.fn<[RestoreAgentSessionRequest], Promise<RestoreAgentSessionResult | null>>(),
   bind: vi.fn(),
   list: vi.fn(),
@@ -37,6 +38,7 @@ vi.mock('@originos/core/lib/integrations/electron/services/misc', () => ({
   launchEntry: vi.fn(async () => ({ success: true, data: { baseDir: '/test/agent' } })),
 }));
 vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({
+  getAgentContent: mocks.content,
   listAgentSessions: mocks.list, bindAgentWindowSession: mocks.bind, deleteAgentSession: mocks.remove,
 }));
 vi.mock('../use-agent-task-runtime', () => ({
@@ -64,6 +66,14 @@ function report(sessionId: string, url = '/workspace'): RestoreToolExecution {
 
 function emit(tool: RestoreToolExecution): void {
   act(() => listeners.forEach((listener) => listener({ type: 'tool_execution_end', ...tool })));
+}
+
+function delayAgentContent(): (content: string) => Promise<void> {
+  let resolve!: (value: { success: boolean; data: { content: string } }) => void;
+  mocks.content.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  return async (content) => {
+    await act(async () => resolve({ success: true, data: { content } }));
+  };
 }
 
 function restore(sessionId: string, toolExecutions: RestoreToolExecution[] = []): RestoreAgentSessionResult {
@@ -103,6 +113,7 @@ beforeEach(() => {
     { sessionId: 'empty', summary: '空白草稿', messageCount: 0, createdAt: today.getTime(), updatedAt: today.getTime() },
     { sessionId: 'past', summary: '上次规划', messageCount: 2, createdAt: yesterday, updatedAt: yesterday },
   ];
+  mocks.content.mockClear().mockResolvedValue({ success: true, data: { content: '' } });
   mocks.bind.mockResolvedValue({ success: true });
   mocks.list.mockImplementation(async () => ({ success: true, data: { sessions } }));
   mocks.remove.mockImplementation(async (id: string) => {
@@ -202,6 +213,67 @@ it('AC3 dismisses the workbench with Escape in a narrow dialog', async () => {
   fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' });
   expect(workbench()).toBeNull();
   await waitFor(() => expect(button(/展开工作台/)).toHaveFocus());
+});
+
+it.each([900, 960])('AC7 preserves the same split view while visiting history at %ipx', async (size) => {
+  resize(size);
+  await mountDialog();
+  emit(report('empty'));
+  const view = workbench();
+  expect(view).toHaveAttribute('data-layout', 'split');
+  await act(async () => { fireEvent.click(button('展开会话列表')); });
+  expect(navigation()).toBeVisible();
+  expect(workbench()).toBe(view);
+  fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' });
+  expect(button('展开会话列表')).toHaveFocus();
+  expect(workbench()).toBe(view);
+  expect(view).toHaveTextContent('规划报告');
+});
+
+it('AC7 keeps the two drawers mutually exclusive below 900px and labels the compact trigger', async () => {
+  resize(899);
+  await mountDialog();
+  emit(report('empty'));
+  expect(workbench()).toHaveAttribute('data-layout', 'drawer');
+  await act(async () => { fireEvent.click(button('展开会话列表')); });
+  expect(navigation()).toBeVisible();
+  expect(workbench()).toBeNull();
+  resize(400);
+  expect(button('展开工作台')).not.toHaveTextContent('工作台');
+  fireEvent.click(button('展开工作台'));
+  expect(screen.queryByRole('navigation', { name: '会话列表' })).toBeNull();
+  expect(workbench()).toHaveTextContent('规划报告');
+});
+
+it.each(['auto', 'off'])('AC7 waits for %s before consuming an early result', async (mode) => {
+  const finishLoading = delayAgentContent();
+  await mountDialog();
+  emit(report('empty'));
+  expectNoWorkbench();
+  expect(useConversationWorkbenchStore.getState().sessions['empty']).toBeUndefined();
+  await finishLoading(`---\nworkbench: ${mode}\n---`);
+  if (mode === 'auto') {
+    expect(workbench()).toHaveTextContent('规划报告');
+  } else {
+    expectNoWorkbench();
+    expect(useConversationWorkbenchStore.getState().sessions['empty']).toBeUndefined();
+  }
+});
+
+it('AC9 keeps only the restored session’s validated receipts when settings arrive late', async () => {
+  const finishLoading = delayAgentContent();
+  mocks.restore.mockImplementationOnce(async ({ sessionId }) => restore(sessionId, [report('past')]));
+  await mountDialog();
+  emit(report('empty'));
+  fireEvent.click(pastSession());
+  await waitFor(expectPastSelected);
+  expectNoWorkbench();
+  await finishLoading('');
+  expect(mocks.content).toHaveBeenCalledTimes(1);
+  expect(useConversationWorkbenchStore.getState().sessions['empty']).toBeUndefined();
+  expect(workbench()).toBeNull();
+  fireEvent.click(button('展开工作台'));
+  expect(workbench()).toHaveTextContent('规划报告');
 });
 
 it.each([

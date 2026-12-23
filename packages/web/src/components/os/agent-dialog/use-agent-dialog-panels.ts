@@ -2,7 +2,18 @@ import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from '
 
 const HISTORY_PREFERENCE = 'originos.agent-dialog.history-expanded';
 // Reserve the workbench's split threshold even before a result arrives.
-const MIN_PINNED_WIDTH = 224 + 900;
+const MIN_SPLIT_WIDTH = 900;
+const MIN_PINNED_WIDTH = 224 + MIN_SPLIT_WIDTH;
+
+function panelLayout(width: number): 'compact' | 'drawers' | 'history-drawer' | 'wide' {
+  if (width < 480) {
+    return 'compact';
+  }
+  if (width < MIN_SPLIT_WIDTH) {
+    return 'drawers';
+  }
+  return width < MIN_PINNED_WIDTH ? 'history-drawer' : 'wide';
+}
 
 function readHistoryPreference(): boolean {
   try {
@@ -18,6 +29,8 @@ interface AgentDialogPanels {
   historyTriggerRef: RefObject<HTMLButtonElement>;
   historyPanelRef: RefObject<HTMLDivElement>;
   narrow: boolean;
+  workbenchDrawer: boolean;
+  compactHeader: boolean;
   historyOpen: boolean;
   toggleHistory: () => void;
   dismissDrawer: () => void;
@@ -29,7 +42,9 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
   const historyTriggerRef = useRef<HTMLButtonElement>(null);
   const historyPanelRef = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(readHistoryPreference);
-  const [narrow, setNarrow] = useState(false);
+  const [layout, setLayout] = useState<ReturnType<typeof panelLayout>>('wide');
+  const narrow = layout !== 'wide';
+  const workbenchDrawer = layout === 'drawers' || layout === 'compact';
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   useLayoutEffect(() => {
@@ -38,7 +53,7 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
       return;
     }
     const measure = (): void => {
-      setNarrow((host.clientWidth || host.getBoundingClientRect().width || window.innerWidth) < MIN_PINNED_WIDTH);
+      setLayout(panelLayout(host.clientWidth || host.getBoundingClientRect().width || window.innerWidth));
     };
     measure();
     if (typeof ResizeObserver === 'undefined') {
@@ -47,7 +62,7 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
     }
     const observer = new ResizeObserver(([entry]) => {
       if (entry?.contentRect.width) {
-        setNarrow(entry.contentRect.width < MIN_PINNED_WIDTH);
+        setLayout(panelLayout(entry.contentRect.width));
       }
     });
     observer.observe(host);
@@ -65,7 +80,7 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
     if (!drawerOpen) {
       return;
     }
-    if (!narrow || workbenchOpen) {
+    if (!narrow || (workbenchDrawer && workbenchOpen)) {
       dismissDrawer();
       return;
     }
@@ -88,7 +103,7 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
         content.inert = false;
       }
     };
-  }, [dismissDrawer, drawerOpen, narrow, workbenchOpen]);
+  }, [dismissDrawer, drawerOpen, narrow, workbenchDrawer, workbenchOpen]);
 
   const toggleHistory = (): void => {
     if (narrow) {
@@ -113,6 +128,8 @@ export function useAgentDialogPanels(workbenchOpen: boolean): AgentDialogPanels 
     historyTriggerRef,
     historyPanelRef,
     narrow,
+    workbenchDrawer,
+    compactHeader: layout === 'compact',
     historyOpen: narrow ? drawerOpen : pinned,
     toggleHistory,
     dismissDrawer,

@@ -52,6 +52,7 @@
 |------|------|------|
 | 构建产物说明 | [guides/build-artifacts.md](./guides/build-artifacts.md) | 构建产物目录结构 |
 | 桌面端运行时日志 | [guides/desktop-runtime-logs.md](./guides/desktop-runtime-logs.md) | 日志位置、常用命令、故障排查 |
+| Agent 对话窗 | [guides/agent-dialog.md](./guides/agent-dialog.md) | 工作台模式与自定义欢迎语 |
 
 ### 决策记录
 
