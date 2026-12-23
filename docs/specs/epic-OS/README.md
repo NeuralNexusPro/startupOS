@@ -79,7 +79,7 @@
 | OS.21 | 统一系统调度运行时与后台周期任务 | ✅ Implemented（Windows 人工验收待完成） | High | System Runtime | 3-5 天 |
 | OS.22 | 统一 Agent Channel 消息入口与多 Runtime 双工输出协议 | 📋 Planning | Critical | Agent / Project / Collaboration Runtime | 5-8 天 |
 | OS.23 | 令牌预算感知的会话上下文压缩与可观测性 | 🚧 In Progress | Critical | Agent Runtime | 3-5 天 |
-| [OS.26](story-OS.26/README.md) | 助手窗口多会话并发与关闭确认 | 已批准实施，依赖 OS.20 和 OS.25 会话导航 | High | Agent Runtime / Desktop UX | 实施中 |
+| [OS.26](story-OS.26/README.md) | 助手窗口多会话并发与关闭确认 | 已集成，T01 至 T13 自动化验收通过 | High | Agent Runtime / Desktop UX | 待交付 |
 
 ---
 
@@ -590,3 +590,7 @@ OS.12 (Office Reader) ← OS.7 + OS.10
 ## OS.25 Agent 对话窗的会话导航与可选工作台
 
 [Story OS.25](story-OS.25/README.md) 已实现，15 条用例通过定向验证，待 Electron 实机复验。依赖 OS.20 会话恢复和现有工作台。
+
+## OS.26 助手窗口多会话并发与关闭确认
+
+[Story OS.26](story-OS.26/README.md) 已在提案分支集成，普通助手切换保留执行，确认关闭后停止并保存。定向回归和真实跨端脚本通过。[测试记录](story-OS.26/testing.md#集成验证记录)列出 Windows 复验步骤与基线差异。交付前须确认 dev 已包含 OS.25。

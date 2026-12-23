@@ -24,7 +24,7 @@
 ## 4. 集成与交付
 
 - [x] 4.1 集成（依赖各工作包，集成负责人）。每包通过审查后仅在提案分支逐个合入，逐次运行受影响测试。全部合入后执行测试矩阵、双端构建、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify`。记录各提交、结果和差异，源码问题退回对应工作包。
-- [ ] 4.2 验收（依赖 4.1，验证负责人）。创建验证目标“通过该 Story 中定义的测试 case”，实际执行 T01 至 T13。仅更新 Story、Epic、必要的架构规约、两份变更记录与本清单，记录失败或未自动化项及风险。执行 `openspec validate enable-concurrent-assistant-sessions --strict`，保存目标结果和校验输出。
+- [x] 4.2 验收（依赖 4.1，验证负责人）。创建验证目标“通过该 Story 中定义的测试 case”，实际执行 T01 至 T13。仅更新 Story、Epic、必要的架构规约、两份变更记录与本清单，记录失败或未自动化项及风险。执行 `openspec validate enable-concurrent-assistant-sessions --strict`，保存目标结果和校验输出。
 - [ ] 4.3 交付（依赖 4.2，集成负责人）。复核测试和审查证据，确认目标分支已纳入 OS.25，避免将前置改动混入 OS.26 的交付差异。分别取得用户对提 PR 和合并的明确授权，按授权向 `dev` 交付。禁止直接合入或擅自自动合并。记录 PR 和合并提交，确认无未保存改动后清理本次工作树及分支，部署后按流程归档并复核主规范。
 
 ## 执行证据
@@ -50,3 +50,4 @@
 - 2.1 追加复验　2026-12-24 集成 `356dfb6b`。真实 React 视图中 A、B 在首字前共存，切回 A 时长增量 A-progress 只显示 A-pr 后上游意外停止。Chromium 以调度器作为计时器调用对象时抛出 Illegal invocation。窗口流显式注入浏览器计时器包装后，原 400 × 300 真实页面用键盘切回可见完整增量，取消时两条流均存活。Tab 循环、Esc 取消、焦点恢复、确认关窗和跨页重载均通过。Core 301/301、Web 255/255、Desktop 49/49、双端构建与四项门禁通过，Web 类型检查保留原有 2 条。
 - 3.4 追加复验　2026-12-24 集成 `409aa219`。无 preload 的 Electron Chromium 加载生产 Next 首页，通过 Dock 事件打开 400 × 300 真实助手，验证同文并发、长片段切回、未读、Tab、Esc、焦点恢复、确认双流停止与历史重读。首次运行等待 pagehide 通知超时，原脚本随后连续 3 次通过，另在临时脚本里同时观测 HTTP 服务端和 Chromium 回执，6 次均收到 DELETE 204 并成功恢复。每次通过时模型调用 4 次、完成判断 2 次、在途为零。保留浏览器清理通知尽力送达的限制。四项门禁通过。
 - 4.1　2026-12-24 以 `f5210272` 复核全部 9 个 Task 分支的最新提交均为提案分支祖先。矩阵 Core 220/220、Web 226/226、Desktop 36/36，合计 482/482，新增 13 个同前缀测试文件均已收集。Web、Desktop 构建通过。pnpm lint 零错误，架构扫描 1115 个生产文件零诊断，架构自测、Core exports、diff 和 OpenSpec 严格校验通过。扩展范围另有 49 条失败，对照 `b7e35780` 相同套件，失败用例名称逐项一致。独立类型检查仍为 Core 9 条和 Web 2 条原有诊断。详见 Story 测试记录。
+- 4.2　2026-12-24 已创建并执行“通过该 Story 中定义的测试 case”验证目标。T01 至 T13 自动化验证通过，指定矩阵 482/482，5 组实际跨端脚本通过并且结束时没有在途请求。切换反馈 6 ms，千条挂载 25 ms，千份历史冷读 58 ms、最大定时器间隔 9 ms。双端构建、架构检查和严格校验通过，输出为 `Change 'enable-concurrent-assistant-sessions' is valid`。[Story 测试记录](../../../docs/specs/epic-OS/story-OS.26/testing.md#集成验证记录)包含完整命令、基线失败、一次重载超时及复验、Windows 手工步骤。远端 dev 缺少 OS.25 等前置改动，4.3 尚未执行。

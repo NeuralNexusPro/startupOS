@@ -1,5 +1,11 @@
 # Changelog - v0.6.4
 
+## 2026-12-24 — feat：普通助手支持多会话并发与关闭确认（OS.26）
+
+**类型**：feat
+**影响模块**：packages/core/src/lib/features/agent、packages/core/src/lib/integrations/{pi-agent,electron}、packages/web/src/{app/api/agent/sessions,components/os,services,store}、packages/desktop/src/main
+**摘要**：原先切换会话会取消旧流，导致首条回复丢失。现在可以在同一普通助手内同时提问，切回后查看各自进度与未读结果，停止仅作用于选中的一轮。关窗和退出前列出受影响的执行，确认后先停止并保存，再关闭窗口，失败时保留窗口供重试。
+
 ## 2026-12-23 — fix：助手会话发送首条消息后保留欢迎语
 
 **类型**：fix
