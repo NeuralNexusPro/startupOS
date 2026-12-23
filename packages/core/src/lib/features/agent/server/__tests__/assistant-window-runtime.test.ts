@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStore } from 'zustand/vanilla';
 import {
   assistantTurnRef, type AssistantStreamEventV1, type AssistantWindowDataV1, type AssistantWindowOperation,
   type AssistantWindowIdentityV1, type AssistantWindowResponseV1,
@@ -17,6 +18,7 @@ vi.stubEnv('DATA_ROOT', root);
 vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
 const { assistantWindowService: service, agentManager, agentSessionService: store } = await import('../index');
 const { launch } = await import('../../../services/launcher');
+const { SessionManager, createAssistantWindowState } = await import('../../../../integrations/pi-agent/hooks');
 const scope = { projectId: 'assistant', entryId: 'assistant', entryType: 'agent' as const };
 const hosts: AssistantWindowHost[] = [];
 let sequence = 0;
@@ -56,6 +58,13 @@ function client(window: AssistantWindowIdentityV1, host: AssistantWindowHost) {
     return call('confirm', { closeId: preview.closeId, revision: preview.revision, targets: preview.executions.map(assistantTurnRef) }, options);
   };
   return { window, host, request, call, select, open, close };
+}
+
+function sessionEnd(id: string) {
+  const cognitive = Reflect.get(agentManager.getAgent(id)!, '__originosCognitiveManager') as {
+    on_session_end(messages: unknown[]): Promise<void>;
+  };
+  return vi.spyOn(cognitive, 'on_session_end');
 }
 
 function provider(id: string, releaseOnAbort = true) {
@@ -112,6 +121,7 @@ beforeEach(() => {
   vi.mocked(getModel).mockImplementation(() => { throw new Error('fixture model'); });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   await Promise.all(hosts.splice(0).map(host => service.destroy(host, undefined, 300)));
   agentManager.destroyAll();
@@ -449,6 +459,102 @@ describe('OS.26 production assistant window service', () => {
     expect((await read(a)).messages).toHaveLength(1);
   });
 
+  it('T11 keeps the real client, both bindings and task watches usable after a session-end failure', async () => {
+    const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
+    hosts.push(host);
+    const events = new Set<(event: AssistantStreamEventV1) => void>();
+    const watchEnd = vi.fn();
+    const invoke = async (request: { op: string }) => structuredClone(await service.handle(host, structuredClone(request), {
+      launch, onEvent: event => events.forEach(receive => receive(structuredClone(event))),
+      onTask: vi.fn(), onEnd: request.op === 'task-watch' ? watchEnd : undefined,
+    }));
+    vi.stubGlobal('window', { electron: { assistantWindow: {
+      invoke, onTask: () => () => undefined,
+      onEvent: (receive: (event: AssistantStreamEventV1) => void) => {
+        events.add(receive);
+        return () => events.delete(receive);
+      },
+    } } });
+    const m = new SessionManager({ scope, store: createStore(createAssistantWindowState) });
+    try {
+      const a = randomUUID(), b = randomUUID();
+      for (const id of [a, b]) expect(await m.create(id, { projectName: 'test' })).toBe(true);
+      const first = sessionEnd(a).mockRejectedValueOnce(new Error('private'));
+      const second = sessionEnd(b);
+      await m.preflightClose();
+      expect(await m.confirmClose()).toMatchObject({
+        outcome: 'incomplete', results: [{ sessionId: a, state: 'release_failed', code: 'RELEASE_FAILED' }],
+      });
+      expect(await m.cancelClose()).toBe(true);
+      expect(await m.select(a)).toBe(true);
+      expect(await m.select(b)).toBe(true);
+      expect(watchEnd).not.toHaveBeenCalled();
+      const p = provider(b);
+      expect(await m.send(b, '继续')).toBe(true);
+      await p.entered.promise;
+      p.done('已继续');
+      await vi.waitFor(() => expect(m.state.sessions.get(b)?.execution?.saved).toBe(true));
+      expect((await read(b)).messages.at(-1)?.content).toBe('已继续');
+      await m.preflightClose();
+      expect(await m.confirmClose()).toMatchObject({ outcome: 'closed' });
+      expect(first).toHaveBeenCalledTimes(2);
+      expect(second).toHaveBeenCalledTimes(2);
+      expect(watchEnd).toHaveBeenCalledTimes(2);
+    } finally { m.dispose(); }
+  });
+
+  it('T11 a late session-end hook cannot destroy the next turn after a timeout and cancel', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    await c.open(b);
+    const late = gate();
+    const first = sessionEnd(a).mockImplementationOnce(() => late.promise);
+    const other = sessionEnd(b);
+    const p = provider(a);
+    const { closeId, revision } = await c.call('preflight');
+    const result = await c.close({ timeoutMs: 10 });
+    expect(result).toMatchObject({ outcome: 'incomplete', results: [{ sessionId: a, state: 'release_failed' }] });
+    expect(first).toHaveBeenCalledOnce();
+    expect(await c.call('cancel', { closeId, revision })).toMatchObject({ outcome: 'cancelled' });
+    await c.select(b);
+    await c.select(a);
+    const next = send(c, a);
+    await p.entered.promise;
+    late.open();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(agentManager.getAgent(a)).toBe(p.agent);
+    expect(p.abort).not.toHaveBeenCalled();
+    expect(await c.call('status', { target: next.target })).toMatchObject({ saved: false });
+    p.done('超时后继续');
+    await next.settled.promise;
+    expect((await read(a)).messages.at(-1)?.content).toBe('超时后继续');
+    expect(await c.close()).toMatchObject({ outcome: 'closed' });
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(other).toHaveBeenCalledOnce();
+  });
+
+  it('T11 joins a timed out preparation on retry and commits both bindings once', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    await c.open(b);
+    const slow = gate();
+    const first = sessionEnd(a).mockImplementationOnce(() => slow.promise);
+    const other = sessionEnd(b);
+    const { closeId, revision } = await c.call('preflight');
+    expect(await c.close({ timeoutMs: 10 })).toMatchObject({ outcome: 'incomplete' });
+    expect([a, b].every(id => agentManager.hasAgent(id) && service.isManaged(id))).toBe(true);
+    const retry = c.call('retry', { closeId, revision });
+    const repeated = c.call('retry', { closeId, revision });
+    expect(await c.request('cancel', { closeId, revision })).toMatchObject({ error: { code: 'WINDOW_CLOSING' } });
+    slow.open();
+    expect(await Promise.all([retry, repeated])).toMatchObject([{ outcome: 'closed' }, { outcome: 'closed' }]);
+    expect(first).toHaveBeenCalledOnce();
+    expect(other).toHaveBeenCalledOnce();
+    expect([a, b].some(id => agentManager.hasAgent(id) || service.isManaged(id))).toBe(false);
+  });
+
   it('T06/T11 aggregates native instances, cancels together and retries only failed release', async () => {
     const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
     const a = await issue(host);
@@ -464,14 +570,72 @@ describe('OS.26 production assistant window service', () => {
     expect(plan.previews.map(w => w.preview.executions.length)).toEqual([1, 0]);
     await plan.finish('cancel');
     expect(p.abort).not.toHaveBeenCalled();
-    const final = agentManager.finalizeAndRemoveAgent.bind(agentManager);
-    const release = vi.spyOn(agentManager, 'finalizeAndRemoveAgent').mockImplementationOnce(async () => false).mockImplementation(final);
+    const first = sessionEnd(id).mockRejectedValueOnce(new Error('private'));
+    const second = sessionEnd(other);
     const full = service.prepareNativeClose();
     const results = await full.finish('confirm');
-    expect(results.map(item => item.result.outcome).sort()).toEqual(['closed', 'incomplete']);
-    expect(await full.finish('retry')).toMatchObject([{ result: { outcome: 'closed' } }]);
-    expect(release.mock.calls).toHaveLength(3);
+    expect(results).toMatchObject([
+      { result: { outcome: 'incomplete', results: [{ state: 'stopped' }, { sessionId: id, state: 'release_failed' }] } },
+      { result: { outcome: 'incomplete', results: [] } },
+    ]);
+    expect([id, other].every(sessionId => service.isManaged(sessionId))).toBe(true);
+    expect(await full.finish('retry')).toMatchObject([{ result: { outcome: 'closed' } }, { result: { outcome: 'closed' } }]);
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledOnce();
+    expect(p.abort).toHaveBeenCalledOnce();
     expect(service.prepareNativeClose().previews).toEqual([]);
+  });
+
+  it('T11/T12 returns every native window to its original identity and live task watch after failed quit', async () => {
+    const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
+    const a = await issue(host);
+    const b = await issue({ ...host, nativeWindowId: 2, instanceId: randomUUID() });
+    const id = randomUUID(), other = randomUUID();
+    await a.open(id);
+    await b.open(other);
+    const onTask = vi.fn(), onEnd = vi.fn();
+    await b.call('task-watch', { sessionId: other }, { onTask, onEnd });
+    const prepare = agentManager.prepareAssistantRelease.bind(agentManager);
+    const fault = vi.spyOn(agentManager, 'prepareAssistantRelease').mockImplementation((sessionId, agent) =>
+      sessionId === id ? Promise.resolve(false) : prepare(sessionId, agent));
+    const plan = service.prepareNativeClose();
+    expect((await plan.finish('confirm')).map(item => item.result.outcome)).toEqual(['incomplete', 'incomplete']);
+    fault.mockRestore();
+    expect((await plan.finish('cancel')).map(item => item.result.outcome)).toEqual(['cancelled', 'cancelled']);
+    await a.select(id);
+    await b.select(other);
+    expect(onEnd).not.toHaveBeenCalled();
+    const p = provider(other);
+    await b.call('task-create', { sessionId: other, objective: '退出取消后继续任务' });
+    await p.entered.promise;
+    expect(onTask).toHaveBeenCalledWith(expect.objectContaining({ windowId: b.window.windowId, sessionId: other }));
+    expect((await service.prepareNativeClose().finish('confirm')).map(item => item.result.outcome)).toEqual(['closed', 'closed']);
+    expect(onTask.mock.calls.at(-1)?.[0].snapshot.execution.status).toBe('paused');
+    expect(onEnd).toHaveBeenCalledOnce();
+  });
+
+  it('T11/T12 rechecks native membership after hooks and cleans up only an unexpectedly destroyed peer', async () => {
+    const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
+    const a = await issue(host);
+    const b = await issue({ ...host, nativeWindowId: 2, instanceId: randomUUID() });
+    const id = randomUUID(), other = randomUUID();
+    await a.open(id);
+    await b.open(other);
+    const entered = gate(), slow = gate();
+    const hook = sessionEnd(id).mockImplementationOnce(async () => { entered.open(); await slow.promise; });
+    const plan = service.prepareNativeClose();
+    const quit = plan.finish('confirm');
+    await entered.promise;
+    const destroyed = service.destroy(b.host, b.window.windowId);
+    await issue({ ...host, nativeWindowId: 3, instanceId: randomUUID() });
+    slow.open();
+    await expect(quit).rejects.toMatchObject({ code: 'CLOSE_CHANGED' });
+    await destroyed;
+    await vi.waitFor(() => expect(service.isManaged(other)).toBe(false));
+    expect(await plan.finish('cancel')).toMatchObject([{ windowId: a.window.windowId, result: { outcome: 'cancelled' } }]);
+    await a.select(id);
+    expect((await service.prepareNativeClose().finish('confirm')).map(item => item.result.outcome)).toEqual(['closed', 'closed']);
+    expect(hook).toHaveBeenCalledOnce();
   });
 
   it('T10 verifies images against the runtime root, transports them once and reopens references only', async () => {

@@ -70,6 +70,7 @@ export class AssistantWindowSession {
   private nativeWatch?: () => void;
   private listeners = new Set<(snapshot: AgentTaskRuntimeSnapshotV1) => void>();
   private readonly idle = createIdleAgentTaskExecutionState();
+  private preparation?: Promise<void>;
   title: string;
 
   constructor(
@@ -110,6 +111,30 @@ export class AssistantWindowSession {
         return result;
       },
     })));
+  }
+
+  /** A retry can reuse a pending or successful hook until the next admitted turn. */
+  invalidatePreparation(): void {
+    this.preparation = undefined;
+  }
+
+  canRelease(): boolean {
+    return !this.active && !this.taskWriteFailed && agentManager.getAgent(this.id) === this.agent && !this.agent.isBusy();
+  }
+
+  prepareRelease(): Promise<void> {
+    if (this.preparation) return this.preparation;
+    // This promise can outlive a timeout and cancellation. It must never release a binding.
+    const preparation = Promise.resolve().then(async () => {
+      await this.agent.waitForIdle();
+      requireWindow(this.preparation === preparation && this.canRelease(), 'RELEASE_FAILED');
+      requireWindow(await agentManager.prepareAssistantRelease(this.id, this.agent), 'RELEASE_FAILED');
+    }).catch(() => {
+      if (this.preparation === preparation) this.preparation = undefined;
+      throw new WindowError('RELEASE_FAILED');
+    });
+    this.preparation = preparation;
+    return preparation;
   }
 
   assertSaved(session: AgentSession | null): asserts session is AgentSession {

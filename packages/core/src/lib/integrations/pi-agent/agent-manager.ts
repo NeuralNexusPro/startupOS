@@ -607,6 +607,15 @@ export class AgentManager {
     return true;
   }
 
+  /** A normal assistant close may still be cancelled if any peer fails to flush.
+   * Only the caller that owns the whole close operation may commit removeAgent. */
+  async prepareAssistantRelease(sessionId: string, agent: OriginOSAgent): Promise<boolean> {
+    const entry = this.agents.get(sessionId);
+    if (!entry?.assistantWindow || entry.agent !== agent || agent.isBusy()) return false;
+    await this.flushCognitiveSessionEnd(entry);
+    return this.agents.get(sessionId) === entry;
+  }
+
   /**
    * Finalize cognitive providers before removing an agent.
    *
