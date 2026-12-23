@@ -48,6 +48,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 	private taskToolsInstalled = false;
 	private runningPromise: Promise<void> | null = null;
 	private continuationGeneration = 0;
+	private windowInterrupted = false;
 	private persistPromise = Promise.resolve();
 	private unsubscribeAgent: (() => void) | null = null;
 	private latestAssistantText: string | null = null;
@@ -218,7 +219,9 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 	}
 
 	async createTask(request: CreateAgentTaskRequestV1): Promise<AgentTaskRuntimeSnapshotV1> {
+		const generation = this.continuationGeneration;
 		await this.initialize();
+		if (generation !== this.continuationGeneration) return this.getSnapshot();
 		this.assertCreateRequest(request);
 		const host = this.requireHost();
 		const scope = host.getScope();
@@ -252,6 +255,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 		this.installTaskTools();
 		await this.publishState();
 
+		if (generation !== this.continuationGeneration) return this.getSnapshot();
 		try {
 			const title = request.title?.trim() || request.objective.trim().slice(0, 80);
 			const acceptanceCriteria = request.acceptanceCriteria?.map((item) => item.trim()).filter(Boolean) ?? [];
@@ -275,15 +279,17 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 					activate: true,
 				},
 			});
+			if (generation !== this.continuationGeneration) return this.getSnapshot();
 			const projection = projectPiTaskSnapshot(this.requireHost().getSnapshot());
 			if (!projection) {
 				throw new Error("模型结束 planning turn，但没有调用 task_plan 创建正式任务");
 			}
 			this.updateFromProjection(projection, "task_running");
 			await this.publishState();
-			this.startContinuationLoop();
+			if (generation === this.continuationGeneration) this.startContinuationLoop();
 			return this.getSnapshot();
 		} catch (error) {
+			if (generation !== this.continuationGeneration) return this.getSnapshot();
 			this.fail("TASK_PLANNING_FAILED", errorMessage(error), true);
 			this.restoreBaselineTools();
 			await this.publishState();
@@ -292,7 +298,9 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 	}
 
 	async controlTask(request: ControlAgentTaskRequestV1): Promise<AgentTaskRuntimeSnapshotV1> {
+		const generation = this.continuationGeneration;
 		await this.initialize();
+		if (generation !== this.continuationGeneration) return this.getSnapshot();
 		this.assertControlRequest(request);
 		switch (request.action) {
 			case "stop":
@@ -312,7 +320,9 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 	}
 
 	async submitUserReply(content: string, images?: ChatImageReference[]): Promise<AgentTaskRuntimeSnapshotV1> {
+		const before = this.continuationGeneration;
 		await this.initialize();
+		if (before !== this.continuationGeneration) return this.getSnapshot();
 		if (this.state.execution.mode !== "task_running" || this.state.execution.status !== "waiting_user") {
 			throw new AgentTaskRuntimeConflictError("当前任务不处于等待用户输入状态");
 		}
@@ -332,6 +342,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 		this.state.execution.updatedAt = new Date().toISOString();
 		await this.publishState();
 
+		if (generation !== this.continuationGeneration) return this.getSnapshot();
 		const context = internalUserMessage([
 			"[Internal Task Runtime] 用户正在答复当前任务 blocker。",
 			`taskId: ${projection.taskId}`,
@@ -367,6 +378,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 				this.startContinuationLoop();
 			}
 		} catch (error) {
+			if (generation !== this.continuationGeneration) return this.getSnapshot();
 			const currentStatus: AgentTaskExecutionStateV1["status"] = this.getSnapshot().execution.status;
 			if (currentStatus === "paused" || currentStatus === "cancelled") {
 				return this.getSnapshot();
@@ -385,9 +397,49 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 		return this.getSnapshot();
 	}
 
-	destroy(): void {
+	/** Invalidate pending dispatches synchronously, including the first planning await. */
+	interruptWindowExecution(): void {
+		this.windowInterrupted = true;
 		this.continuationGeneration += 1;
-		this.options.agent.abort();
+	}
+
+	/** The window separately owns and awaits the initiating command and agent prompt. */
+	async waitForWindowIdle(): Promise<void> {
+		await this.runningPromise;
+		await this.persistPromise;
+	}
+
+	/** Called after a stopped command unwinds, so a late task_plan cannot revive it. */
+	async finishWindowStop(cancelRequestId?: string): Promise<void> {
+		const { status, mode } = this.state.execution;
+		if (cancelRequestId && mode === "task_running") {
+			await runCancelTask(this.createControlsCtx(), cancelRequestId, false);
+		} else if (mode === "task_running" && (status === "running" || status === "waiting_user")) {
+			await runPauseTask(this.createControlsCtx(), false);
+		} else if (mode === "task_planning" || status === "planning") {
+			this.state.execution.mode = "chat";
+			this.state.execution.status = "cancelled";
+			this.state.execution.updatedAt = new Date().toISOString();
+			this.restoreBaselineTools();
+			await this.publishState();
+		}
+		this.windowInterrupted = false;
+	}
+
+	async retryWindowPersistence(): Promise<void> {
+		// A failed planning/continuation write has already ended its caller.
+		// Persist a retryable failure instead of advertising a nonexistent runner.
+		if (this.state.execution.status === "planning" || this.state.execution.status === "running") {
+			this.fail("TASK_PERSISTENCE_FAILED", "任务进度未保存", true, true);
+			this.restoreBaselineTools();
+		}
+		await this.publishState();
+		this.windowInterrupted = false;
+	}
+
+	destroy(agentIdle = false): void {
+		this.interruptWindowExecution();
+		if (!agentIdle) this.options.agent.abort();
 		this.unsubscribeHost?.();
 		this.unsubscribeHost = null;
 		this.unsubscribeAgent?.();
@@ -421,7 +473,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 			this.state.execution.status = preservedStatus;
 			this.state.execution.lastError = preservedError;
 		}
-		void this.publishState();
+		void this.publishState().catch(() => undefined);
 	}
 
 	private updateFromProjection(
@@ -487,7 +539,7 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 	}
 
 	private startContinuationLoop(): void {
-		if (this.runningPromise) {
+		if (this.windowInterrupted || this.runningPromise) {
 			return;
 		}
 		const generation = ++this.continuationGeneration;
@@ -506,6 +558,8 @@ export class AgentTaskRuntimeCoordinator implements AgentTaskEvidencePort, Agent
 				}
 			});
 		this.runningPromise = runningPromise;
+		// A failing persistence callback is observed by waitForWindowIdle.
+		void runningPromise.catch(() => undefined);
 	}
 
 	private async runContinuationLoop(generation: number): Promise<void> {

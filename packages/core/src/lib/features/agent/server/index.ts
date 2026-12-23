@@ -17,3 +17,4 @@ export {
   type ContractBoundWorkerInputRefs,
   type ContractBoundWorkerTarget,
 } from './contract-bound-worker';
+export { assistantWindowService, type AssistantWindowHost, type AssistantNativeHost, type AssistantWindowOptions } from './assistant-window';

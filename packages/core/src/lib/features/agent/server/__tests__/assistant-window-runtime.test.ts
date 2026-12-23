@@ -1,0 +1,678 @@
+// @vitest-environment node
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  assistantTurnRef, type AssistantStreamEventV1, type AssistantWindowDataV1, type AssistantWindowOperation,
+  type AssistantWindowIdentityV1, type AssistantWindowResponseV1,
+} from '../../../../integrations/pi-agent/assistant-window';
+import type { AssistantWindowHost, AssistantWindowOptions } from '../index';
+
+import { getModel } from '@originos/pi-agent-adapter/ai';
+
+const root = await mkdtemp(path.join(os.tmpdir(), 'os26-execution-'));
+vi.stubEnv('DATA_ROOT', root);
+vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
+const { assistantWindowService: service, agentManager, agentSessionService: store } = await import('../index');
+const { launch } = await import('../../../services/launcher');
+const scope = { projectId: 'assistant', entryId: 'assistant', entryType: 'agent' as const };
+const hosts: AssistantWindowHost[] = [];
+let sequence = 0;
+
+function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>(resolve => { open = resolve; });
+  return { open, promise };
+}
+
+function data<K extends AssistantWindowOperation>(result: AssistantWindowResponseV1, op: K): AssistantWindowDataV1[K] {
+  if (!result.success || result.op !== op) throw new Error(JSON.stringify(result));
+  return result.data as AssistantWindowDataV1[K];
+}
+
+async function issue(host: AssistantWindowHost = { kind: 'web', visitorId: randomUUID(), scope }) {
+  hosts.push(host);
+  const window = data(await service.handle(host, { version: 1, op: 'issue', requestId: randomUUID(), scope }), 'issue');
+  return client(window, host);
+}
+
+function client(window: AssistantWindowIdentityV1, host: AssistantWindowHost) {
+  const request = (op: AssistantWindowOperation, fields: Record<string, unknown> = {}, options?: AssistantWindowOptions) =>
+    service.handle(host, { version: 1, requestId: randomUUID(), op, window, ...fields }, { launch, ...options });
+  const call = async <K extends AssistantWindowOperation>(op: K, fields: Record<string, unknown> = {}, options?: AssistantWindowOptions) =>
+    data(await request(op, fields, options), op);
+  const select = (sessionId: string) => call('select', { sessionId, selectionSeq: ++sequence });
+  const open = async (sessionId: string, restore = false) => {
+    const display = restore ? await call('restore', { sessionId })
+      : await call('create', { sessionId, projectName: 'name', agentBaseDir: '/forged', systemPrompt: 'forged' });
+    await call('bind', { sessionId });
+    await select(sessionId);
+    return display;
+  };
+  const close = async (options?: AssistantWindowOptions) => {
+    const preview = await call('preflight');
+    return call('confirm', { closeId: preview.closeId, revision: preview.revision, targets: preview.executions.map(assistantTurnRef) }, options);
+  };
+  return { window, host, request, call, select, open, close };
+}
+
+function provider(id: string, releaseOnAbort = true) {
+  const agent = agentManager.getAgent(id)!;
+  // Exercise real OriginOSAgent / AgentManager. Only the Pi provider is controlled.
+  const pi = Reflect.get(agent, 'agent') as {
+    prompt: (text: unknown) => Promise<void>;
+    abort: () => void;
+    emit: (event: unknown) => void;
+  };
+  const entered = gate();
+  const finish = gate();
+  const aborted = gate();
+  const prompt = vi.spyOn(pi, 'prompt').mockImplementation(async () => {
+    entered.open();
+    await finish.promise;
+  });
+  const abort = vi.spyOn(pi, 'abort').mockImplementation(() => {
+    aborted.open();
+    if (releaseOnAbort) finish.open();
+  });
+  const delta = (text: string) => pi.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } });
+  const done = (text: string) => {
+    const message = { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop',
+      usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, secret: 'hidden' } };
+    pi.emit({ type: 'message_end', message });
+    pi.emit({ type: 'agent_end', messages: [message] });
+    finish.open();
+  };
+  return { agent, pi, entered, finish, aborted, prompt, abort, delta, done };
+}
+
+function send(c: ReturnType<typeof client>, id: string, fields = {}, options: AssistantWindowOptions = {}) {
+  const target = { sessionId: id, requestId: randomUUID(), streamId: randomUUID() };
+  const events: AssistantStreamEventV1[] = [];
+  const settled = gate();
+  const body = { ...target, content: '你好', ...fields };
+  const accepted = c.call('send', body, {
+    onEvent(event) {
+      events.push(event);
+      if (event.type === 'settled' || (event.type === 'status' && event.data.state === 'save_failed')) settled.open();
+    }, ...options,
+  });
+  return { target, events, accepted, settled, body };
+}
+
+const read = async (id: string) => (await store.getSession(id, scope.projectId))!;
+beforeAll(async () => {
+  await mkdir(path.join(root, 'agents', scope.entryId), { recursive: true });
+  await writeFile(path.join(root, 'agents', scope.entryId, 'Agent.md'), 'Trusted agent fixture');
+});
+beforeEach(() => {
+  // The global Pi double omits model.api. Use the production custom-model fallback.
+  vi.mocked(getModel).mockImplementation(() => { throw new Error('fixture model'); });
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(hosts.splice(0).map(host => service.destroy(host, undefined, 300)));
+  agentManager.destroyAll();
+  await rm(path.join(root, 'projects'), { recursive: true, force: true });
+});
+afterAll(async () => {
+  vi.unstubAllEnvs();
+  await rm(root, { recursive: true, force: true });
+});
+
+describe('OS.26 production assistant window service', () => {
+  it.each([true, false])('T01 concurrent same-text prompts before either first token, A first = %s', async first => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    const display = await c.open(a);
+    expect(JSON.stringify(display)).not.toMatch(/forged|Trusted agent fixture|llmConfig|apiKey/);
+    expect((await read(a)).systemPrompt).toContain('Trusted agent fixture');
+    expect(display.workingDirectory).toBe(path.join(root, 'agents', scope.entryId));
+    const A = provider(a);
+    const one = send(c, a);
+    await one.accepted;
+    await A.entered.promise;
+    await c.open(b);
+    const B = provider(b);
+    const two = send(c, b);
+    await two.accepted;
+    await B.entered.promise;
+    expect(A.prompt).toHaveBeenCalledTimes(1);
+    expect(B.prompt).toHaveBeenCalledTimes(1);
+    await c.select(a);
+    expect(agentManager.getAgent(a)).toBe(A.agent);
+    expect(A.abort).not.toHaveBeenCalled();
+    const pairs = [[A, one, a], [B, two, b]] as const;
+    for (const [p, turn, id] of first ? pairs : [...pairs].reverse()) {
+      p.delta('答'); p.delta('答');
+      p.done('答' + id);
+      await turn.settled.promise;
+      expect(turn.events.filter(e => e.type === 'text_delta')).toHaveLength(1);
+      expect(turn.events.slice(-2).map(e => e.type)).toEqual(['done', 'settled']);
+      expect(turn.events.every(e => e.sessionId === id && e.streamId === turn.target.streamId)).toBe(true);
+      expect((await read(id)).messages.map(m => m.content)).toEqual(['你好', '答' + id]);
+      expect((await read(id)).messages[1]?.usage?.totalTokens).toBe(3);
+      expect(p.prompt).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(turn.events)).not.toMatch(/windowToken|hidden/);
+    }
+    expect((await c.close()).outcome).toBe('closed');
+  });
+
+  it('T05 registers before first await, rejects duplicates and quarantines late stop and event batches', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    const A = provider(a);
+    const first = send(c, a);
+    const duplicate = c.call('send', first.body);
+    const second = c.request('send', { ...first.body, requestId: randomUUID(), streamId: randomUUID() });
+    const deletion = c.request('delete', { sessionId: a });
+    expect(await duplicate).toMatchObject(first.target);
+    expect(await second).toMatchObject({ success: false, error: { code: 'SESSION_BUSY' } });
+    expect(await deletion).toMatchObject({ success: false, error: { code: 'SESSION_BUSY' } });
+    expect(await c.request('send', { ...first.body, content: 'changed' })).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    await A.entered.promise;
+    await c.open(b);
+    const B = provider(b);
+    const other = send(c, b);
+    await B.entered.promise;
+    await c.select(a);
+    A.delta('一半<th'); A.delta('ink>private');
+    const target = first.target;
+    expect(await c.call('stop', { target })).toMatchObject({ saved: true, state: 'stopped' });
+    expect((await read(a)).messages[1]).toMatchObject({ content: '一半', metadata: { assistantTurnState: 'stopped' } });
+    expect(JSON.stringify(first.events)).not.toContain('private');
+    expect(A.prompt).toHaveBeenCalledTimes(1);
+    const next = provider(a);
+    const third = send(c, a);
+    await next.entered.promise;
+    next.pi.emit({ type: 'batch_events', ...target, events: [{ type: 'text_delta', delta: 'late' }] });
+    expect(await c.call('stop', { target })).toMatchObject({ state: 'stopped' });
+    expect(await c.request('stop', { target: { ...target, streamId: 'fake' } })).toMatchObject({ error: { code: 'STALE_EXECUTION' } });
+    expect(next.abort).not.toHaveBeenCalled();
+    expect(B.abort).not.toHaveBeenCalled();
+    B.done('乙');
+    next.done('第二轮');
+    await Promise.all([other.settled.promise, third.settled.promise]);
+    expect(JSON.stringify(third.events)).not.toContain('late');
+    expect((await read(a)).messages.map(m => m.content)).toEqual(['你好', '一半', '你好', '第二轮']);
+  });
+
+  it('T06 validates host, entry, paths, session data and exclusive ownership even before bind', async () => {
+    const owner = await issue();
+    const other = await issue();
+    const id = randomUUID();
+    const release = service.acquireLegacy(id);
+    expect(await owner.request('create', { sessionId: id, projectName: 'secret' })).toMatchObject({ error: { code: 'WINDOW_CONFLICT' } });
+    release!();
+    await owner.call('create', { sessionId: id, projectName: 'secret' });
+    expect(service.acquireLegacy(id)).toBeNull();
+    expect(service.acquireLegacy(id.toUpperCase())).toBeNull();
+    expect(await other.request('restore', { sessionId: id })).toMatchObject({ error: { code: 'WINDOW_CONFLICT' } });
+    expect(await other.request('delete', { sessionId: id })).toMatchObject({ error: { code: 'WINDOW_CONFLICT' } });
+    expect(await other.call('list')).toEqual({ sessions: [], count: 0 });
+    expect(await client(owner.window, other.host).request('list')).toMatchObject({ error: { code: 'OWNERSHIP_MISMATCH' } });
+    expect(await client({ ...owner.window, windowToken: 'fake' }, owner.host).request('preflight')).toMatchObject({ error: { code: 'WINDOW_EXPIRED' } });
+    for (const invalid of ['..', 'a/b', 'a\\b', 'NUL', '.sessions-index', 'x%2fy']) {
+      expect(await owner.request('restore', { sessionId: invalid })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+    }
+    const wrong = await store.createSession({ projectId: scope.projectId, projectName: 'private', agentType: 'assistant',
+      projectContext: { ...scope, entryType: 'role-agent' } });
+    expect(await owner.request('restore', { sessionId: wrong.sessionId })).toMatchObject({ error: { code: 'OWNERSHIP_MISMATCH' } });
+    expect(JSON.stringify(await owner.call('list'))).not.toContain('private');
+    expect(await owner.request('select', { sessionId: id, selectionSeq: 1 })).toMatchObject({ error: { code: 'OWNERSHIP_MISMATCH' } });
+    await owner.call('bind', { sessionId: id });
+    await owner.select(id);
+    expect(await owner.request('select', { sessionId: id, selectionSeq: 0 })).toMatchObject({ error: { code: 'STALE_SELECTION' } });
+    await owner.close();
+    expect(await owner.request('list')).toMatchObject({ error: { code: 'WINDOW_EXPIRED' } });
+    await other.open(id, true);
+    await other.call('release', { sessionId: id });
+    await other.call('delete', { sessionId: id });
+    expect(await read(id)).toBeNull();
+  });
+
+  it('T10 stops before user persistence, closes only after saving and rejects replay on restore', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const gateWrite = gate();
+    const save = store.saveAssistantTurn.bind(store);
+    vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args) => {
+      await gateWrite.promise;
+      return save(...args);
+    });
+    const turn = send(c, id);
+    const preview = await c.call('preflight');
+    expect(preview.executions.map(assistantTurnRef)).toEqual([turn.target]);
+    const closing = c.close();
+    await p.aborted.promise;
+    expect(service.isManaged(id)).toBe(true);
+    gateWrite.open();
+    expect(await closing).toMatchObject({ outcome: 'closed' });
+    expect(p.prompt).not.toHaveBeenCalled();
+    expect((await read(id)).messages).toMatchObject([{ role: 'user', content: '你好', metadata: { assistantTurnState: 'stopped' } }]);
+    const reopened = await issue();
+    expect((await reopened.open(id, true)).messages).toMatchObject([{ role: 'user', stopped: true }]);
+    expect(await reopened.request('send', turn.body)).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    expect((await reopened.call('preflight')).executions).toHaveLength(0);
+  });
+
+  it('T10 filters tool payloads, persists a terminated question as idle and limits reply to its call', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const call = { toolName: 'ask_user_question', toolCallId: 'ask-1' };
+    p.pi.emit({ type: 'tool_execution_start', ...call, args: { secret: 'private' } });
+    expect((await c.call('status', { target: turn.target })).state).toBe('waiting_user');
+    const preview = await c.call('preflight');
+    expect(preview.executions).toHaveLength(1);
+    await c.call('cancel', { closeId: preview.closeId, revision: preview.revision });
+    const result = { terminate: true, content: [{ type: 'text', text: 'private' }], details: {
+      type: call.toolName, question: '哪个？', options: [{ label: '甲', description: 'A', secret: 'private' }] } };
+    for (let i = 0; i < 2; i++) p.pi.emit({ type: 'tool_execution_end', ...call, result, isError: false });
+    p.finish.open();
+    await turn.settled.promise;
+    expect(turn.events.at(-1)).toMatchObject({ type: 'settled', data: { state: 'waiting_user', saved: true } });
+    expect(JSON.stringify(turn.events)).not.toContain('private');
+    expect((await read(id)).messages.map(m => m.role)).toEqual(['user', 'toolResult']);
+    expect((await c.call('preflight')).executions).toHaveLength(0);
+    await c.close();
+    const second = await issue();
+    const history = await second.open(id, true);
+    expect(history.toolExecutions).toHaveLength(1);
+    expect(JSON.stringify(history)).not.toContain('private');
+    const body = { ...turn.body, requestId: randomUUID(), streamId: randomUUID() };
+    expect(await second.request('send', body)).toMatchObject({ error: { code: 'STALE_EXECUTION' } });
+    const reply = provider(id);
+    const next = send(second, id, { replyTo: { toolCallId: call.toolCallId }, content: '甲' });
+    await reply.entered.promise;
+    reply.done('已选择甲');
+    await next.settled.promise;
+    expect((await read(id)).messages.map(m => m.role)).toEqual(['user', 'toolResult', 'user', 'assistant']);
+  });
+
+  it('T11 cancel, changed targets, shrinking snapshot and timed out provider drain', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    const A = provider(a);
+    const first = send(c, a);
+    await A.entered.promise;
+    const pre = await c.call('preflight');
+    expect(await c.request('create', { sessionId: b, projectName: 'name' })).toMatchObject({ error: { code: 'WINDOW_CLOSING' } });
+    await c.call('cancel', { closeId: pre.closeId, revision: pre.revision });
+    expect(A.abort).not.toHaveBeenCalled();
+    await c.open(b);
+    const B = provider(b, false);
+    const second = send(c, b);
+    await B.entered.promise;
+    const { closeId, revision, executions } = await c.call('preflight');
+    expect(executions).toHaveLength(2);
+    expect(new Set(executions.map(item => item.title)).size).toBe(2);
+    expect(await c.call('confirm', { closeId, revision, targets: [first.target] })).toMatchObject({ outcome: 'reconfirm' });
+    A.done('自然完成');
+    await first.settled.promise;
+    const incomplete = await c.close({ timeoutMs: 5 });
+    expect(incomplete).toMatchObject({ outcome: 'incomplete', results: expect.arrayContaining([
+      expect.objectContaining({ sessionId: a, state: 'completed' }),
+      expect.objectContaining({ sessionId: b, code: 'STOP_TIMEOUT' }),
+    ]) });
+    expect(A.abort).not.toHaveBeenCalled();
+    expect(B.abort).toHaveBeenCalledTimes(1);
+    expect(service.isManaged(a)).toBe(true);
+    B.finish.open();
+    await second.settled.promise;
+    expect(await c.call('retry', { closeId, revision })).toMatchObject({ outcome: 'closed' });
+    expect((await read(a)).messages[1]?.metadata?.['assistantTurnState']).toBe('completed');
+  });
+
+  it('T11 retries the identical final receipt after a lost acknowledgement without rerunning or duplicating', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const save = store.saveAssistantTurn.bind(store);
+    const turn = send(c, id);
+    await p.entered.promise;
+    p.delta('部分内容');
+    const writes = vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args) => {
+      await save(...args);
+      throw new Error('private');
+    });
+    const { closeId, revision } = await c.call('preflight');
+    expect(await c.close()).toMatchObject({ outcome: 'incomplete', results: [{ state: 'save_failed', code: 'SAVE_FAILED' }] });
+    expect(turn.events.some(e => e.type === 'settled')).toBe(false);
+    expect(service.isManaged(id)).toBe(true);
+    expect(await c.call('retry', { closeId, revision })).toMatchObject({ outcome: 'closed' });
+    expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
+    expect(turn.events.filter(event => event.type === 'settled')).toHaveLength(1);
+    expect((await read(id)).messages.map(m => m.content)).toEqual(['你好', '部分内容']);
+    expect(p.abort).toHaveBeenCalledTimes(1);
+  });
+
+  it('T10 interrupts live pi-tasks planning before task_plan can be invoked', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const planning = gate(), release = gate();
+    const save = store.updateSession.bind(store);
+    vi.spyOn(store, 'updateSession').mockImplementation(async (...args) => {
+      if (args[1].taskRuntime?.execution.status === 'planning') {
+        planning.open();
+        await release.promise;
+      }
+      return save(...args);
+    });
+    const task = c.request('task-create', { sessionId: id, objective: '受控规划' });
+    await Promise.race([planning.promise, task.then(result => { throw new Error(JSON.stringify(result)); })]);
+    const preview = await c.call('preflight');
+    expect(preview.executions).toHaveLength(1);
+    const close = c.close();
+    await p.aborted.promise;
+    release.open();
+    await task;
+    expect(await close).toMatchObject({ outcome: 'closed' });
+    expect(p.prompt).not.toHaveBeenCalled();
+    expect((await read(id)).taskRuntime).toMatchObject({ execution: { status: 'cancelled' }, branchEntries: [] });
+  });
+
+  it('T05/T10 pauses a real task between continuations, excludes chat, disposes watchers and retains progress', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const waiting = gate(), resume = gate();
+    const subscriber = vi.fn();
+    const disconnected = new AbortController();
+    await c.call('task-watch', { sessionId: id }, { onTask: subscriber, signal: disconnected.signal });
+    disconnected.abort();
+    const live = vi.fn(), end = vi.fn();
+    await c.call('task-watch', { sessionId: id }, { onTask: live, onEnd: end });
+    vi.spyOn(p.agent, 'waitForIdle').mockImplementationOnce(async () => { waiting.open(); await resume.promise; });
+    const created = await c.call('task-create', { sessionId: id, objective: '管理任务', context: 'private' });
+    expect(created.execution.status).toBe('running');
+    expect(created.projection?.taskId).toBeTruthy();
+    await waiting.promise;
+    expect(await c.request('send', { sessionId: id, content: '你好', streamId: randomUUID() })).toMatchObject({ error: { code: 'SESSION_BUSY' } });
+    expect(await c.request('task-control', { sessionId: id, action: 'stop', taskId: 'forged',
+      bridgeEpoch: created.execution.bridgeEpoch, expectedCursor: created.execution.expectedCursor,
+      expectedRevision: created.execution.expectedRevision })).toMatchObject({ error: { code: 'TASK_CONFLICT' } });
+    const close = c.close();
+    await p.aborted.promise;
+    resume.open();
+    expect(await close).toMatchObject({ outcome: 'closed' });
+    expect(p.prompt).not.toHaveBeenCalled();
+    expect(subscriber).not.toHaveBeenCalled();
+    expect(live.mock.calls.at(-1)?.[0].snapshot.execution.status).toBe('paused');
+    expect(JSON.stringify(live.mock.calls)).not.toContain('private');
+    expect(end).toHaveBeenCalledOnce();
+    const stored = await read(id);
+    expect(stored.taskRuntime?.execution).toMatchObject({ taskId: created.projection?.taskId, status: 'paused' });
+    expect(stored.taskRuntime?.branchEntries.length).toBeGreaterThan(0);
+    const next = await issue();
+    await next.open(id, true);
+    expect((await next.call('task-get', { sessionId: id })).execution).toMatchObject({ taskId: created.projection?.taskId, status: 'paused' });
+    expect((await next.call('preflight')).executions).toHaveLength(0);
+  });
+
+  it('T10 web disconnect aborts just its turn, waits on the blocked tool and on idle', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    const A = provider(a);
+    const stream = new AbortController();
+    const first = send(c, a, {}, { signal: stream.signal });
+    await A.entered.promise;
+    const idle = gate();
+    vi.spyOn(A.agent, 'waitForIdle').mockImplementationOnce(() => idle.promise);
+    A.pi.emit({ type: 'tool_execution_start', toolCallId: 'q', toolName: 'ask_user_question' });
+    await c.open(b);
+    const B = provider(b);
+    const second = send(c, b);
+    await B.entered.promise;
+    stream.abort();
+    await A.aborted.promise;
+    expect((await c.call('status', { target: first.target })).state).toBe('stopping');
+    expect(B.abort).not.toHaveBeenCalled();
+    B.done('B继续');
+    await second.settled.promise;
+    idle.open();
+    expect(await c.call('stop', { target: first.target })).toMatchObject({ saved: true, state: 'stopped' });
+    expect((await read(a)).messages).toHaveLength(1);
+  });
+
+  it('T06/T11 aggregates native instances, cancels together and retries only failed release', async () => {
+    const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
+    const a = await issue(host);
+    const b = await issue({ ...host, nativeWindowId: 2, instanceId: randomUUID() });
+    const id = randomUUID(), other = randomUUID();
+    await a.open(id);
+    await b.open(other);
+    expect(await client(a.window, { ...host, instanceId: 'new' }).request('preflight')).toMatchObject({ error: { code: 'OWNERSHIP_MISMATCH' } });
+    const p = provider(id);
+    send(a, id);
+    await p.entered.promise;
+    const plan = service.prepareNativeClose();
+    expect(plan.previews.map(w => w.preview.executions.length)).toEqual([1, 0]);
+    await plan.finish('cancel');
+    expect(p.abort).not.toHaveBeenCalled();
+    const final = agentManager.finalizeAndRemoveAgent.bind(agentManager);
+    const release = vi.spyOn(agentManager, 'finalizeAndRemoveAgent').mockImplementationOnce(async () => false).mockImplementation(final);
+    const full = service.prepareNativeClose();
+    const results = await full.finish('confirm');
+    expect(results.map(item => item.result.outcome).sort()).toEqual(['closed', 'incomplete']);
+    expect(await full.finish('retry')).toMatchObject([{ result: { outcome: 'closed' } }]);
+    expect(release.mock.calls).toHaveLength(3);
+    expect(service.prepareNativeClose().previews).toEqual([]);
+  });
+
+  it('T10 verifies images against the runtime root, transports them once and reopens references only', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const image = { path: 'fixture.png', mimeType: 'image/png', name: 'fixture' };
+    await writeFile(path.join(root, 'agents', scope.entryId, image.path), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const body = { sessionId: id, streamId: randomUUID(), content: '图片', images: [image] };
+    expect(await c.request('send', body)).toMatchObject({ error: { code: 'VISION_NOT_SUPPORTED' } });
+    const { model, provider: name } = p.agent.getChatModelCapability();
+    await writeFile(path.join(root, 'user-config.json'), JSON.stringify({ llm: { model, provider: name, supportsVision: true } }));
+    try {
+      expect(await c.request('send', { ...body, images: [{ ...image, path: '../fixture.png' }] }))
+        .toMatchObject({ error: { code: 'INVALID_IMAGE' } });
+      expect((await read(id)).messages).toHaveLength(0);
+      const turn = send(c, id, { images: [image] });
+      await turn.accepted;
+      await p.entered.promise;
+      expect(p.prompt.mock.calls[0]?.[0]).toMatchObject({ metadata: { images: [image] },
+        content: [expect.objectContaining({ type: 'text' }), expect.objectContaining({ type: 'image' })] });
+      p.done('图片已收到');
+      await turn.settled.promise;
+      await c.close();
+      const display = await (await issue()).open(id, true);
+      expect(display.messages[0]?.images).toEqual([image]);
+      expect(JSON.stringify(display)).not.toContain('iVBOR');
+    } finally {
+      await rm(path.join(root, 'user-config.json'), { force: true });
+    }
+  });
+
+  it('T11 treats a missing initial receipt as unsaved until an explicit retry, never dispatches twice', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const writes = vi.spyOn(store, 'saveAssistantTurn').mockResolvedValueOnce(null as never);
+    const turn = send(c, id);
+    await turn.settled.promise;
+    expect(writes).toHaveBeenCalledOnce();
+    expect(await c.call('status', { target: turn.target })).toMatchObject({ state: 'save_failed', saved: false });
+    expect(await c.request('release', { sessionId: id })).toMatchObject({ error: { code: 'SESSION_BUSY' } });
+    expect(await c.call('stop', { target: turn.target })).toMatchObject({ state: 'failed', saved: true });
+    expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
+    expect(p.prompt).not.toHaveBeenCalled();
+    expect((await read(id)).messages).toHaveLength(1);
+  });
+
+  it('T10/T11 waits for an actual pending managed operation, not just Pi idle', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    const issued = gate(), release = gate();
+    const { bindToolsToSession } = await import('../../../../integrations/pi-agent/tools/bind-session');
+    const { runManagedOperation } = await import('../../../../integrations/pi-agent/tools/execution-scope');
+    const wrappedLaunch: typeof launch = async input => {
+      const result = await launch(input);
+      const agent = agentManager.getAgent(id)!;
+      const [tool] = bindToolsToSession([{
+        name: 'controlled', label: 'controlled', description: 'fixture', parameters: {},
+        async execute() {
+          issued.open();
+          await runManagedOperation(() => release.promise);
+          return { content: [], details: {} };
+        },
+      }], id);
+      agent.setTools([tool as never]);
+      return result;
+    };
+    await c.call('create', { sessionId: id, projectName: 'name' }, { launch: wrappedLaunch });
+    await c.call('bind', { sessionId: id });
+    await c.select(id);
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const tool = p.agent.getTools()[0]!;
+    const operation = tool.execute('controlled', {}).catch((error: Error) => error.name);
+    await issued.promise;
+    const { closeId, revision } = await c.call('preflight');
+    expect(await c.close({ timeoutMs: 10 })).toMatchObject({ outcome: 'incomplete', results: [{ code: 'STOP_TIMEOUT' }] });
+    expect(service.isManaged(id)).toBe(true);
+    release.open();
+    expect(await operation).toBe('AbortError');
+    await turn.settled.promise;
+    expect(await c.call('retry', { closeId, revision })).toMatchObject({ outcome: 'closed' });
+  });
+
+  it('T10 persists a failed provider as a redacted failure and drops unknown tool output', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const call = { toolCallId: 'tool-call', toolName: 'read_file' };
+    p.pi.emit({ type: 'tool_execution_start', ...call, args: { private: 'sensitive' } });
+    p.pi.emit({ type: 'tool_execution_end', ...call, result: { secret: 'sensitive' } });
+    p.pi.emit({ type: 'agent_error', error: new Error('sensitive') });
+    p.finish.open();
+    await turn.settled.promise;
+    expect(turn.events.at(-1)).toMatchObject({ data: { state: 'failed', saved: true, code: 'EXECUTION_FAILED' } });
+    expect(JSON.stringify(turn.events)).not.toContain('sensitive');
+    expect((await read(id)).messages).toMatchObject([{ metadata: { assistantTurnState: 'failed' } }]);
+  });
+
+  it('T06 denies a missing runtime during preflight, keeps an unbound restore reusable and cleans up unexpected destruction', async () => {
+    const id = randomUUID();
+    const c = await issue({ kind: 'electron', nativeWindowId: 3, instanceId: randomUUID(), scope });
+    const first = await c.call('create', { sessionId: id, projectName: 'test' });
+    const agent = agentManager.getAgent(id);
+    expect(await c.call('restore', { sessionId: id })).toEqual(first);
+    expect(agentManager.getAgent(id)).toBe(agent);
+    await c.call('bind', { sessionId: id });
+    await c.select(id);
+    vi.spyOn(agentManager, 'getAgent').mockReturnValueOnce(null);
+    expect(await c.request('preflight')).toMatchObject({ success: false, error: { code: 'RESTORE_FAILED' } });
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    p.delta('已生成');
+    await service.destroy(c.host, c.window.windowId);
+    expect(service.isManaged(id)).toBe(false);
+    expect(agentManager.getAgent(id)).toBeNull();
+    expect(await c.request('status', { target: turn.target })).toMatchObject({ error: { code: 'WINDOW_EXPIRED' } });
+    expect((await read(id)).messages[1]).toMatchObject({ content: '已生成', metadata: { assistantTurnState: 'stopped' } });
+  });
+
+  it('T05/T11 permits controlled task resume, guards replay and retries task persistence before release', async () => {
+    const id = randomUUID();
+    const c = await issue();
+    await c.open(id);
+    const first = provider(id);
+    const created = await c.call('task-create', { sessionId: id, objective: '可暂停' });
+    await first.entered.promise;
+    const control = (snapshot: typeof created, action: 'stop' | 'resume') => {
+      const { taskId, expectedRevision, expectedCursor, bridgeEpoch } = snapshot.execution;
+      return { sessionId: id, requestId: randomUUID(), taskId, action, expectedRevision, expectedCursor, bridgeEpoch };
+    };
+    const stop = control(created, 'stop');
+    const paused = await c.call('task-control', stop);
+    expect(paused.execution.status).toBe('paused');
+    expect(first.abort).toHaveBeenCalledOnce();
+    const second = provider(id);
+    await c.call('task-control', control(paused, 'resume'));
+    await second.entered.promise;
+    await c.call('task-control', stop);
+    expect(second.abort).not.toHaveBeenCalled();
+    const preview = await c.call('preflight');
+    const update = store.updateSession.bind(store);
+    let failure = true;
+    vi.spyOn(store, 'updateSession').mockImplementation(async (...args) => {
+      if (failure && args[1].taskRuntime?.execution.status === 'paused') {
+        failure = false;
+        return null;
+      }
+      return update(...args);
+    });
+    expect(await c.close()).toMatchObject({ outcome: 'incomplete', results: [{ state: 'save_failed' }] });
+    expect(await c.call('retry', { closeId: preview.closeId, revision: preview.revision })).toMatchObject({ outcome: 'closed' });
+    expect((await read(id)).taskRuntime?.execution).toMatchObject({ status: 'paused', taskId: created.execution.taskId });
+    expect(second.abort).toHaveBeenCalledOnce();
+  });
+
+  it('T10 preserves visible segments and usage across a tool boundary without leaking reasoning', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const message = { role: 'assistant', content: [{ type: 'text', text: '前段' }, { type: 'thinking', thinking: 'private' }],
+      usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3 }, stopReason: 'toolUse' };
+    p.pi.emit({ type: 'message_start', message });
+    p.pi.emit({ type: 'message_end', message });
+    p.pi.emit({ type: 'tool_execution_start', toolName: 'read_file', toolCallId: 'read' });
+    p.pi.emit({ type: 'tool_execution_end', toolName: 'read_file', toolCallId: 'read', result: { secret: 'private' } });
+    p.pi.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    p.delta('后段');
+    expect(await c.call('stop', { target: turn.target })).toMatchObject({ state: 'stopped', saved: true });
+    expect((await read(id)).messages[1]).toMatchObject({
+      content: '前段\n\n后段', usage: { totalTokens: 3 }, contextTokenEstimate: { estimated: true },
+    });
+    expect(JSON.stringify(turn.events)).not.toContain('private');
+  });
+
+  it('T11 fails closed when process-tree termination cannot be verified', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id, false);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const closing = c.close();
+    await p.aborted.promise;
+    p.pi.emit({ type: 'tool_execution_end', toolCallId: 'bash', toolName: 'bash', isError: true,
+      result: { content: [{ type: 'text', text: 'TOOL_PROCESS_STOP_FAILED' }] } });
+    p.finish.open();
+    expect(await closing).toMatchObject({ outcome: 'incomplete', results: [{ state: 'stop_failed', code: 'STOP_FAILED' }] });
+    expect(await c.call('status', { target: turn.target })).toMatchObject({ state: 'unknown', saved: false, code: 'STOP_FAILED' });
+    expect(service.isManaged(id)).toBe(true);
+    expect(turn.events.some(e => e.type === 'settled')).toBe(false);
+  });
+});
