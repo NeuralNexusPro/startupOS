@@ -5,14 +5,19 @@
 'use client';
 
 import React, { useRef, useEffect, useCallback, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { AcrylicPanel } from '@/components/os/acrylic';
-import { useAppWindow } from '@/hooks/useAppWindow';
-import { AppWindowConfig, DEFAULT_WINDOW_CONSTRAINTS } from '@originos/core/types';
+
 import { isElectron } from '@originos/core/lib/integrations/electron';
-import { WindowTitleBar } from './WindowTitleBar';
-import { WindowResizer } from './WindowResizer';
+import { AppWindowConfig, DEFAULT_WINDOW_CONSTRAINTS } from '@originos/core/types';
+import { createPortal } from 'react-dom';
+
+import { useAppWindow } from '@/hooks/useAppWindow';
+
+import { AcrylicPanel } from '@/components/os/acrylic';
+
+import { AppWindowIdContext } from './AppWindowContext';
 import { ViewRenderer } from './ViewRenderer';
+import { WindowResizer } from './WindowResizer';
+import { WindowTitleBar } from './WindowTitleBar';
 
 export interface AppWindowProps {
   windowId: string;
@@ -20,7 +25,7 @@ export interface AppWindowProps {
   children?: React.ReactNode;
 }
 
-export function AppWindow({ windowId, config, children }: AppWindowProps) {
+export const AppWindow = ({ windowId, config, children }: AppWindowProps) => {
   const {
     window: windowData,
     isOpen,
@@ -53,12 +58,6 @@ export function AppWindow({ windowId, config, children }: AppWindowProps) {
       focus();
     }
   }, [isFocused, focus]);
-
-  // 关闭窗口
-  const handleClose = useCallback(() => {
-    config.onClose?.();
-    close();
-  }, [config, close]);
 
   // 拖拽开始
   const handleDragStart = useCallback(
@@ -100,17 +99,20 @@ export function AppWindow({ windowId, config, children }: AppWindowProps) {
     };
   }, [isDragging, dragStart, setPosition, setDragging]);
 
-  // ESC 关闭 (可选)
+  // Native shortcuts belong to Electron. Escape is reserved for drawers and confirmation.
   useEffect(() => {
-    const handleKeyDown = (_e: KeyboardEvent) => {
-      // 可以根据需要启用 ESC 关闭
-      // if (e.key === 'Escape' && isFocused) {
-      //   handleClose();
-      // }
+    if (!isFocused || isMinimized || isElectron()) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (!event.defaultPrevented && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w') {
+        event.preventDefault();
+        close();
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFocused, handleClose]);
+  }, [isFocused, isMinimized, close]);
 
   // 未挂载或已关闭时不渲染；最小化时保活但隐藏
   if (!mounted || !isOpen || !windowData) return null;
@@ -148,7 +150,7 @@ export function AppWindow({ windowId, config, children }: AppWindowProps) {
             isFocused={isFocused}
             isMaximized={isMaximized}
             constraints={constraints}
-            onClose={handleClose}
+            onClose={close}
             onMinimize={minimize}
             onMaximize={maximize}
             onDragStart={handleDragStart}
@@ -157,7 +159,9 @@ export function AppWindow({ windowId, config, children }: AppWindowProps) {
 
         {/* 内容区：透明背景让 AcrylicPanel 毛玻璃效果透出 */}
         <div className="flex-1 overflow-hidden">
-          {children || <ViewRenderer content={config.content} windowId={windowId} />}
+          <AppWindowIdContext.Provider value={windowId}>
+            {children || <ViewRenderer content={config.content} windowId={windowId} />}
+          </AppWindowIdContext.Provider>
         </div>
 
         {constraints.allowResize && !isMaximized && (

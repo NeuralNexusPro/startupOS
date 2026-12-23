@@ -2,13 +2,16 @@
  * OS.9: 窗口管理服务
  */
 
-import { AppWindowConfig, AppWindowData, ComponentContent, IframeContent } from '@originos/core/types';
-import { useAppWindowStore } from '@/store/appWindowStore';
-import { closeNativeWindow, createNativeWindow, focusNativeWindow } from '@originos/core/lib/integrations/electron/window';
 import { isElectron, getIpcRenderer } from '@originos/core/lib/integrations/electron';
-import { destroyAgentSession, consolidateMemory } from '@originos/core/lib/integrations/electron/services/agent-session';
-import useDockStore from '@/store/dockStore';
 import { IPC_CHANNELS } from '@originos/core/lib/integrations/electron';
+import { destroyAgentSession, consolidateMemory } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { createNativeWindow, focusNativeWindow } from '@originos/core/lib/integrations/electron/window';
+import { AppWindowConfig, AppWindowData, ComponentContent, IframeContent } from '@originos/core/types';
+
+import { isAssistantDialog, useAppWindowStore } from '@/store/appWindowStore';
+import useDockStore from '@/store/dockStore';
+
+
 import type { DockApp } from '@originos/core/types';
 
 export const MEMORY_ENTRY_TYPES = new Set(['role-agent', 'agent', 'assistant', 'project', 'solution', 'skill']);
@@ -55,7 +58,6 @@ export class AppWindowManager {
   openWindow(config: AppWindowConfig): string {
     const store = useAppWindowStore.getState();
     const metadata = config.metadata;
-    console.log('[AppWindowManager] openWindow:', { id: config.id, metadata, hasOnClose: !!config.onClose });
 
     if (config.id && store.isWindowOpen(config.id)) {
       this.syncWindowToDock(config.id, config.title, config);
@@ -63,14 +65,14 @@ export class AppWindowManager {
       return config.id;
     }
 
-    if (metadata) {
+    // The V1 host owns assistant teardown, including per-session memory hooks.
+    if (metadata && !isAssistantDialog(config)) {
       const entryType = metadata['entryType'] as string | undefined;
       const entryId = metadata['entryId'] as string | undefined;
       const sessionId = metadata['sessionId'] as string | undefined;
       const projectId = metadata['projectId'] as string | undefined;
       if (entryType && entryId && MEMORY_ENTRY_TYPES.has(entryType)) {
         const originalOnClose = config.onClose;
-        console.log('[AppWindowManager] injecting agent destroy + memory consolidation for', entryType, entryId);
         config = {
           ...config,
           onClose: () => {
@@ -103,6 +105,10 @@ export class AppWindowManager {
       for (const k of metaKeys) {
         const v = metadata?.[k];
         if (typeof v === 'string') query[k] = v;
+      }
+
+      if (windowType === 'role-agent') {
+        query['agentType'] = 'role-agent';
       }
 
       void createNativeWindow({
@@ -138,25 +144,50 @@ export class AppWindowManager {
    * 关闭窗口
    */
   closeWindow(windowId: string): void {
-    const windowData = useAppWindowStore.getState().getWindow(windowId);
-    if (windowData?.metadata?.['renderMode'] === 'native' && typeof window !== 'undefined' && isElectron()) {
-      void closeNativeWindow(windowId).catch((error: unknown) => {
-        console.error('[AppWindowManager] native window close failed:', error);
-      });
+    const store = useAppWindowStore.getState();
+    store.closeWindow(windowId);
+    if (!store.isWindowOpen(windowId)) {
+      this.clearDock(windowId);
     }
-    this.handleNativeWindowClosed(windowId);
   }
 
-  /** Reconcile renderer and Dock state after Electron reports a native close. */
+  /** Only the actual WINDOW_CLOSED notification acknowledges a native close. */
   handleNativeWindowClosed(windowId: string): void {
-    useAppWindowStore.getState().closeWindow(windowId);
+    const current = this.getWindow(windowId);
+    if (current && current.metadata?.['renderMode'] !== 'native') {
+      return;
+    }
+    this.finishClose(windowId);
+  }
+
+  /** An asynchronous close receipt cannot close a replacement window with the same id. */
+  handleAssistantWindowClosed(windowId: string, content: AppWindowData['content']): void {
+    const current = this.getWindow(windowId);
+    if (current?.content !== content || !current.metadata?.['closeRequested']) {
+      return;
+    }
+    this.finishClose(windowId);
+  }
+
+  private finishClose(windowId: string): void {
+    const store = useAppWindowStore.getState();
+    store.commitClose(windowId);
+    if (!store.isWindowOpen(windowId)) {
+      this.clearDock(windowId);
+    }
+  }
+
+  private clearDock(windowId: string): void {
     const dock = useDockStore.getState();
     const app = dock.apps.find((candidate) =>
       candidate.id === windowId || candidate.windowId === windowId
     );
-    if (app && !app.isPinned) {
+    if (!app) {
+      return;
+    }
+    if (!app.isPinned) {
       dock.removeApp(app.id);
-    } else if (app) {
+    } else {
       dock.updateApp(app.id, { isRunning: false, isMinimized: false, windowId: undefined });
       if (dock.selectedAppId === app.id) {
         dock.selectApp(null);
@@ -215,7 +246,9 @@ export class AppWindowManager {
    * 关闭所有窗口
    */
   closeAllWindows(): void {
-    useAppWindowStore.getState().closeAllWindows();
+    for (const id of useAppWindowStore.getState().windowOrder) {
+      this.closeWindow(id);
+    }
   }
 
   /**
@@ -278,7 +311,7 @@ export class AppWindowManager {
   openComponentWindow(
     id: string,
     title: string,
-    component: React.ComponentType<any>,
+    component: ComponentContent['component'],
     props?: Record<string, unknown>,
     options?: Partial<AppWindowConfig>
   ): string {
