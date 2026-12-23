@@ -64,6 +64,18 @@ interface SessionIndexFile {
   entries: SessionIndexEntry[];
 }
 
+// 同 ID 在同一毫秒删除又重建时，createdAt 和 updatedAt 都可能相同。
+// 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
+type StoredSession = AgentSession & { storageGeneration?: string };
+
+function sameSnapshot(current: StoredSession, previous: StoredSession): boolean {
+  return current.sessionId === previous.sessionId
+    && current.projectContext?.projectId === previous.projectContext?.projectId
+    && current.storageGeneration === previous.storageGeneration
+    && current.createdAt === previous.createdAt
+    && current.updatedAt === previous.updatedAt;
+}
+
 export interface AgentTaskRuntimeSessionRecord {
   readonly sessionId: string;
   readonly projectId: string;
@@ -170,15 +182,15 @@ function applyAssistantReceipt(
   receipt: AssistantTurnReceipt,
 ): boolean {
   const binding = { assistantRequestId: requestId, assistantStreamId: streamId };
-  const messages = session.messages.filter(message => message.metadata?.assistantRequestId === requestId);
-  if (messages.some(message => message.metadata?.assistantStreamId !== streamId)) {
+  const messages = session.messages.filter(message => message.metadata?.['assistantRequestId'] === requestId);
+  if (messages.some(message => message.metadata?.['assistantStreamId'] !== streamId)) {
     sessionError('REQUEST_CONFLICT');
   }
   const user = messages.find(message => message.role === 'user');
   if (receipt.type === 'user') {
     const images = parseChatImages(receipt.images);
     if (user) {
-      if (user.content !== receipt.content || JSON.stringify(user.metadata?.images ?? []) !== JSON.stringify(images)) {
+      if (user.content !== receipt.content || JSON.stringify(user.metadata?.['images'] ?? []) !== JSON.stringify(images)) {
         sessionError('REQUEST_CONFLICT');
       }
       return false;
@@ -194,9 +206,9 @@ function applyAssistantReceipt(
     message.role === 'toolResult' && message.toolCallId === receipt.toolCallId
   )) return false;
 
-  const settled = messages.find(message => message.metadata?.assistantTurnState);
+  const settled = messages.find(message => message.metadata?.['assistantTurnState']);
   if (settled) {
-    if (receipt.type === 'final' && settled.metadata?.assistantTurnState === receipt.state) return false;
+    if (receipt.type === 'final' && settled.metadata?.['assistantTurnState'] === receipt.state) return false;
     sessionError('STALE_EXECUTION');
   }
   // 旧轮的迟到通知不能追加到新一轮的历史末尾。
@@ -265,8 +277,9 @@ export class AgentSessionService {
     const sessionId = request.sessionId || uuidv4();
     const now = Date.now();
 
-    const session: AgentSession = {
+    const session: StoredSession = {
       sessionId,
+      storageGeneration: uuidv4(),
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -296,7 +309,7 @@ export class AgentSessionService {
   }
 
   /**
-   * Save session (create or update)
+   * 保存已读取的完整快照。新建必须走 createSession，删除后的迟到保存不能重建会话。
    */
   async saveSession(session: AgentSession): Promise<void> {
     const projectId = session.projectContext?.projectId;
@@ -304,7 +317,8 @@ export class AgentSessionService {
     await serialize(sessionPath, async () => {
       // 旧入口仍会 getSession 后整份保存，拒绝用过期快照覆盖期间提交的消息或任务。
       const current = await this.getSession(session.sessionId, projectId, { skipLlmConfigBackfill: true });
-      if (current && current.updatedAt !== session.updatedAt) sessionError('REQUEST_CONFLICT');
+      if (!current) sessionError('NOT_FOUND');
+      if (!sameSnapshot(current, session)) sessionError('REQUEST_CONFLICT');
       await this.writeSession(sessionPath, session);
     });
   }

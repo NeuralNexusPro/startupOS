@@ -2,7 +2,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AgentSession, SessionListItem } from '../../../../types/agent';
 import type { AssistantTurnV1 } from '../../../integrations/pi-agent/assistant-window';
@@ -93,6 +93,46 @@ async function checkIndex(counts: Record<string, number>) {
 }
 
 describe('OS.26 T08 持久化并发', () => {
+  it('删除先入队时，旧的整份保存不能复活正文或索引条目', async () => {
+    const previous = await service.getSession('A', projectId);
+    assert(previous);
+    const [deleted, saved] = await Promise.allSettled([
+      service.deleteSession('A', projectId),
+      new AgentSessionService().saveSession(previous),
+    ]);
+    expect(deleted).toEqual({ status: 'fulfilled', value: true });
+    expect(saved).toMatchObject({ status: 'rejected', reason: { code: 'NOT_FOUND' } });
+    expect(await service.getSession('A', projectId)).toBeNull();
+    await checkIndex({});
+  });
+
+  it('同一毫秒删除再显式创建同名会话，拒绝上一份历史的快照', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const previous = await create('B');
+    previous.summary = '已删除的摘要';
+    await service.deleteSession('B', projectId);
+    const replacement = await create('B');
+    expect(replacement.updatedAt).toBe(previous.updatedAt);
+    await expect(service.saveSession(previous)).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+    expect(await history('B')).toEqual(replacement);
+    await checkIndex({ A: 0, B: 0 });
+  });
+
+  it.each([0, -1000])('系统时间偏移 %i ms 时仍能保存最新快照并拒绝旧版本', async offset => {
+    const previous = await service.getSession('A', projectId);
+    const current = await service.getSession('A', projectId);
+    assert(previous && current);
+    vi.spyOn(Date, 'now').mockReturnValue(previous.updatedAt + offset);
+    current.summary = '第一次';
+    await service.saveSession(current);
+    expect(current.updatedAt).toBeGreaterThan(previous.updatedAt);
+    current.summary = '第二次';
+    await service.saveSession(current);
+    await expect(service.saveSession(previous)).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+    expect(await history()).toMatchObject({ summary: '第二次', updatedAt: current.updatedAt });
+    await checkIndex({ A: 0 });
+  });
+
   it('交错 12 次 addMessage，跨实例与重新加载的路由模块各保留 6 条有序历史', async () => {
     await create('B');
     vi.resetModules();
@@ -340,7 +380,8 @@ describe('OS.26 T11 保存失败及终态冲突', () => {
 });
 
 it('OS.26 T13 旧版千条历史无需迁移，重开时无额外提示，投影在 500ms 内完成', async () => {
-  const legacy = await history();
+  const legacy: AgentSession & { storageGeneration?: string } = await history();
+  delete legacy.storageGeneration;
   legacy.messages = Array.from({ length: 1000 }, (_, n) => ({
     role: n % 2 ? 'assistant' : 'user', content: String(n), timestamp: n, id: String(n),
   }));
@@ -351,6 +392,13 @@ it('OS.26 T13 旧版千条历史无需迁移，重开时无额外提示，投影
   expect(result.messages).toEqual(legacy.messages);
   expect(await history()).toEqual(legacy);
   expect(await service.listSessions(projectId)).toMatchObject([{ messageCount: 1000, userMessageCount: 500 }]);
+  const previous = await service.getSession('A', projectId);
+  assert(previous);
+  previous.summary = '兼容整份更新';
+  await service.saveSession(previous);
+  const updated = await history();
+  expect(updated.summary).toBe(previous.summary);
+  expect(updated).not.toHaveProperty('storageGeneration');
 });
 
 it('OS.26 T13 兼容旧会话模型回填，写消息和任务时不复制配置凭据', async () => {
