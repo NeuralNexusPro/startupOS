@@ -5,6 +5,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { ElectronWindowManager } from './window-manager';
+import { createAssistantExitHandler } from './services/assistant-window-close';
 import { LocalFileSystem } from './local-fs';
 import { LocalAgentBridge } from './local-agent-bridge';
 import { TrayManager } from './tray-manager';
@@ -72,8 +73,6 @@ let llmLogCaptureInitialized = false;
 let desktopLogCaptureInitialized = false;
 let dailyLogWriter: BufferedDailyLogWriter | null = null;
 let pluginLogWriter: BufferedDailyLogWriter | null = null;
-let shutdownInProgress = false;
-let allowQuitAfterShutdown = false;
 let shutdownPromise: Promise<void> | null = null;
 
 const llmLogPrefixes = [
@@ -437,8 +436,7 @@ app.whenReady().then(() => {
   trayManager = new TrayManager();
   shortcutManager = new ShortcutManager();
   autoUpdaterManager = new AutoUpdaterManager(async () => {
-    await prepareForExit();
-    allowQuitAfterShutdown = true;
+    if (!await exitHandler.requestExit()) throw new Error('Application exit cancelled');
   });
   desktopSchedulerService = new DesktopSchedulerService();
   ipcServices.push(new SkillService());
@@ -558,7 +556,6 @@ function stopRendererServer(): Promise<void> {
 
 function prepareForExit(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
-  shutdownInProgress = true;
   processHealthMonitor.stop();
   windowManager?.closeAllWindows();
   localFileSystem?.dispose();
@@ -589,12 +586,9 @@ function prepareForExit(): Promise<void> {
   return shutdownPromise;
 }
 
-app.on('before-quit', (event) => {
-  if (allowQuitAfterShutdown) return;
-  event.preventDefault();
-  if (shutdownInProgress) return;
-  void prepareForExit().finally(() => {
-    allowQuitAfterShutdown = true;
-    app.quit();
-  });
-});
+const exitHandler = createAssistantExitHandler(
+  () => windowManager?.confirmAssistantExit() ?? Promise.resolve(true),
+  prepareForExit,
+  () => app.quit(),
+);
+app.on('before-quit', exitHandler.beforeQuit);

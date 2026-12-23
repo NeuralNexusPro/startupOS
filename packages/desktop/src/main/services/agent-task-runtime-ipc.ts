@@ -6,6 +6,7 @@ import type { AgentSession } from '@originos/core/types';
 import { agentSessionService } from '@originos/core/lib/features/agent';
 import {
   agentManager,
+  assistantWindowService,
   type AgentTaskRuntimeBindingOptions,
 } from '@originos/core/lib/features/agent/server';
 import type { AgentTaskRuntimeCoordinator } from '@originos/core/lib/integrations/pi-agent/task-runtime/coordinator';
@@ -67,6 +68,12 @@ class AgentTaskIpcError extends Error {
   ) {
     super(message);
   }
+}
+
+function reserveLegacyTask(sessionId: string): () => void {
+  const release = assistantWindowService.acquireLegacy(sessionId);
+  if (!release) throw new AgentTaskIpcError('OWNERSHIP_MISMATCH', '无法访问该会话');
+  return release;
 }
 
 function success<T>(data: T): IpcResponse<T> {
@@ -279,7 +286,7 @@ export class AgentTaskRuntimeIpcController {
       }
       return {
         handled: true,
-        snapshot: await runtime.submitUserReply(content, images),
+        snapshot: images?.length ? await runtime.submitUserReply(content, images) : await runtime.submitUserReply(content),
       };
     });
   }
@@ -290,13 +297,13 @@ export class AgentTaskRuntimeIpcController {
       persist: async (state) => {
         const projectId = this.sessionProjects.get(session.sessionId)
           ?? session.projectContext.projectId;
-        const updated = await this.sessions.updateSession(
-          session.sessionId,
-          { taskRuntime: state },
-          projectId,
-        );
-        if (!updated) {
-          throw new AgentTaskIpcError('NOT_FOUND', 'Task Runtime 持久化时 Session 已不存在');
+        // A scheduled continuation can outlive the IPC command which created it.
+        const release = reserveLegacyTask(session.sessionId);
+        try {
+          const updated = await this.sessions.updateSession(session.sessionId, { taskRuntime: state }, projectId);
+          if (!updated) throw new AgentTaskIpcError('NOT_FOUND', 'Task Runtime 持久化时 Session 已不存在');
+        } finally {
+          release();
         }
       },
       onState: (snapshot) => this.sendState(snapshot),
@@ -319,6 +326,7 @@ export class AgentTaskRuntimeIpcController {
           : 'Session scope 未恢复，请先打开对应 Agent 会话',
       );
     }
+    if (session.sessionId !== sessionId) throw new AgentTaskIpcError('OWNERSHIP_MISMATCH', '无法访问该会话');
     if (!isTaskEligibleSession(session)) {
       throw new AgentTaskIpcError(
         'TASK_RUNTIME_NOT_SUPPORTED',
@@ -331,6 +339,7 @@ export class AgentTaskRuntimeIpcController {
   }
 
   private sendState(snapshot: AgentTaskRuntimeSnapshotV1): void {
+    if (assistantWindowService.isManaged(snapshot.sessionId)) return;
     const sender = this.senders.get(snapshot.sessionId);
     if (!sender || sender.isDestroyed()) {
       return;
@@ -358,6 +367,7 @@ export class AgentTaskRuntimeIpcController {
   }
 
   private sendAssistantMessage(sessionId: string, content: string): void {
+    if (assistantWindowService.isManaged(sessionId)) return;
     const sender = this.senders.get(sessionId);
     if (!sender || sender.isDestroyed() || !content.trim()) return;
     const normalized = content.trim();
@@ -375,17 +385,18 @@ export class AgentTaskRuntimeIpcController {
     });
   }
 
-  private runSerialized<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+  private async runSerialized<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+    const release = reserveLegacyTask(sessionId);
     const previous = this.commandTails.get(sessionId) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(operation);
     const tail = current.then(() => undefined, () => undefined);
     this.commandTails.set(sessionId, tail);
-    void tail.finally(() => {
-      if (this.commandTails.get(sessionId) === tail) {
-        this.commandTails.delete(sessionId);
-      }
-    });
-    return current;
+    try {
+      return await current;
+    } finally {
+      release();
+      if (this.commandTails.get(sessionId) === tail) this.commandTails.delete(sessionId);
+    }
   }
 }
 
