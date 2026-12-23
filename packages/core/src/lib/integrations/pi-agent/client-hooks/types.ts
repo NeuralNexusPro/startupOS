@@ -61,6 +61,7 @@ export interface UseClientPiAgentState {
 		images?: ChatImageReference[];
 		timestamp?: number;
 		isStreaming?: boolean;
+		stopped?: true;
 		usage?: AgentTokenUsage;
 		contextTokenEstimate?: AgentContextTokenEstimate;
 	}>;
@@ -97,6 +98,7 @@ export type ClientHookMessage = {
 	images?: ChatImageReference[];
 	timestamp?: number;
 	isStreaming?: boolean;
+	stopped?: true;
 	usage?: AgentTokenUsage;
 	contextTokenEstimate?: AgentContextTokenEstimate;
 };
