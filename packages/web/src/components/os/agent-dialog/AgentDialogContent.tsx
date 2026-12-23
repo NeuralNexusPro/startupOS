@@ -5,71 +5,75 @@
  *
  * Features:
  * - Reuses sessions with no user turns when opened
- * - Session history picker to view/select past sessions
+ * - Persistent session navigation and on-demand result views
  * - Delete session support
  * - Uses Launcher API for agent initialization
  */
 
-import { useEffect, useRef, useCallback, useState } from 'react';
-import { Loader2, Clock, Plus, ChevronDown, Trash2, PanelRightClose, PanelRightOpen } from 'lucide-react';
-import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
-import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
-import { useAgentRegistryStore } from '@/store/agentRegistry';
-import { toast } from '@/store/toastStore';
-import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
-import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
+import { useEffect, useRef, useCallback, useMemo, useState } from 'react';
+
 import { bindAgentWindowSession, deleteAgentSession, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
+import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
+import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { AgentStatus } from '@originos/core/types';
-import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
-import MessageList, { type Message } from './MessageList';
-import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
-import { ChatInputBar } from '@/components/ui/chat-input-bar';
-import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
-import type { ChatImageReference } from '@originos/core/types/chat-image';
-import { useChatAttachments } from '@/lib/hooks/use-file-upload';
-import StatusIndicator from './StatusIndicator';
-import { AppWindowManager } from '@/services/AppWindowManager';
-import { WorkspaceWindow } from '@/components/os/workspace';
-import { EntryExportButton } from '@/components/os/EntryExportButton';
-import {
-  createSessionTransitionGuard,
-  findReusableEmptySessionId,
-  shouldAutoStartSession,
-} from './session-transition-guard';
-import { AgentTaskDraftCard } from './AgentTaskDraftCard';
-import { AgentTaskCard } from './AgentTaskCard';
-import { shouldShowAgentTaskPanel } from './agent-task-panel-visibility';
-import {
-  supportsAgentTaskRuntime,
-  useAgentTaskRuntime,
-} from './use-agent-task-runtime';
+import { PanelLeft, PanelRight, PenSquare } from 'lucide-react';
+
 import {
   createAgentTaskRequestId,
   type AgentTaskDraftInput,
 } from '@/services/agent-task-runtime';
-import { WorkbenchSidebar } from '@/components/workbench';
-import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+import { AppWindowManager } from '@/services/AppWindowManager';
 import {
   consumePresentationToolEvent,
   createConversationWorkbenchPolicy,
   getReplayablePresentationToolEvents,
   getPendingQuestionToolEvents,
+  type ReplayablePresentationToolEvent,
 } from '@/services/conversation-workbench';
+import { useAgentRegistryStore } from '@/store/agentRegistry';
+import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
+import { toast } from '@/store/toastStore';
+
+import { EntryExportButton } from '@/components/os/EntryExportButton';
+import { WorkspaceWindow } from '@/components/os/workspace';
+import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
+import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
+import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import { WorkbenchSidebar } from '@/components/workbench';
+
+import { useChatAttachments } from '@/lib/hooks/use-file-upload';
+
+import { shouldShowAgentTaskPanel } from './agent-task-panel-visibility';
+import { AgentSessionSidebar, getSessionTitle, type SessionHistoryItem } from './AgentSessionSidebar';
+import { AgentTaskCard } from './AgentTaskCard';
+import { AgentTaskDraftCard } from './AgentTaskDraftCard';
+import MessageList, { type Message } from './MessageList';
+import {
+  createSessionTransitionGuard,
+  findReusableEmptySessionId,
+  shouldAutoStartSession,
+  type SessionTransitionToken,
+} from './session-transition-guard';
+import StatusIndicator from './StatusIndicator';
 import {
   beginVisibleToolExecution,
   clearActiveToolExecution,
   finishVisibleToolExecution,
   selectVisibleToolExecutions,
 } from './tool-execution-visibility';
+import { useAgentDialogPanels } from './use-agent-dialog-panels';
+import {
+  supportsAgentTaskRuntime,
+  useAgentTaskRuntime,
+} from './use-agent-task-runtime';
 
-interface SessionHistoryItem {
-  sessionId: string;
-  createdAt: number;
-  updatedAt: number;
-  messageCount: number;
-  userMessageCount?: number;
-  summary?: string;
-}
+import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
+import type { RestoreAgentSessionResult } from '@originos/core/lib/integrations/pi-agent/session-restore';
+import type { ChatImageReference } from '@originos/core/types/chat-image';
+
+const headerButton = 'native-no-drag inline-flex h-8 shrink-0 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-black/5 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white';
 
 interface AgentDialogContentProps {
   agentId: string;
@@ -78,7 +82,7 @@ interface AgentDialogContentProps {
   initialMessage?: string;
 }
 
-export default function AgentDialogContent({ agentId, agentName, agentType: propAgentType, initialMessage }: AgentDialogContentProps) {
+export default function AgentDialogContent({ agentId, agentName, agentType: propAgentType, initialMessage }: AgentDialogContentProps): JSX.Element {
   const agents = useAgentRegistryStore((state) => state.agents);
   const agent = agents ? Object.values(agents).filter(Boolean).find((a) => a?.id === agentId) : undefined;
   const setAgentStatus = useAgentRegistryStore((state) => state.setAgentStatus);
@@ -95,7 +99,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   // Session history state
   const [sessionHistory, setSessionHistory] = useState<SessionHistoryItem[]>([]);
-  const [showHistory, setShowHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<string>();
+  const historyRequestRef = useRef(0);
+  const [deleting, setDeleting] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
@@ -106,6 +112,10 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   // Resolved on mount: reuse the latest empty session if present, otherwise create a fresh one
   const sessionId = activeSessionId ?? '';
+  const sessionTitle = useMemo(() => {
+    const current = sessionHistory.find((item) => item.sessionId === sessionId);
+    return current ? getSessionTitle(current) : '新会话';
+  }, [sessionHistory, sessionId]);
   const taskRuntimeSupported = supportsAgentTaskRuntime(resolvedAgentType);
 
   const {
@@ -114,6 +124,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     modelCapability,
     sendMessageStream,
     isInitialized,
+    sessionId: runtimeSessionId,
     isRunning,
     isThinking,
     isRestoring,
@@ -129,9 +140,12 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   const loadSettingsFromServer = useSettingsStore((s) => s.loadFromServer);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
+  const switching = isRestoring || Boolean(switchingSessionId);
+  const sessionBusy = !sessionId || switching || deleting;
+  const runtimeReady = isInitialized && (!runtimeSessionId || runtimeSessionId === sessionId);
   const taskRuntime = useAgentTaskRuntime({
-    sessionId: sessionId || '',
-    enabled: taskRuntimeSupported && isInitialized && !isRestoring && !switchingSessionId,
+    sessionId,
+    enabled: taskRuntimeSupported && runtimeReady && !switching,
   });
   const [taskDraft, setTaskDraft] = useState<AgentTaskDraftInput | null>(null);
 
@@ -147,11 +161,48 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       setSettingsLoaded(loaded);
       setSettingsLoadFailed(!loaded);
     });
-    return () => { active = false; };
+    return (): void => { active = false; };
   }, [loadSettingsFromServer]);
 
+  // An explicit retry or a completed turn can supersede an older list request.
+  const loadSessionHistory = useCallback(async (showLoading = false): Promise<SessionHistoryItem[]> => {
+    const request = ++historyRequestRef.current;
+    if (showLoading) {
+      setIsLoadingHistory(true);
+    }
+    try {
+      const result = await listAgentSessions(agentId);
+      const sessions = (result.data as { sessions?: SessionHistoryItem[] } | undefined)?.sessions;
+      if (!result.success || !Array.isArray(sessions)) {
+        throw new Error('Invalid session list');
+      }
+      if (request === historyRequestRef.current) {
+        setSessionHistory(sessions);
+        setHistoryError(undefined);
+      }
+      return sessions;
+    } catch {
+      if (request === historyRequestRef.current) {
+        setHistoryError('无法加载会话列表，请重试。');
+      }
+      return [];
+    } finally {
+      if (request === historyRequestRef.current) {
+        setIsLoadingHistory(false);
+      }
+    }
+  }, [agentId]);
+  const retryHistory = useCallback((): void => { void loadSessionHistory(true); }, [loadSessionHistory]);
 
-  // Track tool execution history via subscribe
+  const updateHistory = useCallback((update: (history: SessionHistoryItem[]) => SessionHistoryItem[]): void => {
+    // A list captured before creation or deletion must not undo the local change.
+    historyRequestRef.current += 1;
+    setIsLoadingHistory(false);
+    setSessionHistory(update);
+  }, []);
+
+  // Restored receipts outlive transient tool rows and are never auto-played.
+  const [replayableEvents, setReplayableEvents] = useState<ReplayablePresentationToolEvent[]>([]);
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([]);
   const visibleToolExecutions = selectVisibleToolExecutions(toolExecutions);
   const toolCallIdRef = useRef(0);
@@ -162,6 +213,12 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
   const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
   const workbenchState = useConversationWorkbenchStore((state) => state.sessions[sessionId]);
+  const hasViews = Boolean(workbenchState?.views.length);
+  const workbenchOpen = hasViews && Boolean(workbenchState?.isOpen);
+  const hasWorkbench = hasViews || replayableEvents.some((item) => item.sessionId === sessionId);
+  const {
+    hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, historyOpen, toggleHistory, dismissDrawer,
+  } = useAgentDialogPanels(workbenchOpen);
   const openWorkbenchWorkspace = useConversationWorkbenchStore((state) => state.openWorkspace);
   const openWorkbench = useConversationWorkbenchStore((state) => state.open);
   const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
@@ -175,6 +232,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   }), [agentId, resolvedAgentType]);
 
   useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
     const unsubscribe = subscribe?.((event: ClientAgentEvent) => {
       if (event.type === 'tool_execution_start') {
         const id = event.toolCallId || `tool-${Date.now()}-${++toolCallIdRef.current}`;
@@ -195,26 +255,32 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         setToolExecutions(prev => finishVisibleToolExecution(prev, event));
       } else if (event.type === 'turn_end' || event.type === 'agent_end') {
         setToolExecutions(clearActiveToolExecution);
+        if (event.type === 'agent_end') {
+          void loadSessionHistory();
+        }
       }
     });
     return unsubscribe || undefined;
-  }, [createWorkbenchPolicy, sessionId, subscribe]);
+  }, [createWorkbenchPolicy, loadSessionHistory, sessionId, subscribe]);
 
-  const handleOpenToolInWorkbench = useCallback((tool: ToolExecution) => {
-    if (!tool.canOpenInWorkbench) return;
-    consumePresentationToolEvent({
+  const activateRestoredSession = useCallback((restored: RestoreAgentSessionResult): void => {
+    const { sessionId: restoredId } = restored;
+    closeWorkbench(restoredId);
+    setReplayableEvents(getReplayablePresentationToolEvents({
       host: 'agent',
-      sessionId,
-      event: {
-        type: 'tool_execution_end',
-        toolCallId: tool.id,
-        toolName: tool.name,
-        result: tool.result,
-        isError: tool.status === 'error',
-      },
+      restoredSession: restored,
       policy: createWorkbenchPolicy(),
-    });
-  }, [createWorkbenchPolicy, sessionId]);
+    }));
+    setToolExecutions(getPendingQuestionToolEvents(restored).map(({ event, timestamp }) => ({
+      id: event.toolCallId!,
+      name: event.toolName,
+      status: 'completed',
+      result: event.result,
+      timestamp: timestamp ?? Date.now(),
+    })));
+    initializedSessionRef.current = restoredId;
+    setActiveSessionId(restoredId);
+  }, [closeWorkbench, createWorkbenchPolicy]);
 
   const messages: Message[] = agentMessages
     ?.map((msg, idx: number) => ({
@@ -250,28 +316,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     }]
     : messages;
 
-  // Load session history for this agent
-  const loadSessionHistory = useCallback(async (showLoading = true) => {
-    if (showLoading) setIsLoadingHistory(true);
-    try {
-      const result = await listAgentSessions(agentId);
-      if (result.success && (result.data as { sessions?: unknown[] })?.sessions) {
-        const sessions = (result.data as { sessions: SessionHistoryItem[] }).sessions;
-        setSessionHistory(sessions.map((s) => ({
-          sessionId: s.sessionId,
-          createdAt: s.createdAt,
-          updatedAt: s.updatedAt,
-          messageCount: s.messageCount,
-          userMessageCount: s.userMessageCount,
-          summary: s.summary,
-        })));
-      }
-    } catch (error) {
-      console.error('Failed to load session history:', error);
-    } finally {
-      if (showLoading) setIsLoadingHistory(false);
-    }
-  }, [agentId]);
+  const hasUserMessages = messages.some((message) => message.role === 'user');
 
   useEffect(() => {
     setTaskDraft(null);
@@ -280,23 +325,13 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   // Resolve initial session on mount: reuse latest empty session if available
   useEffect(() => {
     let cancelled = false;
+    const guard = transitionGuardRef.current;
     setActiveSessionId(null);
 
-    const resolveInitialSession = async () => {
+    const resolveInitialSession = async (): Promise<void> => {
       try {
-        const result = await listAgentSessions(agentId);
+        const sessions = await loadSessionHistory(true);
         if (cancelled) return;
-        const sessions = result.success && Array.isArray((result.data as { sessions?: unknown[] })?.sessions)
-          ? (result.data as { sessions: SessionHistoryItem[] }).sessions.map((s) => ({
-            sessionId: s.sessionId,
-            createdAt: s.createdAt,
-            updatedAt: s.updatedAt,
-            messageCount: s.messageCount,
-            userMessageCount: s.userMessageCount,
-            summary: s.summary,
-          }))
-          : [];
-        setSessionHistory(sessions);
         const reusableSessionId = findReusableEmptySessionId(sessions);
         const reusableSession = sessions.find((item) => item.sessionId === reusableSessionId);
         if (reusableSession && reusableSession.messageCount > 0 && resolvedAgentType === 'role-agent') {
@@ -308,9 +343,8 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
             entryId: agentId,
           });
           if (cancelled) return;
-          if (restored) {
-            initializedSessionRef.current = reusableSession.sessionId;
-            setActiveSessionId(reusableSession.sessionId);
+          if (restored && restored.sessionId === reusableSession.sessionId) {
+            activateRestoredSession(restored);
             return;
           }
           hasAutoStartedRef.current = false;
@@ -324,15 +358,35 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     };
 
     void resolveInitialSession();
-    return () => {
+    return (): void => {
       cancelled = true;
+      historyRequestRef.current += 1;
+      guard.invalidate();
     };
-  }, [agentId, resolvedAgentType, restoreSession]);
+  }, [activateRestoredSession, agentId, loadSessionHistory, resolvedAgentType, restoreSession]);
+
+  // Pi switches its runtime before the desktop window acknowledges the binding.
+  // Roll it back on failure so a draft cannot be sent to a different session.
+  const bindWindowSession = useCallback(async (
+    target: string, previous: string | null, token: SessionTransitionToken,
+  ): Promise<void> => {
+    try {
+      const binding = await bindAgentWindowSession({ sessionId: target, projectId: agentId });
+      if (!binding.success) {
+        throw new Error('Failed to bind assistant session');
+      }
+    } catch (error) {
+      if (previous && transitionGuardRef.current.isCurrent(token)) {
+        await restoreSession({ sessionId: previous, projectId: agentId, entryId: agentId, entryType: 'agent' });
+      }
+      throw error;
+    }
+  }, [agentId, restoreSession]);
 
   // Select an existing session
   const selectSession = useCallback(async (selectedSessionId: string) => {
+    dismissDrawer();
     if (selectedSessionId === activeSessionId) {
-      setShowHistory(false);
       return;
     }
 
@@ -341,55 +395,42 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     pendingNewSessionRef.current = null;
     isInitializingSessionRef.current = null;
     setSwitchingSessionId(selectedSessionId);
-    setToolExecutions([]);
+    setToolExecutions(clearActiveToolExecution);
 
+    const entryType = resolvedAgentType === 'role-agent' || resolvedAgentType === 'skill'
+      ? resolvedAgentType : 'agent';
     try {
-      const entryType = resolvedAgentType === 'role-agent'
-        ? 'role-agent'
-        : resolvedAgentType === 'skill'
-          ? 'skill'
-          : 'agent';
       const restored = await restoreSession({
         sessionId: selectedSessionId,
         projectId: agentId,
         entryType,
         entryId: agentId,
       });
-      if (!restored || !transitionGuardRef.current.isCurrent(restoreToken)) return;
-      if (entryType === 'agent') {
-        const binding = await bindAgentWindowSession({ sessionId: selectedSessionId, projectId: agentId });
-        if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
-        if (!transitionGuardRef.current.isCurrent(restoreToken)) return;
+      if (restored?.sessionId !== selectedSessionId || !transitionGuardRef.current.isCurrent(restoreToken)) {
+        return;
       }
-      initializedSessionRef.current = selectedSessionId;
-      setActiveSessionId(selectedSessionId);
-      setShowHistory(false);
-      const replayableEvents = getReplayablePresentationToolEvents({
-        host: 'agent',
-        restoredSession: restored,
-        policy: createWorkbenchPolicy(),
-      });
-      setToolExecutions([...replayableEvents, ...getPendingQuestionToolEvents(restored)].map(({ event, timestamp }) => ({
-        id: event.toolCallId!,
-        name: event.toolName,
-        status: 'completed',
-        result: event.result,
-        timestamp: timestamp ?? Date.now(),
-        canOpenInWorkbench: event.toolName !== 'ask_user_question',
-      })));
-    } catch (error) {
-      console.error('[AgentDialogContent] Failed to restore session:', error);
-      await loadSessionHistory();
+      if (entryType === 'agent') {
+        await bindWindowSession(selectedSessionId, activeSessionId, restoreToken);
+        if (!transitionGuardRef.current.isCurrent(restoreToken)) {
+          return;
+        }
+      }
+      activateRestoredSession(restored);
+    } catch {
+      if (transitionGuardRef.current.isCurrent(restoreToken)) {
+        toast('切换会话失败，请重试。');
+        void loadSessionHistory();
+      }
     } finally {
       setSwitchingSessionId((current) => current === selectedSessionId ? null : current);
     }
-  }, [activeSessionId, agentId, createWorkbenchPolicy, loadSessionHistory, resolvedAgentType, restoreSession]);
+  }, [activateRestoredSession, activeSessionId, agentId, bindWindowSession, dismissDrawer, loadSessionHistory, resolvedAgentType, restoreSession]);
 
   // Create a new session, reusing an already-empty current or latest session unless forced
   const createNewSession = useCallback((options?: { force?: boolean; excludeSessionId?: string }) => {
-    if (!options?.force && activeSessionId && !messages.some((message) => message.role === 'user')) {
+    dismissDrawer();
+    if (!options?.force && activeSessionId && !hasUserMessages) {
       toast('当前已在新会话');
-      setShowHistory(false);
       return;
     }
 
@@ -412,41 +453,41 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     setToolExecutions([]);
     toolCallIdRef.current = 0;
     setActiveSessionId(newId);
-    setShowHistory(false);
     hasAutoStartedRef.current = false;
-  }, [activeSessionId, agentId, messages, selectSession, sessionHistory]);
+  }, [activeSessionId, agentId, dismissDrawer, hasUserMessages, selectSession, sessionHistory]);
 
-  // Delete a session
-  const deleteSession = useCallback(async (e: React.MouseEvent, sessionIdToDelete: string) => {
-    e.stopPropagation();
+  const deleteSession = useCallback(async (sessionIdToDelete: string): Promise<void> => {
+    setDeleting(true);
     try {
       const response = await deleteAgentSession(sessionIdToDelete, agentId);
-      if (response.success) {
-        clearWorkbenchSession(sessionIdToDelete);
-        // Remove from history list
-        setSessionHistory(prev => prev.filter(s => s.sessionId !== sessionIdToDelete));
-        // If the deleted session is currently active, switch to another empty session or start a new one
-        if (activeSessionId === sessionIdToDelete) {
-          createNewSession({ force: true, excludeSessionId: sessionIdToDelete });
-        }
+      if (!response.success) {
+        throw new Error('Delete failed');
       }
-    } catch (error) {
-      console.error('Failed to delete session:', error);
+      clearWorkbenchSession(sessionIdToDelete);
+      updateHistory(prev => prev.filter(s => s.sessionId !== sessionIdToDelete));
+      if (activeSessionId === sessionIdToDelete) {
+        createNewSession({ force: true, excludeSessionId: sessionIdToDelete });
+      }
+    } catch {
+      toast('删除会话失败，请重试。');
+    } finally {
+      setDeleting(false);
     }
-  }, [activeSessionId, clearWorkbenchSession, createNewSession]);
+  }, [activeSessionId, agentId, clearWorkbenchSession, createNewSession, updateHistory]);
 
   // Initialize agent via Launcher API
   useEffect(() => {
     if (
       !sessionId
       || !settingsLoaded
+      || (switchingSessionId && switchingSessionId !== sessionId)
       || isInitializingSessionRef.current === sessionId
       || (isInitialized && initializedSessionRef.current === sessionId)
     ) return;
     isInitializingSessionRef.current = sessionId;
     const initializationToken = transitionGuardRef.current.begin(`initialize:${sessionId}`);
 
-    const initAgent = async () => {
+    const initAgent = async (): Promise<void> => {
       try {
         setAgentStatus(agentId, AgentStatus.RUNNING);
 
@@ -470,6 +511,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           entryId: agentId,
           sessionId,
         });
+        if (!transitionGuardRef.current.isCurrent(initializationToken)) {
+          return;
+        }
 
         if (!launchResult.success) {
           throw new Error(launchResult.error?.message || 'Failed to launch agent');
@@ -505,13 +549,19 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
           return;
         }
         if (entryType === 'agent') {
-          const binding = await bindAgentWindowSession({ sessionId, projectId: agentId });
-          if (!binding.success) throw new Error(binding.error?.message || 'Failed to bind assistant session');
-          if (!transitionGuardRef.current.isCurrent(initializationToken)) return;
+          await bindWindowSession(sessionId, pendingNewSessionRef.current?.previous ?? null, initializationToken);
+          if (!transitionGuardRef.current.isCurrent(initializationToken)) {
+            return;
+          }
         }
         initializedSessionRef.current = sessionId;
 
         setActiveSessionId(sessionId);
+        setReplayableEvents([]);
+        const now = Date.now();
+        updateHistory((history) => history.some((item) => item.sessionId === sessionId)
+          ? history
+          : [{ sessionId, createdAt: now, updatedAt: now, messageCount: 0 }, ...history]);
         const pendingNewSession = pendingNewSessionRef.current;
         if (pendingNewSession?.target === sessionId) {
           pendingNewSessionRef.current = null;
@@ -538,13 +588,13 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     };
 
     initAgent();
-  }, [sessionId, settingsLoaded, isInitialized, initialize, setAgentStatus, agentId, resolvedAgentType, displayName, getEffectiveConfig]);
+  }, [sessionId, settingsLoaded, switchingSessionId, isInitialized, initialize, setAgentStatus, agentId, resolvedAgentType, displayName, getEffectiveConfig, bindWindowSession, updateHistory]);
 
   useEffect(() => {
     if (
       !initialMessage?.trim()
       || !shouldAutoStartSession({
-        isInitialized,
+        isInitialized: runtimeReady,
         isRestoring,
         switchingSessionId,
         hasAutoStarted: hasAutoStartedRef.current,
@@ -554,7 +604,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     ) return;
 
     hasAutoStartedRef.current = true;
-    const sendInitialMessage = async () => {
+    const sendInitialMessage = async (): Promise<void> => {
       try {
         await sendMessageStream(initialMessage);
       } catch (error) {
@@ -565,7 +615,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     sendInitialMessage();
   }, [
     initialMessage,
-    isInitialized,
+    runtimeReady,
     isRestoring,
     isThinking,
     messages.length,
@@ -579,7 +629,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       initialMessage?.trim()
       || resolvedAgentType !== 'role-agent'
       || !shouldAutoStartSession({
-        isInitialized,
+        isInitialized: runtimeReady,
         isRestoring,
         switchingSessionId,
         hasAutoStarted: hasAutoStartedRef.current,
@@ -590,7 +640,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
 
     hasAutoStartedRef.current = true;
 
-    const generateWelcome = async () => {
+    const generateWelcome = async (): Promise<void> => {
       try {
         await sendMessageStream(
           '你好！请根据你的人设做一段简短有趣的自我介绍。'
@@ -603,7 +653,7 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     generateWelcome();
   }, [
     initialMessage,
-    isInitialized,
+    runtimeReady,
     isRestoring,
     isThinking,
     messages.length,
@@ -613,7 +663,9 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
   ]);
 
   const handleSendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
-    if (!isInitialized || switchingSessionId || isRestoring || (!content.trim() && !images?.length)) return false;
+    if (!runtimeReady || sessionBusy || (!content.trim() && !images?.length)) {
+      return false;
+    }
     setToolExecutions(clearActiveToolExecution);
     try {
       await sendMessageStream(content, images);
@@ -621,16 +673,19 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
       setToolExecutions(clearActiveToolExecution);
     }
     return true;
-  }, [isInitialized, isRestoring, sendMessageStream, switchingSessionId]);
+  }, [runtimeReady, sendMessageStream, sessionBusy]);
 
   const attachments = useChatAttachments(workingDirectory ?? '', sessionId || agentId);
 
   const [answeredQuestions, setAnsweredQuestions] = useState<Set<number | string>>(new Set());
 
   const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
+    if (sessionBusy) {
+      return;
+    }
     setAnsweredQuestions(prev => new Set([...prev, messageIndex]));
     void handleSendMessage(`已回答上一个问题：${selectedLabels.join('、')}。请基于这个选择继续执行，不要重复提问。`).catch(console.error);
-  }, [handleSendMessage]);
+  }, [handleSendMessage, sessionBusy]);
 
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
@@ -656,7 +711,11 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     );
   };
 
-  const handleOpenWorkspaceInWorkbench = () => {
+  const handleOpenWorkspaceInWorkbench = useCallback((): void => {
+    if (!sessionId) {
+      return;
+    }
+    dismissDrawer();
     openWorkbenchWorkspace(sessionId, {
       viewId: `workspace-agent-${agentId}`,
       kind: 'workspace',
@@ -666,15 +725,39 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
         entryId: agentId,
       },
     });
+  }, [agentId, dismissDrawer, displayName, openWorkbenchWorkspace, resolvedAgentType, sessionId]);
+
+  const handleToggleHistory = (): void => {
+    if (!historyOpen && sessionId) {
+      if (narrow && workbenchOpen) {
+        closeWorkbench(sessionId);
+      }
+      void loadSessionHistory();
+    }
+    toggleHistory();
   };
 
-  const handleToggleWorkbench = () => {
-    if (!sessionId) return;
-    if (workbenchState?.isOpen) {
+  const handleToggleWorkbench = (): void => {
+    if (workbenchOpen) {
       closeWorkbench(sessionId);
       return;
     }
-    openWorkbench(sessionId);
+    dismissDrawer();
+    if (hasViews) {
+      openWorkbench(sessionId);
+      return;
+    }
+    // Closed tabs leave action keys in the store. A deliberate replay must be
+    // able to recreate their views instead of focusing a missing tab.
+    if (workbenchState?.handledActionKeys.length) {
+      clearWorkbenchSession(sessionId);
+    }
+    const policy = createWorkbenchPolicy();
+    for (const receipt of replayableEvents) {
+      if (receipt.sessionId === sessionId) {
+        consumePresentationToolEvent({ host: 'agent', sessionId, event: receipt.event, policy });
+      }
+    }
   };
 
   const openTaskDraft = useCallback(() => {
@@ -743,193 +826,148 @@ export default function AgentDialogContent({ agentId, agentName, agentType: prop
     );
   }
 
+  const historyLabel = historyOpen ? '收起会话列表' : '展开会话列表';
+  const workbenchLabel = workbenchOpen ? '收起工作台' : '展开工作台';
+
   return (
-    <div className="flex min-h-0 flex-col h-full text-gray-800 dark:text-gray-200">
-      <div className="native-drag-region shrink-0 px-4 py-2 border-b border-white/20 dark:border-white/10">
-        <div className="flex items-center gap-3">
-          <span className="shrink-0 text-3xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
-          <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2 [&>button]:shrink-0">
-              <h2 className="truncate font-semibold text-lg text-gray-900 dark:text-white" title={displayName}>
-                {displayName}
-              </h2>
-              {exportEntryType && (
-                <EntryExportButton entryType={exportEntryType} entryId={agentId} />
-              )}
-
-              {/* Session history button */}
-              <div className="native-no-drag relative shrink-0">
-                <button
-                  onClick={() => {
-                    const opening = !showHistory;
-                    setShowHistory(opening);
-                    if (opening) void loadSessionHistory(false);
-                  }}
-                  className="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-gray-100/20 transition-colors"
-                  title="历史会话"
-                >
-                  <Clock className="w-3.5 h-3.5 text-gray-500" />
-                  <span className="text-xs text-gray-500">
-                    {sessionHistory.length > 0 ? `${sessionHistory.length}` : ''}
-                  </span>
-                  <ChevronDown className="w-3 h-3 text-gray-500" />
-                </button>
-
-                {/* Session history dropdown */}
-                {showHistory && (
-                  <div className="absolute top-full left-0 mt-2 z-50 bg-white border border-gray-200 rounded-lg shadow-lg max-h-96 overflow-y-auto min-w-72 dark:bg-gray-800 dark:border-gray-700">
-                    <div className="p-2">
-                      {/* New session button */}
-                      <button
-                        onClick={() => createNewSession()}
-                        disabled={Boolean(switchingSessionId) || isRestoring}
-                        className="w-full text-left px-3 py-2.5 rounded-lg bg-primary/5 hover:bg-primary/10 text-primary transition-colors border border-primary/20 mb-1"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Plus className="w-4 h-4" />
-                          <span className="font-medium text-sm">新建会话</span>
-                        </div>
-                      </button>
-
-                      {/* Divider */}
-                      <div className="h-px bg-gray-200 my-2 dark:bg-gray-700" />
-
-                      {/* Session history list */}
-                      {isLoadingHistory ? (
-                        <div className="flex items-center justify-center py-4">
-                          <Loader2 className="w-4 h-4 animate-spin text-gray-400" />
-                          <span className="ml-2 text-xs text-gray-400">加载中...</span>
-                        </div>
-                      ) : sessionHistory.length === 0 ? (
-                        <div className="text-center py-4 text-xs text-gray-400">
-                          暂无历史会话
-                        </div>
-                      ) : (
-                        sessionHistory.map((session) => (
-                          <div
-                            key={session.sessionId}
-                            className="group flex items-center gap-1"
-                          >
-                            <button
-                              onClick={() => void selectSession(session.sessionId)}
-                              disabled={Boolean(switchingSessionId) || isRestoring}
-                              className={`flex-1 text-left px-3 py-2.5 rounded-lg transition-colors mb-1 ${
-                                session.sessionId === activeSessionId
-                                  ? 'bg-primary/10 text-primary'
-                                  : 'hover:bg-gray-50 text-gray-700 dark:hover:bg-gray-700 dark:text-gray-300'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="font-medium text-sm truncate max-w-[60%]">
-                                  {session.summary?.split('...')[0] || session.summary || `会话 ${session.sessionId.slice(0, 8)}`}
-                                </span>
-                                {switchingSessionId === session.sessionId ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
-                                ) : (
-                                  <span className="text-xs text-gray-400">
-                                    {session.messageCount} 条消息
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center justify-between mt-1">
-                                <span className="text-xs text-gray-400">
-                                  {new Date(session.updatedAt).toLocaleDateString('zh-CN', {
-                                    month: 'short',
-                                    day: 'numeric',
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
-                              </div>
-                            </button>
-                            {/* Delete session button */}
-                            <button
-                              onClick={(e) => deleteSession(e, session.sessionId)}
-                              className="mb-1 p-1.5 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 opacity-0 group-hover:opacity-100 transition-all dark:hover:bg-red-900/20"
-                              title="删除会话"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="shrink-0 whitespace-nowrap">
-              <StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />
-            </div>
-          </div>
+    <div ref={hostRef} className="flex h-full min-h-0 min-w-0 flex-col text-gray-800 dark:text-gray-200">
+      <header className="native-drag-region relative z-50 flex h-12 shrink-0 items-center gap-2 whitespace-nowrap border-b border-black/5 bg-white/30 px-3 backdrop-blur-acrylic dark:border-white/10 dark:bg-gray-900/30">
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            ref={historyTriggerRef}
+            onClick={handleToggleHistory}
+            aria-label={historyLabel}
+            title={historyLabel}
+            aria-expanded={historyOpen}
+            className={`${headerButton} w-8 ${historyOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
+          >
+            <PanelLeft className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => createNewSession()}
+            disabled={sessionBusy}
+            aria-label="新建会话"
+            title="新建会话"
+            className={`${headerButton} w-8`}
+          >
+            <PenSquare className="h-5 w-5" />
+          </button>
         </div>
-        <button
-          ref={workbenchTriggerRef}
-          onClick={handleToggleWorkbench}
-          className="native-no-drag relative ml-auto rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100/30 hover:text-gray-800 dark:hover:text-gray-100"
-          title={workbenchState?.isOpen ? '关闭 Sidebar' : '打开 Sidebar'}
-          aria-label={`${workbenchState?.isOpen ? '关闭' : '打开'} Sidebar${workbenchState?.views.length ? `，${workbenchState.views.length} 个视图` : ''}`}
-          aria-pressed={Boolean(workbenchState?.isOpen)}
-        >
-          {workbenchState?.isOpen
-            ? <PanelRightClose className="h-5 w-5" />
-            : <PanelRightOpen className="h-5 w-5" />}
-          {Boolean(workbenchState?.views.length) && (
-            <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-sky-500 px-1 text-center text-[10px] leading-4 text-white">
-              {workbenchState?.views.length}
-            </span>
-          )}
-        </button>
-      </div>
+        <span aria-hidden="true" className="h-4 w-px shrink-0 bg-gray-400/40" />
+        <span aria-hidden="true" className="shrink-0 text-xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
+        <h2 className="min-w-0 max-w-56 truncate text-sm font-bold text-gray-900 dark:text-white" title={displayName}>
+          {displayName}
+        </h2>
+        <StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />
+        <span aria-hidden="true" className="h-4 w-px shrink-0 bg-gray-400/40" />
+        <span className="min-w-0 flex-1 truncate text-sm text-gray-600 dark:text-gray-300" title={sessionTitle}>
+          {sessionTitle}
+        </span>
+        {exportEntryType && (
+          <EntryExportButton entryType={exportEntryType} entryId={agentId} />
+        )}
+        {hasWorkbench && (
+          <button
+            type="button"
+            ref={workbenchTriggerRef}
+            onClick={handleToggleWorkbench}
+            disabled={sessionBusy}
+            title={workbenchLabel}
+            aria-label={workbenchLabel}
+            aria-expanded={workbenchOpen}
+            className={`${headerButton} gap-1.5 px-2 text-sm font-medium ${workbenchOpen ? 'bg-black/5 dark:bg-white/10' : ''}`}
+          >
+            <PanelRight className="h-5 w-5" />
+            工作台
+          </button>
+        )}
+      </header>
 
       <div className="relative flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 flex-col">
-          <ChatComposerLayout composer={
-            <ChatInputBar
-              draftKey={sessionId || agentId}
-              supportsVision={supportsVision}
-              onPasteFiles={attachments.handleUpload}
-              onSubmit={wrappedSendMessage}
-              lightBg
-              disabled={!isInitialized || isRunning || isRestoring || Boolean(switchingSessionId) || taskRuntime.blocksChat}
-              placeholder={`向 ${displayName} 发送消息...`}
-              onUpload={attachments.handleUpload}
-              onStop={taskRuntime.blocksChat ? undefined : abort}
-              isGenerating={isThinking}
-              uploadedFiles={attachments.uploadedFiles}
-              onRemoveFile={attachments.onRemoveFile}
-              uploadError={attachments.uploadError}
-              uploading={attachments.uploading}
-              onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
-              createTaskDisabled={
-                taskRuntime.loading
-                || taskRuntime.hasActiveTask
-                || Boolean(taskDraft)
-                || Boolean(taskRuntime.pendingAction)
-              }
+        {historyOpen && narrow && (
+          <button
+            type="button"
+            aria-label="关闭会话列表"
+            tabIndex={-1}
+            onClick={dismissDrawer}
+            className="native-no-drag absolute inset-0 z-30 bg-black/20"
+          />
+        )}
+        {historyOpen && (
+          <div
+            ref={historyPanelRef}
+            tabIndex={narrow ? -1 : undefined}
+            data-layout={narrow ? 'drawer' : 'split'}
+            className={`native-no-drag min-h-0 w-56 shrink-0 backdrop-blur-acrylic ${narrow
+              ? 'absolute inset-y-0 left-0 z-40 bg-white/95 shadow-xl dark:bg-gray-900/95'
+              : ''}`}
+          >
+            <AgentSessionSidebar
+              sessions={sessionHistory}
+              activeSessionId={activeSessionId}
+              switchingSessionId={switchingSessionId}
+              loading={isLoadingHistory}
+              disabled={sessionBusy}
+              error={historyError}
+              onRetry={retryHistory}
+              onSelect={selectSession}
+              onDelete={deleteSession}
+              onOpenWorkspace={handleOpenWorkspaceInWorkbench}
             />
-          }>
-            <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
-              <MessageList
-                messages={displayMessages}
-                isLoading={isThinking}
-                toolExecutions={visibleToolExecutions}
-                onOpenToolInWorkbench={handleOpenToolInWorkbench}
-                onQuestionAnswer={handleQuestionAnswer}
-                answeredQuestions={answeredQuestions}
-                taskContent={taskPanel}
+          </div>
+        )}
+        <div ref={contentRef} className="relative flex min-w-0 flex-1">
+          <div className="flex min-w-0 flex-1 flex-col">
+            <ChatComposerLayout composer={
+              <ChatInputBar
+                draftKey={sessionId || agentId}
+                supportsVision={supportsVision}
+                onPasteFiles={attachments.handleUpload}
+                onSubmit={wrappedSendMessage}
+                lightBg
+                disabled={!runtimeReady || isRunning || sessionBusy || taskRuntime.blocksChat}
+                placeholder={`向 ${displayName} 发送消息...`}
+                onUpload={attachments.handleUpload}
+                onStop={taskRuntime.blocksChat ? undefined : abort}
+                isGenerating={isThinking}
+                uploadedFiles={attachments.uploadedFiles}
+                onRemoveFile={attachments.onRemoveFile}
+                uploadError={attachments.uploadError}
+                uploading={attachments.uploading}
+                onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
+                createTaskDisabled={
+                  taskRuntime.loading
+                  || taskRuntime.hasActiveTask
+                  || Boolean(taskDraft)
+                  || Boolean(taskRuntime.pendingAction)
+                }
               />
-            </div>
-          </ChatComposerLayout>
-          {settingsLoadFailed && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">无法加载当前模型配置，会话未启动。请检查设置服务后重新打开窗口。</div>}
-          {uiState.errorMessage && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">{uiState.errorMessage}</div>}
+            }>
+              <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
+                <MessageList
+                  messages={displayMessages}
+                  isLoading={isThinking}
+                  toolExecutions={visibleToolExecutions}
+                  onQuestionAnswer={handleQuestionAnswer}
+                  answeredQuestions={answeredQuestions}
+                  taskContent={taskPanel}
+                />
+              </div>
+            </ChatComposerLayout>
+            {settingsLoadFailed && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">无法加载当前模型配置，会话未启动。请检查设置服务后重新打开窗口。</div>}
+            {uiState.errorMessage && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">{uiState.errorMessage}</div>}
+          </div>
+          {workbenchOpen && (
+            <WorkbenchSidebar
+              key={sessionId}
+              sessionId={sessionId}
+              triggerRef={workbenchTriggerRef}
+              onOpenLegacyWorkspace={handleOpenDirectory}
+            />
+          )}
         </div>
-        <WorkbenchSidebar
-          sessionId={sessionId}
-          triggerRef={workbenchTriggerRef}
-          onOpenLegacyWorkspace={handleOpenDirectory}
-          onOpenWorkspaceView={handleOpenWorkspaceInWorkbench}
-        />
       </div>
     </div>
   );

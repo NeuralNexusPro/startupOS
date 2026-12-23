@@ -585,3 +585,7 @@ OS.12 (Office Reader) ← OS.7 + OS.10
 ## OS.24 多模态对话输入与识图配置
 
 [Story OS.24](story-OS.24/README.md)：已实现并集成，自动化验证通过，待实机视觉验收；Task OS.24-T1 对应 add-multimodal-chat-composer。
+
+## OS.25 Agent 对话窗双侧栏与单行标题栏
+
+[Story OS.25](story-OS.25/README.md) 布局已实现并通过定向验证。依赖 OS.20 会话恢复和现有会话工作台。唯一任务 OS.25-T1 对应 redesign-agent-dialog-panels。

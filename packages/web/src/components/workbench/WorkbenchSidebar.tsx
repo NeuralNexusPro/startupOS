@@ -240,7 +240,7 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
       data-layout={isDrawer ? 'drawer' : 'split'}
       aria-label="会话工作台"
       className={isDrawer
-        ? 'absolute inset-y-0 right-0 z-40 flex w-[min(92vw,720px)] flex-col border-l border-t border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-gray-900'
+        ? 'absolute inset-y-0 right-0 z-40 flex w-11/12 max-w-2xl flex-col border-l border-t border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-gray-900'
         : `relative flex shrink-0 flex-col border-l border-t border-slate-200 bg-white/95 dark:border-slate-700 dark:bg-gray-900/95 ${desktopWidthClass(state.width)}`}
     >
       {!isDrawer && (
