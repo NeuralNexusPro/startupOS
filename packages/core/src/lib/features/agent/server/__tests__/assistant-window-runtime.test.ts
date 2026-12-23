@@ -18,6 +18,8 @@ vi.stubEnv('DATA_ROOT', root);
 vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
 const { assistantWindowService: service, agentManager, agentSessionService: store } = await import('../index');
 const { launch } = await import('../../../services/launcher');
+const { getToolContext } = await import('../../../../integrations/pi-agent/tools/context');
+const frozenContext = await import('../../../../integrations/pi-agent/session-prompt-context');
 const { SessionManager, createAssistantWindowState } = await import('../../../../integrations/pi-agent/hooks');
 const scope = { projectId: 'assistant', entryId: 'assistant', entryType: 'agent' as const };
 const hosts: AssistantWindowHost[] = [];
@@ -242,6 +244,154 @@ describe('OS.26 production assistant window service', () => {
     await other.call('release', { sessionId: id });
     await other.call('delete', { sessionId: id });
     expect(await read(id)).toBeNull();
+  });
+
+  it('T06 rejects legacy launcher and runtime refreshes without disturbing an active window', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const p = provider(id);
+    const turn = send(c, id);
+    await p.entered.promise;
+    const context = getToolContext(id);
+    const prompt = vi.spyOn(p.agent, 'setSystemPrompt');
+    const model = vi.spyOn(p.agent, 'setModel');
+    const sessionContext = vi.spyOn(p.agent, 'setSessionContext');
+    const other = 'other-assistant';
+    await mkdir(path.join(root, 'agents', other), { recursive: true });
+    await writeFile(path.join(root, 'agents', other, 'Agent.md'), 'Other agent fixture');
+    for (const attempt of [{ entryId: other, sessionId: id }, { entryId: scope.entryId, restoreSessionId: id }]) {
+      expect(await launch({ entryType: 'agent', isWindowBound: true, ...attempt })).toMatchObject({
+        success: false, error: 'WINDOW_CONFLICT', systemPrompt: '', baseDir: '', sessionId: '',
+      });
+    }
+    expect(await store.getSession(id, other)).toBeNull();
+    const forged = { ...await read(id), systemPrompt: 'forged' };
+    await expect(agentManager.getOrCreateAgent(id, other, { systemPrompt: 'forged', isWindowBound: true }))
+      .rejects.toThrow('WINDOW_CONFLICT');
+    await expect(agentManager.getOrCreateAgent(id.toUpperCase(), other)).rejects.toThrow('WINDOW_CONFLICT');
+    await expect(agentManager.restoreAgentRuntime(forged)).rejects.toThrow('WINDOW_CONFLICT');
+    await expect(agentManager.getOrRestoreAgentRuntime(forged)).rejects.toThrow('WINDOW_CONFLICT');
+    await expect(agentManager.getOrCreateTaskRuntime(forged, { persist: vi.fn() })).rejects.toThrow('WINDOW_CONFLICT');
+    expect(prompt).not.toHaveBeenCalled();
+    expect(model).not.toHaveBeenCalled();
+    expect(sessionContext).not.toHaveBeenCalled();
+    expect(getToolContext(id)).toBe(context);
+    expect(agentManager.getAgent(id)).toBe(p.agent);
+    expect(p.abort).not.toHaveBeenCalled();
+    p.done('仍在原窗口');
+    await turn.settled.promise;
+    expect((await read(id)).messages.at(-1)?.content).toBe('仍在原窗口');
+    expect(await c.close()).toMatchObject({ outcome: 'closed' });
+    expect(await launch({ ...scope, restoreSessionId: id })).toMatchObject({ success: true, sessionId: id });
+    expect(await agentManager.getOrRestoreAgentRuntime(await read(id))).toBe(agentManager.getAgent(id));
+  });
+
+  it('T06 reserves before the first read and protects launcher creation on both sides of registration', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    const before = gate(), start = gate(), registered = gate(), finish = gate();
+    const create = c.call('create', { sessionId: id, projectName: 'test' }, {
+      launch: async input => {
+        before.open();
+        await start.promise;
+        const result = await launch(input);
+        registered.open();
+        await finish.promise;
+        return result;
+      },
+    });
+    await before.promise;
+    expect(await launch({ ...scope, sessionId: id, isWindowBound: true }))
+      .toMatchObject({ success: false, error: 'WINDOW_CONFLICT' });
+    expect(await store.getSession(id, scope.projectId)).toBeNull();
+    start.open();
+    await registered.promise;
+    const agent = agentManager.getAgent(id);
+    expect(agent).toBeTruthy();
+    expect(await launch({ ...scope, restoreSessionId: id })).toMatchObject({ success: false, error: 'WINDOW_CONFLICT' });
+    finish.open();
+    await create;
+    await c.call('bind', { sessionId: id });
+    await c.select(id);
+    expect(agentManager.getAgent(id)).toBe(agent);
+  });
+
+  it('T06 refuses a window reservation while older legacy creation or hydration is in flight', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    const old = agentManager.getOrCreateAgent(id, scope.projectId, { agentType: 'skill' });
+    expect(await c.request('create', { sessionId: id, projectName: 'test' })).toMatchObject({ error: { code: 'WINDOW_CONFLICT' } });
+    expect(await old).toBe(agentManager.getAgent(id));
+    expect(service.isManaged(id)).toBe(false);
+    agentManager.removeAgent(id);
+    await c.open(id);
+    await c.call('release', { sessionId: id });
+    const stored = await read(id);
+    const resume = gate();
+    vi.spyOn(frozenContext, 'loadFrozenSessionContext').mockImplementationOnce(async () => {
+      await resume.promise;
+      return 'old context';
+    });
+    const restoring = agentManager.restoreAgentRuntime(stored);
+    expect(await c.request('restore', { sessionId: id })).toMatchObject({ error: { code: 'WINDOW_CONFLICT' } });
+    expect(service.isManaged(id)).toBe(false);
+    resume.open();
+    await restoring;
+    expect(agentManager.hasAgent(id)).toBe(true);
+  });
+
+  it('T06 keeps pending window hydration private and rejects a legacy launcher arriving late', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    await c.call('release', { sessionId: id });
+    const stored = await read(id);
+    const reading = gate(), resume = gate();
+    vi.spyOn(store, 'getSession').mockImplementationOnce(async () => {
+      reading.open();
+      await resume.promise;
+      return stored;
+    });
+    const legacy = launch({ ...scope, restoreSessionId: id });
+    await reading.promise;
+    const entered = gate(), hydrate = gate();
+    vi.spyOn(frozenContext, 'loadFrozenSessionContext').mockImplementationOnce(async () => {
+      entered.open();
+      await hydrate.promise;
+      return 'window context';
+    });
+    const opening = c.open(id, true);
+    await entered.promise;
+    const acquire = agentManager.getOrRestoreAgentRuntime(stored);
+    const restore = agentManager.restoreAgentRuntime(stored);
+    const denied = Promise.all([acquire, restore].map(work => expect(work).rejects.toThrow('WINDOW_CONFLICT')));
+    hydrate.open();
+    await denied;
+    await opening;
+    const agent = agentManager.getAgent(id);
+    resume.open();
+    expect(await legacy).toMatchObject({ success: false, error: 'WINDOW_CONFLICT' });
+    expect(agentManager.getAgent(id)).toBe(agent);
+    await c.select(id);
+  });
+
+  it('T06 releases a failed launch and revokes its detached callbacks before the ID is reused', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    const late = gate();
+    let detached!: Promise<unknown>;
+    expect(await c.request('create', { sessionId: id, projectName: 'test' }, {
+      launch: async () => {
+        detached = late.promise.then(() => agentManager.getOrCreateAgent(id, scope.projectId));
+        throw new Error('private failure');
+      },
+    })).toMatchObject({ success: false, error: { code: 'RESTORE_FAILED' } });
+    expect(service.isManaged(id)).toBe(false);
+    late.open();
+    await expect(detached).rejects.toThrow('WINDOW_CONFLICT');
+    expect(agentManager.hasAgent(id)).toBe(false);
+    expect(await launch({ ...scope, sessionId: id })).toMatchObject({ success: true, sessionId: id });
   });
 
   it('T10 stops before user persistence, closes only after saving and rejects replay on restore', async () => {
@@ -838,5 +988,22 @@ describe('OS.26 production assistant window service', () => {
     expect(await c.call('status', { target: turn.target })).toMatchObject({ state: 'unknown', saved: false, code: 'STOP_FAILED' });
     expect(service.isManaged(id)).toBe(true);
     expect(turn.events.some(e => e.type === 'settled')).toBe(false);
+  });
+
+  it('T06 shares a reservation across separately evaluated launcher and server bundles', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    vi.resetModules();
+    const reloaded = await import('../index');
+    const other = await import('../../../services/launcher/registry');
+    expect(other.launch).not.toBe(launch);
+    expect(reloaded.agentManager).toBe(agentManager);
+    expect(reloaded.assistantWindowService).toBe(service);
+    await c.call('create', { sessionId: id, projectName: 'test' }, { launch: other.launch });
+    expect(await other.launch({ ...scope, sessionId: id })).toMatchObject({ success: false, error: 'WINDOW_CONFLICT' });
+    expect(await launch({ ...scope, restoreSessionId: id })).toMatchObject({ success: false, error: 'WINDOW_CONFLICT' });
+    await c.call('bind', { sessionId: id });
+    await c.select(id);
+    expect(await c.close()).toMatchObject({ outcome: 'closed' });
   });
 });

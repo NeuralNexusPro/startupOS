@@ -4,6 +4,7 @@ import type {
   AssistantExecutionV1, AssistantStreamEventV1, AssistantTaskEventV1, AssistantTurnV1,
   AssistantWindowErrorCode, AssistantWindowRequestV1, AssistantWindowScopeV1, AssistantWindowSessionV1,
 } from '../../../integrations/pi-agent/assistant-window';
+import type { AssistantRuntimeReservation } from '../../../integrations/pi-agent/agent-manager';
 import type { OriginOSAgent } from '../../../integrations/pi-agent/core/agent';
 import {
   createIdleAgentTaskExecutionState, type AgentTaskRuntimeCoordinator, type AgentTaskRuntimeSnapshotV1,
@@ -79,6 +80,7 @@ export class AssistantWindowSession {
     readonly id: string,
     readonly agent: OriginOSAgent,
     initial: AgentSession,
+    private readonly reservation: AssistantRuntimeReservation,
   ) {
     this.title = initial.summary?.trim().slice(0, 64) || initial.projectContext.projectName || scope.entryId;
     if (initial.taskRuntime?.execution.requestId) this.historyIds.add(initial.taskRuntime.execution.requestId);
@@ -164,7 +166,7 @@ export class AssistantWindowSession {
         this.active?.taskProgress(snapshot);
         for (const listener of this.listeners) listener(taskDisplay(snapshot));
       },
-    });
+    }, this.reservation);
     // Reopening a history never restarts an interrupted task.
     const status = this.task.getSnapshot().execution.status;
     if (status === 'running' || status === 'planning') {
