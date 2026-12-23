@@ -1,5 +1,7 @@
 import { createRef } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { PanelRightClose, X } from 'lucide-react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   SessionPresentationActionInput,
@@ -78,6 +80,13 @@ function consume(sessionId: string, host: 'agent' | 'skill', options?: { replay?
       result: options?.result ?? { presentationAction: action(sessionId) },
     },
   });
+}
+
+function openTwoViews(): void {
+  consume('session-a', 'agent');
+  const second = action('session-a', { viewId: 'page-b', kind: 'page', title: 'Second view', url: `${TEST_ORIGIN}/workspace` });
+  second.actionId = 'action-b';
+  consume('session-a', 'agent', { result: { presentationAction: second } });
 }
 
 beforeEach(() => {
@@ -186,11 +195,34 @@ describe('Conversation Workbench hosts and state', () => {
     expect(screen.getByText('chat')).toBeInTheDocument();
   });
 
-  it('ENT1-UI-05 renders split/drawer modes and closes drawer with Escape', () => {
+  it.each([
+    { label: '收起右侧工作台', Icon: PanelRightClose },
+    { label: '关闭当前预览', Icon: X },
+  ])('distinguishes $label by its icon, accessible label and tooltip', ({ label, Icon }) => {
     consume('session-a', 'agent');
-    const second = action('session-a', { viewId: 'page-b', kind: 'page', title: 'Second view', url: `${TEST_ORIGIN}/workspace` });
-    second.actionId = 'action-b';
-    consume('session-a', 'agent', { result: { presentationAction: second } });
+    render(<WorkbenchSidebar sessionId="session-a" />);
+    const control = screen.getByRole('button', { name: label });
+    expect(control).toHaveAttribute('aria-label', label);
+    expect(control).toHaveAttribute('title', label);
+    const expectedIcon = render(<Icon />).container.firstElementChild;
+    expect(control.querySelector('svg')?.innerHTML).toBe(expectedIcon?.innerHTML);
+  });
+
+  it('closes only the selected preview with Enter and shows the remaining view', async () => {
+    const user = userEvent.setup();
+    openTwoViews();
+    render(<WorkbenchSidebar sessionId="session-a" />);
+    fireEvent.click(screen.getByRole('tab', { name: '未确认方案候选' }));
+    screen.getByRole('button', { name: '关闭当前预览' }).focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByTitle('Second view')).toBeVisible();
+    expect(useConversationWorkbenchStore.getState().sessions['session-a']).toMatchObject({
+      activeViewId: 'page-b', views: [{ viewId: 'page-b' }],
+    });
+  });
+
+  it('ENT1-UI-05 renders split/drawer modes and closes drawer with Escape', () => {
+    openTwoViews();
     const triggerRef = createRef<HTMLButtonElement>();
     const { rerender } = render(<><button ref={triggerRef}>trigger</button><WorkbenchSidebar sessionId="session-a" triggerRef={triggerRef} /></>);
     expect(screen.getByTestId('workbench-sidebar')).toHaveAttribute('data-layout', 'split');

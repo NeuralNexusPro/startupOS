@@ -586,6 +586,6 @@ OS.12 (Office Reader) ← OS.7 + OS.10
 
 [Story OS.24](story-OS.24/README.md)：已实现并集成，自动化验证通过，待实机视觉验收；Task OS.24-T1 对应 add-multimodal-chat-composer。
 
-## OS.25 Agent 对话窗双侧栏与单行标题栏
+## OS.25 Agent 对话窗的会话导航与可选工作台
 
-[Story OS.25](story-OS.25/README.md) 对话窗布局和 Agent.md 配置已实现并通过定向验证。依赖 OS.20 会话恢复和现有会话工作台。OS.25-T1 对应 redesign-agent-dialog-panels。OS.25-T2 对应 configure-agent-dialog-presentation。OS.25-T3 对应 separate-agent-workspace-and-workbench，工作区独立打开，常驻工作台可等待预览。
+[Story OS.25](story-OS.25/README.md) 已实现，15 条用例通过定向验证，待 Electron 实机复验。依赖 OS.20 会话恢复和现有工作台。

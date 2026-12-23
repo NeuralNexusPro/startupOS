@@ -216,6 +216,44 @@ it('AC7 auto 可重新展开已有视图', async () => {
   expect(workbench()).toHaveTextContent('已有工作区');
 });
 
+it('收起右侧工作台后焦点回到标题栏，重新展开保留所有视图和当前选择', async () => {
+  seedWorkspace();
+  readAgent.mockResolvedValue(configured('auto'));
+  await mount();
+  emitReport();
+  fireEvent.click(screen.getByRole('tab', { name: '已有工作区' }));
+  expect(button('收起工作台')).toHaveAttribute('title', '收起工作台');
+  fireEvent.click(button('收起右侧工作台'));
+  expect(workbench()).toBeNull();
+  expect(button('展开工作台')).toHaveFocus();
+
+  fireEvent.click(button('展开工作台'));
+  expect(screen.getByRole('tab', { name: '已有工作区', selected: true })).toBeVisible();
+  expect(screen.getByRole('tab', { name: '进度报告', selected: false })).toBeVisible();
+});
+
+it('always 关闭最后一个预览后保留等待页，隐藏关闭按钮并允许收起面板', async () => {
+  readAgent.mockResolvedValue(configured('always'));
+  await mount();
+  emitReport();
+  fireEvent.click(button('关闭当前预览'));
+  expect(workbench()).toHaveTextContent('结果将在这里显示');
+  expect(useConversationWorkbenchStore.getState().sessions['draft']?.views).toHaveLength(0);
+  expect(screen.queryByRole('button', { name: '关闭当前预览' })).toBeNull();
+  expect(button('收起右侧工作台')).toHaveFocus();
+  fireEvent.click(button('收起右侧工作台'));
+  expect(workbench()).toBeNull();
+  expect(button('展开工作台')).toHaveFocus();
+});
+
+it('auto 关闭最后一个预览且无可重放结果时隐藏面板和入口', async () => {
+  readAgent.mockResolvedValue(configured('auto'));
+  await mount();
+  emitReport();
+  fireEvent.click(button('关闭当前预览'));
+  expectNoWorkbench();
+});
+
 it('AC7–9 读取期间隐藏已有视图并暂缓角色介绍，off 到达后仅展示静态欢迎语', async () => {
   seedWorkspace();
   const pending = Promise.withResolvers<ContentResponse>();

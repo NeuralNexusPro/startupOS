@@ -272,7 +272,8 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
   const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
   const workbenchState = useConversationWorkbenchStore((state) => workbenchEnabled ? state.sessions[sessionId] : undefined);
   const hasViews = Boolean(workbenchState?.views.length);
-  const canRenderWorkbench = hasViews || workbenchMode === 'always';
+  const keepWorkbenchOpenWhenEmpty = workbenchMode === 'always';
+  const canRenderWorkbench = hasViews || keepWorkbenchOpenWhenEmpty;
   const workbenchOpen = canRenderWorkbench && Boolean(workbenchState?.isOpen);
   const {
     hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, workbenchDrawer, compactHeader,
@@ -991,6 +992,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
             <WorkbenchSidebar
               key={sessionId}
               sessionId={sessionId}
+              keepOpenWhenEmpty={keepWorkbenchOpenWhenEmpty}
               triggerRef={workbenchTriggerRef}
               onOpenLegacyWorkspace={handleOpenWorkspace}
             />

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
-import { ExternalLink, Loader2, PanelRight, RefreshCw, X } from 'lucide-react';
+import { ExternalLink, Loader2, PanelRight, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import type { SessionPresentationArtifactView, SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
 import { WorkspaceWindow } from '@/components/os/workspace';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
@@ -9,6 +9,7 @@ import { getWorkbenchArtifactRenderer, type WorkbenchRendererResource } from './
 
 interface WorkbenchSidebarProps {
   sessionId: string;
+  keepOpenWhenEmpty?: boolean;
   onOpenLegacyWorkspace?: () => void;
   onOpenWorkspaceView?: () => void;
   triggerRef?: RefObject<HTMLButtonElement>;
@@ -17,6 +18,7 @@ interface WorkbenchSidebarProps {
 const MIN_WORKBENCH_WIDTH = 240;
 const MAX_WORKBENCH_WIDTH = 1200;
 const MIN_CHAT_WIDTH = 240;
+const toolbarButton = 'rounded p-1 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:hover:bg-white/10';
 const WORKBENCH_WIDTH_CLASSES = [
   'w-[240px]', 'w-[260px]', 'w-[280px]', 'w-[300px]', 'w-[320px]', 'w-[340px]',
   'w-[360px]', 'w-[380px]', 'w-[400px]', 'w-[420px]', 'w-[440px]', 'w-[460px]',
@@ -144,7 +146,7 @@ function WorkbenchView({ view, reloadToken }: { view: SessionPresentationView; r
   );
 }
 
-export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
+export function WorkbenchSidebar({ sessionId, keepOpenWhenEmpty, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
   const state = useConversationWorkbenchStore((store) => store.sessions[sessionId]);
   const close = useConversationWorkbenchStore((store) => store.close);
   const setActiveView = useConversationWorkbenchStore((store) => store.setActiveView);
@@ -154,6 +156,7 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
   const [isResizing, setIsResizing] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
   const asideRef = useRef<HTMLElement>(null);
+  const collapseRef = useRef<HTMLButtonElement>(null);
   const resizeBoundsRef = useRef<{ right: number; width: number } | null>(null);
 
   const resizeToPointer = useCallback((pointerX: number) => {
@@ -181,18 +184,22 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
     return () => observer.disconnect();
   }, [sessionId, setWidth, state?.width]);
 
+  const handleCollapse = useCallback(() => {
+    close(sessionId);
+    triggerRef?.current?.focus();
+  }, [close, sessionId, triggerRef]);
+
   useEffect(() => {
     if (!state?.isOpen || !isDrawer) return;
     asideRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        close(sessionId);
-        triggerRef?.current?.focus();
+        handleCollapse();
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [close, isDrawer, sessionId, state?.isOpen, triggerRef]);
+  }, [handleCollapse, isDrawer, state?.isOpen]);
 
   useEffect(() => {
     if (!isResizing) return;
@@ -231,6 +238,16 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
 
   if (!state?.isOpen) return null;
   const active = state.views.find((view) => view.viewId === state.activeViewId) ?? state.views.at(-1);
+  const handleClosePreview = (): void => {
+    if (!active) {
+      return;
+    }
+    closeView(sessionId, active.viewId, keepOpenWhenEmpty);
+    if (state.views.length === 1) {
+      const target = keepOpenWhenEmpty ? collapseRef : triggerRef;
+      target?.current?.focus();
+    }
+  };
 
   return (
     <aside
@@ -265,22 +282,22 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
           )}
         </div>
         {active?.kind === 'workspace' && onOpenLegacyWorkspace && (
-          <button type="button" aria-label="在独立窗口打开" onClick={onOpenLegacyWorkspace} className="rounded p-1 hover:bg-gray-100">
+          <button type="button" aria-label="在独立窗口打开" title="在独立窗口打开" onClick={onOpenLegacyWorkspace} className={toolbarButton}>
             <ExternalLink className="h-4 w-4" />
           </button>
         )}
         {active && (
-          <button type="button" aria-label="刷新当前视图" onClick={() => setReloadToken((value) => value + 1)} className="rounded p-1 hover:bg-gray-100">
+          <button type="button" aria-label="刷新当前视图" title="刷新当前视图" onClick={() => setReloadToken((value) => value + 1)} className={toolbarButton}>
             <RefreshCw className="h-4 w-4" />
           </button>
         )}
         {active && (
-          <button type="button" aria-label="关闭当前视图" onClick={() => closeView(sessionId, active.viewId)} className="rounded p-1 hover:bg-gray-100">
-            <X className="h-4 w-4" />
+          <button type="button" aria-label="关闭当前预览" title="关闭当前预览" onClick={handleClosePreview} className={toolbarButton}>
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         )}
-        <button type="button" aria-label="关闭工作台" onClick={() => { close(sessionId); triggerRef?.current?.focus(); }} className="rounded p-1 hover:bg-gray-100">
-          <X className="h-4 w-4" />
+        <button ref={collapseRef} type="button" aria-label="收起右侧工作台" title="收起右侧工作台" onClick={handleCollapse} className={toolbarButton}>
+          <PanelRightClose aria-hidden="true" className="h-4 w-4" />
         </button>
       </div>
       {state.views.length > 1 && (
