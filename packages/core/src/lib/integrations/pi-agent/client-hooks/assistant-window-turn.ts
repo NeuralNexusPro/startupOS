@@ -33,6 +33,7 @@ export class AssistantTurn {
   private finalized = false;
   private done = false;
   private closed = false;
+  private settled = false;
   private query?: Promise<boolean>;
 
   constructor(private readonly channel: SessionChannel, private readonly onEnd: () => void) {
@@ -199,6 +200,7 @@ export class AssistantTurn {
     const last = messages[messages.length - 1];
     const stopped = next.state === 'stopped';
     const question = next.state === 'completed' || next.state === 'waiting_user';
+    this.settled = true;
     this.dispose();
     this.channel.update({
       execution: next, error, answering: false,
@@ -258,7 +260,9 @@ export class AssistantTurn {
   private async control(op: 'stop' | 'status'): Promise<boolean> {
     const execution = this.channel.read().execution;
     const response = await requestAssistantWindow({ ...command(this.channel.owner), op, target: this.target });
-    if (this.closed) return false;
+    // The host emits settled before returning stop. This turn can already be
+    // detached or replaced, so consult only its own verified saved receipt.
+    if (this.closed) return this.settled;
     if (response.success === false) {
       if (op === 'stop') return this.verify(response.error);
       if (execution === this.channel.read().execution) {
