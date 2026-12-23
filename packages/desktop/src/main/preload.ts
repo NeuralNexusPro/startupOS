@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-import type { IpcResponse } from '@originos/core/lib/integrations/electron';
+import type { AssistantWindowBridge, IpcResponse } from '@originos/core/lib/integrations/electron';
 import type {
   ProjectTaskSubscriptionEvent,
   ProjectTaskSubscriptionTermination,
@@ -64,8 +64,24 @@ function ensureProjectTaskEventListener(): void {
   };
 }
 
+function subscribeAssistant(
+  channel: typeof IPC_CHANNELS.AGENT_EVENT | typeof IPC_CHANNELS.AGENT_TASK_EVENT,
+  listener: (payload: unknown) => void,
+): () => void {
+  const wrapped = (_event: Electron.IpcRendererEvent, value: unknown) => {
+    if (value && typeof value === 'object' && 'windowId' in value) listener(value);
+  };
+  ipcRenderer.on(channel, wrapped);
+  return () => ipcRenderer.removeListener(channel, wrapped);
+}
+
 const electronApi = {
   isElectron: true,
+  assistantWindow: {
+    invoke: request => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_WINDOW, sanitizeIpcArg(request)),
+    onEvent: listener => subscribeAssistant(IPC_CHANNELS.AGENT_EVENT, listener),
+    onTask: listener => subscribeAssistant(IPC_CHANNELS.AGENT_TASK_EVENT, listener),
+  } satisfies AssistantWindowBridge,
   ipcRenderer: {
     send(channel: string, payload?: unknown) {
       if (payload === undefined) {
