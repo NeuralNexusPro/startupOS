@@ -1,3 +1,4 @@
+import { isElectron } from '../../electron/env';
 import { requestAssistantWindow, watchAssistantWindowTask } from '../../electron/services/assistant-window';
 import type { AgentTaskRuntimeSnapshotV1, ControlAgentTaskRequestV1 } from '../task-runtime/types';
 import {
@@ -21,7 +22,16 @@ function acceptsSnapshot(previous: AgentTaskRuntimeSnapshotV1 | null, snapshot: 
   return next.updatedAt !== old.updatedAt || next.status !== old.status;
 }
 
+// Web windows in this renderer share the browser's per-origin connection pool.
+// Reserve at most one long-lived task connection. Other active tasks take
+// short snapshots until that slot becomes available. Chat owns its own SSE.
+const WEB_TASK_POLL_MS = 1_000;
+let webWatchInUse = false;
+
 export class AssistantTaskSubscription {
+  private readonly web = !isElectron();
+  private timer?: ReturnType<typeof setTimeout>;
+  private refreshing?: Promise<boolean>;
   private watchController?: AbortController;
   private disposed = false;
   private planningId?: string;
@@ -43,8 +53,73 @@ export class AssistantTaskSubscription {
     }
   }
 
+  // Web starts watching before a mutation. Its first frame can already contain
+  // the *next* revision even when the mutation receipt reached us first.
+  private receiveSnapshot(previous: AgentTaskRuntimeSnapshotV1 | null, snapshot: AgentTaskRuntimeSnapshotV1): void {
+    const current = this.channel.read().task;
+    if (current === previous) {
+      this.receive(snapshot);
+      if (this.channel.read().taskError) this.channel.update({ taskError: null });
+      return;
+    }
+    if (!this.web || !current) return;
+    const next = snapshot.execution;
+    const old = current.execution;
+    if (next.bridgeEpoch > old.bridgeEpoch || next.expectedRevision > old.expectedRevision ||
+      next.updatedAt > old.updatedAt) this.receive(snapshot);
+  }
+
   async watch(): Promise<void> {
     if (this.disposed || this.watchController) return;
+    if (!this.web) return this.openWatch();
+    if (this.channel.read().taskLoading) await this.refresh();
+  }
+
+  private releaseWatch(): void {
+    const controller = this.watchController;
+    if (!controller) return;
+    this.watchController = undefined;
+    controller.abort();
+    if (this.web) webWatchInUse = false;
+  }
+
+  private scheduleSnapshot(): void {
+    if (this.timer || this.disposed) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.refresh();
+    }, WEB_TASK_POLL_MS);
+  }
+
+  /** Also called for a user reply that can restart an otherwise dormant task. */
+  followWebTask(): void {
+    if (!this.web || this.disposed) return;
+    const { task, taskPending, taskError, execution } = this.channel.read();
+    const status = task?.execution.status;
+    const active = status === 'planning' || status === 'running' ||
+      taskPending === 'create' || taskPending === 'resume' || taskPending === 'retry' ||
+      (execution?.kind === 'task' && !execution.saved &&
+        (this.channel.hasTurn() || execution.state === 'scheduled' || execution.state === 'running'));
+    const uncertain = taskError && ['DISCONNECTED', 'INVALID_RESPONSE', 'STOP_TIMEOUT'].includes(taskError.code);
+    if (!active) {
+      this.releaseWatch();
+      if (!uncertain) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        return;
+      }
+    }
+    if (this.watchController || this.timer) return;
+    if (uncertain || webWatchInUse) this.scheduleSnapshot();
+    else void this.openWatch();
+  }
+
+  finishWebReply(): void {
+    if (this.web && !this.disposed) void this.refresh();
+  }
+
+  private async openWatch(): Promise<void> {
+    if (this.web) webWatchInUse = true;
     const controller = new AbortController();
     this.watchController = controller;
     const { id, owner } = this.channel;
@@ -59,47 +134,53 @@ export class AssistantTaskSubscription {
       onEvent: event => {
         if (controller.signal.aborted) return;
         if (early) early.push(event.snapshot);
-        else this.receive(event.snapshot);
+        else {
+          this.receive(event.snapshot);
+          this.followWebTask();
+        }
       },
       onDisconnect: ({ error }) => {
         if (controller.signal.aborted) return;
-        controller.abort();
-        this.watchController = undefined;
+        this.releaseWatch();
         this.channel.update({ taskError: error, taskLoading: false });
+        // Check immediately but delay reopening, even on repeated clean EOFs.
+        if (this.web) this.scheduleSnapshot();
         void this.refresh();
       },
     });
     if (controller.signal.aborted) return;
     if (response.success === false) {
-      controller.abort();
-      this.watchController = undefined;
+      this.releaseWatch();
       this.channel.update({ taskLoading: false, taskError: response.error });
+      if (this.web) this.scheduleSnapshot();
       return;
     }
-    if (this.channel.read().task === previous) {
-      this.receive(response.data);
-      if (this.channel.read().taskError) this.channel.update({ taskError: null });
-    }
+    this.receiveSnapshot(previous, response.data);
     const pending = early;
     early = undefined;
     for (const snapshot of pending) this.receive(snapshot);
     if (this.channel.read().taskLoading) this.channel.update({ taskLoading: false });
+    this.followWebTask();
   }
 
-  async refresh(): Promise<boolean> {
+  refresh(): Promise<boolean> {
+    if (!this.web) return this.readSnapshot();
+    return this.refreshing ??= this.readSnapshot().finally(() => {
+      this.refreshing = undefined;
+      this.followWebTask();
+    });
+  }
+
+  private async readSnapshot(): Promise<boolean> {
     if (this.disposed) return false;
     const previous = this.channel.read().task;
     const result = await requestAssistantWindow({
       ...command(this.channel.owner), op: 'task-get', sessionId: this.channel.id,
     });
     if (this.disposed) return false;
-    if (this.channel.read().task === previous) {
-      if (result.success === false) this.channel.update({ taskError: result.error });
-      else {
-        this.receive(result.data);
-        if (this.channel.read().taskError) this.channel.update({ taskError: null });
-      }
-    }
+    if (result.success) this.receiveSnapshot(previous, result.data);
+    else if (result.success === false && this.channel.read().task === previous) this.channel.update({ taskError: result.error });
+    if (this.web && this.channel.read().taskLoading) this.channel.update({ taskLoading: false });
     return result.success;
   }
 
@@ -109,6 +190,7 @@ export class AssistantTaskSubscription {
     const operation = ++this.operation;
     this.planningId = draft.requestId;
     this.channel.update({ taskPending: 'create', taskError: null });
+    this.followWebTask();
     const result = await requestAssistantWindow({
       ...command(this.channel.owner), op: 'task-create', sessionId: this.channel.id,
       requestId: draft.requestId, title: draft.title?.trim(), objective: draft.objective.trim(),
@@ -126,32 +208,41 @@ export class AssistantTaskSubscription {
       this.channel.update({ taskPending: null });
     } else this.channel.update({ taskPending: null, taskError: result.success === false ? result.error : null });
     this.planningId = undefined;
+    this.followWebTask();
     return result.success && this.channel.read().task?.execution.status !== 'failed';
   }
 
   async control(action: ControlAgentTaskRequestV1['action']): Promise<boolean> {
     const { task, taskPending, execution } = this.channel.read();
-    const interruptPlan = taskPending === 'create' && task?.execution.status === 'planning' &&
+    const interruptPlan = (taskPending === 'create' || (this.web && taskPending === 'retry')) &&
+      task?.execution.status === 'planning' &&
       (action === 'stop' || action === 'cancel');
     if (!task || task.execution.status === 'idle' || (taskPending && !interruptPlan) || this.channel.hasTurn()) return false;
     if (execution && !execution.saved && execution.kind === 'chat') return false;
-    this.operation++;
-    this.planningId = undefined;
+    const operation = ++this.operation;
     const { taskId, expectedRevision, expectedCursor, bridgeEpoch } = task.execution;
+    const base = command(this.channel.owner);
+    // Retrying a failed draft starts a new plan with the control request ID.
+    this.planningId = this.web && action === 'retry' && !task.projection ? base.requestId : undefined;
     this.channel.update({ taskPending: action, taskError: null });
+    this.followWebTask();
     const result = await requestAssistantWindow({
-      ...command(this.channel.owner), op: 'task-control', sessionId: this.channel.id, action,
+      ...base, op: 'task-control', sessionId: this.channel.id, action,
       taskId, expectedRevision, expectedCursor, bridgeEpoch,
     });
-    if (this.disposed) return false;
+    if (this.disposed || operation !== this.operation) return false;
     if (result.success) this.receive(result.data);
     this.channel.update({ taskPending: null, taskError: result.success === false ? result.error : null });
     if (result.success === false) await this.refresh();
+    if (this.disposed || operation !== this.operation) return false;
+    this.planningId = undefined;
+    this.followWebTask();
     return result.success;
   }
 
   dispose(): void {
     this.disposed = true;
-    this.watchController?.abort();
+    clearTimeout(this.timer);
+    this.releaseWatch();
   }
 }

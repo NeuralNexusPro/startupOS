@@ -252,7 +252,7 @@ describe('OS.26 assistant window', () => {
     expect(summary('B').phase).toBe('accepted');
   });
 
-  it('T04 gates the entire switch, commits only the latest restore and releases a stale bind', async () => {
+  it('T04 gates the entire switch, releases both superseded reservations and commits only the latest restore', async () => {
     const { manager, requests, pause, batch, contents } = fixture();
     await manager.select('A');
     await manager.send('A', '你好');
@@ -273,7 +273,7 @@ describe('OS.26 assistant window', () => {
     expect(contents()).toEqual(['你好', '仍在执行']);
     expect(manager.state.selectedId).toBe('D');
     expect(requests('select').map(r => r.selectionSeq)).toEqual([1, 4]);
-    expect(requests('release').map(r => r.sessionId)).toEqual(['C']);
+    expect(requests('release').map(r => r.sessionId)).toEqual(['C', 'B']);
     expect(requests('send')).toHaveLength(1);
     expect(requests('stop')).toHaveLength(0);
   });
@@ -293,7 +293,112 @@ describe('OS.26 assistant window', () => {
     expect(manager.state.selectionError?.message).not.toContain('secret');
     expect(contents()).toEqual(['你好', '新内容']);
     expect(session('B')).toBeUndefined();
+    expect(requests('release').map(r => r.sessionId)).toEqual(op === 'restore' ? [] : ['B']);
     expect(requests('stop')).toHaveLength(0);
+  });
+
+  it('T04 serializes release of a superseded create before restoring the same ID', async () => {
+    const { manager, calls, pause, requests } = fixture();
+    const create = pause('create');
+    const first = manager.create('B', options);
+    const req = await create.started;
+    const release = pause('release');
+    const next = manager.select('B');
+    create.resolve(response(req, history('B')));
+    const retiring = await release.started;
+    expect(requests('restore')).toHaveLength(0);
+    release.resolve(response(retiring, { sessionId: 'B', released: true }));
+    expect(await first).toBe(false);
+    expect(await next).toBe(true);
+    expect(calls.map(r => r.op)).toEqual(['issue', 'create', 'release', 'restore', 'bind', 'select', 'task-watch']);
+  });
+
+  it('T04 defers abandoned reservations while frozen and retries a failed release without rebinding', async () => {
+    const { manager, pause, hooks, requests } = fixture();
+    const gate = pause('restore');
+    const switching = manager.select('B');
+    const req = await gate.started;
+    hooks.set('preflight', r => response(r, { closeId: 'c', revision: 1, executions: [] }));
+    expect(await manager.preflightClose()).not.toBeNull();
+    gate.resolve(response(req, history('B')));
+    expect(await switching).toBe(false);
+    expect(requests('release')).toHaveLength(0);
+    hooks.set('release', () => assistantWindowFailure('RELEASE_FAILED'));
+    expect(await manager.cancelClose()).toBe(true);
+    expect(requests('release')).toHaveLength(1);
+    hooks.delete('release');
+    await manager.collectIdle();
+    await manager.collectIdle();
+    expect(requests('release').map(r => r.sessionId)).toEqual(['B', 'B']);
+    expect(requests('bind')).toHaveLength(0);
+    expect(requests('stop')).toHaveLength(0);
+  });
+
+  it('T04 never releases or stops a busy session identified by a superseded binding', async () => {
+    const { manager, pause, requests } = fixture();
+    const gate = pause('bind');
+    const switching = manager.select('B');
+    const req = await gate.started;
+    await manager.select('A');
+    gate.resolve(response(req, { sessionId: 'B', execution: running({
+      sessionId: 'B', requestId: 'turn', streamId: 'stream',
+    }) }));
+    expect(await switching).toBe(false);
+    await manager.collectIdle();
+    expect(requests('release')).toHaveLength(0);
+    expect(requests('stop')).toHaveLength(0);
+  });
+
+  it('T04 reselects A when B committed on the host but C failed before the B receipt', async () => {
+    const { manager, hooks, pause, requests, session } = fixture();
+    await manager.select('B');
+    await manager.select('A');
+    const content = session();
+    const gate = pause('select');
+    const b = manager.select('B');
+    const req = await gate.started;
+    let host = 'B';
+    hooks.set('restore', () => assistantWindowFailure('NOT_FOUND'));
+    hooks.set('select', r => {
+      if (r.op !== 'select') throw new Error();
+      host = r.sessionId;
+      return response(r, { sessionId: host, selectionSeq: r.selectionSeq, execution: null });
+    });
+    hooks.set('send', r => r.op === 'send' && host === r.sessionId
+      ? response(r, running(r, 'accepted')) : assistantWindowFailure('STALE_SELECTION'));
+    expect(await manager.select('C')).toBe(false);
+    expect(host).toBe('A');
+    expect(manager.state.selectionError?.code).toBe('NOT_FOUND');
+    gate.resolve(response(req, { sessionId: 'B', selectionSeq: 3, execution: null }));
+    expect(await b).toBe(false);
+    expect(session()).toBe(content);
+    expect(await manager.send('A', '继续')).toBe(true);
+    expect(requests('select').map(r => [r.sessionId, r.selectionSeq])).toEqual([['B', 1], ['A', 2], ['B', 3], ['A', 5]]);
+    expect(requests('restore').map(r => r.sessionId)).toEqual(['B', 'A', 'C']);
+    expect(requests('send')).toHaveLength(1);
+    expect(requests('release')).toHaveLength(0);
+  });
+
+  it('T04 never lets a late foreground repair overwrite a newer selection', async () => {
+    const { manager, hooks, pause, requests } = fixture();
+    await manager.select('B');
+    await manager.select('A');
+    const gate = pause('select');
+    const b = manager.select('B');
+    const req = await gate.started;
+    const repair = pause('select');
+    hooks.set('restore', () => assistantWindowFailure('NOT_FOUND'));
+    const c = manager.select('C');
+    const retry = await repair.started;
+    expect(await manager.send('A', 'blocked')).toBe(false);
+    expect(await manager.create('D', options)).toBe(true);
+    repair.resolve(response(retry, { sessionId: 'A', selectionSeq: 5, execution: null }));
+    gate.resolve(response(req, { sessionId: 'B', selectionSeq: 3, execution: null }));
+    expect(await c).toBe(false);
+    expect(await b).toBe(false);
+    expect(manager.state).toMatchObject({ selectedId: 'D', switchingId: null, selectionError: null, selectionSeq: 6 });
+    expect(await manager.send('D', '继续')).toBe(true);
+    expect(requests('send')).toHaveLength(1);
   });
 
   it('T04 forbids empty reuse and deletion before acceptance and while unsaved, deletes idle without selecting', async () => {
@@ -327,6 +432,28 @@ describe('OS.26 assistant window', () => {
     expect(requests('restore')).toHaveLength(0);
   });
 
+  it('T05 reports stop success when the host settles before its IPC receipt while B keeps running', async () => {
+    const { manager, hooks, batch, session, requests, streams } = fixture();
+    await manager.select('A');
+    await manager.send('A', 'first');
+    await manager.select('B');
+    await manager.send('B', 'second');
+    await manager.select('A');
+    hooks.set('stop', req => {
+      if (req.op !== 'stop') throw new Error();
+      const stopped = saved(req.target, 'stopped');
+      batch(req.target, delta('部分回复'), { type: 'settled', data: stopped });
+      return response(req, stopped);
+    });
+    expect(await manager.stop('A')).toBe(true);
+    expect(session().execution).toMatchObject({ state: 'stopped', saved: true });
+    expect(session().messages[1]).toMatchObject({ stopped: true, content: '部分回复' });
+    expect(session('B').execution).toMatchObject({ state: 'accepted', saved: false });
+    expect(requests('stop')).toHaveLength(1);
+    expect(requests('status')).toHaveLength(0);
+    expect(streams.size).toBe(1);
+  });
+
   it('T05 suppresses old callbacks, nested batches, render timers and a late stop receipt', async () => {
     vi.useFakeTimers();
     const { manager, requests, pause, batch, streams, contents, summary, session } = fixture();
@@ -350,7 +477,7 @@ describe('OS.26 assistant window', () => {
     staleCallback(batch(first, delta('旧消息'), { type: 'settled', data: saved(first) }));
     batch(next, { ...delta('跨会话'), sessionId: 'B' }, { ...delta('跨轮'), streamId: first.streamId }, delta('新'));
     gate.resolve(response(req, saved(first, 'stopped')));
-    await stopping;
+    expect(await stopping).toBe(true);
     vi.advanceTimersByTime(100);
     expect(await manager.stop('A', first)).toBe(false);
     expect(contents()).toEqual(['第一次', '等待计时器提交的部分回复', '第二次', '新']);
@@ -581,6 +708,7 @@ describe('OS.26 assistant window', () => {
     expect(manager.state.selectionError?.code).toBe('CORRUPT_SESSION');
     expect(session('B')).toBeUndefined();
     expect(requests('bind').map(r => r.sessionId)).toEqual(['A']);
+    expect(requests('release').map(r => r.sessionId)).toEqual(['B']);
   });
 
   it('T04 discards late select and list responses without losing new bindings or reviving deleted history', async () => {
@@ -700,6 +828,7 @@ describe('OS.26 assistant window', () => {
           sessionId: req.sessionId, execution: null, selectionSeq: req.selectionSeq,
         }));
         case 'status': return Response.json(response(req, saved(req.target, 'stopped')));
+        case 'task-get': return Response.json(response(req, task(req.sessionId)));
         case 'task-watch':
         case 'send': {
           const key = req.op + req.sessionId;
@@ -732,7 +861,7 @@ describe('OS.26 assistant window', () => {
     expect(calls.filter(req => req.op === 'send')).toHaveLength(2);
     expect(cancelled).toEqual([]);
     manager.dispose();
-    expect(cancelled.sort()).toEqual(['sendB', 'task-watchA', 'task-watchB']);
+    expect(cancelled).toEqual(['sendB']);
   });
 
   it('T05 validates the watch receipt before applying buffered task events and guards a late task-get', async () => {
