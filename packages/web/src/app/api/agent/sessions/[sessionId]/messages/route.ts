@@ -8,11 +8,12 @@ import { ChatImageError, hasChatMessage, type ChatImageReference } from '@origin
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { legacyConflict, legacyRoute, legacyFailure } from '../../legacy';
 import {
   agentSessionService,
   createPresentationToolReceipt,
 } from '@originos/core/lib/features/agent';
-import { agentManager } from '@originos/core/lib/features/agent/server';
+import { agentManager, assistantWindowService } from '@originos/core/lib/features/agent/server';
 import { sanitizeAgentDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import { getVisibleStreamDelta, reconcileFinalStreamContent } from '@originos/core/lib/integrations/pi-agent/stream-dedupe';
 import { normalizeAgentTokenUsage, summarizeSessionTokenUsage } from '@originos/core/lib/integrations/pi-agent/token-usage';
@@ -82,10 +83,13 @@ async function persistPresentationReceipts(
 
 export async function POST(
   _request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+  { params }: { params: { sessionId: string } | Promise<{ sessionId: string }> },
+): Promise<Response> {
+  let release: (() => void) | null = null;
   try {
-    const { sessionId } = await params;
+    const { sessionId } = 'sessionId' in params ? params : await params;
+    release = assistantWindowService.acquireLegacy(sessionId);
+    if (!release) { return legacyConflict(); }
     const body = await _request.json();
     const projectId = body.projectId;
 
@@ -178,7 +182,8 @@ export async function POST(
 
     if (wantsStreaming) {
       // Return SSE stream
-      const stream = createEventStream(agent, body.content, userMessage, sessionId, projectId, images);
+      const stream = createEventStream(agent, body.content, userMessage, sessionId, projectId, release, images);
+      release = null; // The live stream now owns the lease through prompt and persistence.
 
       return new Response(stream, {
         headers: {
@@ -244,7 +249,6 @@ export async function POST(
           case 'agent_error':
             hasError = true;
             errorMessage = (event as any).error?.message || 'Unknown error';
-            console.error('[Messages API] Agent error:', (event as any).error);
             break;
         }
       });
@@ -253,7 +257,6 @@ export async function POST(
       try {
         await agent.prompt(body.content, images);
       } catch (promptError) {
-        console.error('[Messages API] Prompt error:', promptError);
         hasError = true;
         errorMessage = promptError instanceof Error ? promptError.message : 'Failed to call LLM';
       }
@@ -270,9 +273,7 @@ export async function POST(
           if (lastMessage && lastMessage.role === 'assistant' && lastMessage.content) {
             assistantContent = extractTextContent(lastMessage.content);
           }
-        } catch (stateErr) {
-          console.error('[Messages API] Error getting session state:', stateErr);
-        }
+        } catch { /* Fall back to the error response below. */ }
       }
 
       // If still no content and error, provide helpful message
@@ -316,8 +317,6 @@ export async function POST(
         { status: 201 },
       );
     } catch (llmError) {
-      console.error('LLM processing error:', llmError);
-
       return NextResponse.json<ApiResponse<{ userMessage: AgentMessage }>>(
         {
           success: true,
@@ -332,20 +331,44 @@ export async function POST(
       );
     }
   } catch (error) {
-    console.error('Error processing message:', error);
-
+    if (!(error instanceof ChatImageError)) { return legacyFailure(); }
     return NextResponse.json<ApiResponse<unknown>>(
       {
         success: false,
         error: {
-          code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
+          code: error.code,
+          message: error.message,
         },
         timestamp: new Date().toISOString(),
       },
-      { status: error instanceof ChatImageError ? 422 : 500 },
+      { status: 422 },
     );
+  } finally {
+    release?.();
   }
+}
+
+// A reader cancellation does not finish a legacy prompt. Keep the lease until
+// the actual work settles, even when there is no longer a response to write.
+function legacyStream(
+  release: () => void,
+  run: (send: (msg: StreamMessage) => void) => Promise<void>,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async start(controller): Promise<void> {
+      try {
+        await run((msg) => {
+          if (controller.desiredSize !== null) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(msg)}\n\n`));
+          }
+        });
+      } finally {
+        release();
+        if (controller.desiredSize !== null) { controller.close(); }
+      }
+    },
+  });
 }
 
 /**
@@ -361,16 +384,17 @@ function createEventStream(
   userMessage: AgentMessage,
   sessionId: string,
   projectId: string | undefined,
+  release: () => void,
   images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
   // Runtime mode: direct RuntimeEvent interception
   const bridgeProcess = (agent as any).__bridgeProcess;
   if (bridgeProcess && bridgeProcess.getStatus() === 'running') {
-    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId, projectId, images);
+    return createRuntimeEventStream(bridgeProcess, userContent, userMessage, sessionId, projectId, release, images);
   }
 
   // In-process mode: original AgentEvent subscription
-  return createInProcessEventStream(agent, userContent, userMessage, sessionId, projectId, images);
+  return createInProcessEventStream(agent, userContent, userMessage, sessionId, projectId, release, images);
 }
 
 /**
@@ -383,9 +407,9 @@ function createRuntimeEventStream(
   userMessage: AgentMessage,
   sessionId: string,
   projectId: string | undefined,
+  release: () => void,
   images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
   let latestCompleteMessage: string | null = null;
   let assistantMessageSent = false;
   let lastAssistantMessageContent = '';
@@ -393,11 +417,9 @@ function createRuntimeEventStream(
   let sentTextAccumulator = '';
   const presentationReceipts = new Map<string, PersistedMessageInput>();
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const send = (msg: StreamMessage) =>
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(msg)}\n\n`));
-
+  return legacyStream(
+    release,
+    async (send) => {
       send({ type: 'user_message', data: userMessage });
 
       const queue: StreamMessage[] = [];
@@ -523,8 +545,8 @@ function createRuntimeEventStream(
         }
       };
 
-      // 覆盖进程级 eventHandler 为 SSE 专用拦截器
-      (process as any)['eventHandler'] = eventInterceptor;
+      const previous = Reflect.get(process, 'eventHandler');
+      Reflect.set(process, 'eventHandler', eventInterceptor);
 
       let promptSent = false;
 
@@ -545,26 +567,27 @@ function createRuntimeEventStream(
             send(queue.shift()!);
           }
           send({ type: 'done', data: null });
-          controller.close();
         })();
 
-        const promptPromise = process.prompt(userContent, images);
-        promptSent = true;
-        await promptPromise.finally(() => persistPresentationReceipts(presentationReceipts, sessionId, projectId));
-
-        completed = true;
-        const cb = waiterRef.current;
-        waiterRef.current = null;
-        if (cb) cb();
-
-        await deliveryPromise;
-      } catch (error) {
-        console.error('[SSE] Error during prompt:', error);
-        send({ type: 'error', data: { message: error instanceof Error ? error.message : 'Unknown error' } });
-        controller.close();
+        try {
+          const promptPromise = process.prompt(userContent, images);
+          promptSent = true;
+          await promptPromise.finally(() => persistPresentationReceipts(presentationReceipts, sessionId, projectId));
+        } catch {
+          enqueueEvent({ type: 'error', data: { message: 'Agent request failed' } });
+        } finally {
+          completed = true;
+          waiterRef.current?.();
+          waiterRef.current = null;
+          await deliveryPromise;
+        }
+      } finally {
+        if (Reflect.get(process, 'eventHandler') === eventInterceptor) {
+          Reflect.set(process, 'eventHandler', previous);
+        }
       }
     },
-  });
+  );
 }
 
 /**
@@ -576,28 +599,23 @@ function createInProcessEventStream(
   userMessage: AgentMessage,
   sessionId: string,
   projectId: string | undefined,
+  release: () => void,
   images?: ChatImageReference[],
 ): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
   let assistantContent = '';
   let assistantMessageSent = false;
   let lastSentDelta = '';
   const assistantUsages: NonNullable<AgentMessage['usage']>[] = [];
   const presentationReceipts = new Map<string, PersistedMessageInput>();
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const send = (msg: StreamMessage) =>
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(msg)}\n\n`));
-
+  return legacyStream(
+    release,
+    async (send) => {
       // Confirm user message received
       send({ type: 'user_message', data: userMessage });
 
       const unsubscribe = agent.subscribe((event: AgentEvent | { type: string; [key: string]: unknown }) => {
         try {
-          if (event.type === 'tool_execution_start') {
-            console.log('[ROUTE DEBUG] tool_execution_start:', JSON.stringify(event, null, 2));
-          }
           switch (event.type) {
             // Silently accumulate thinking (not pushed to client)
             case 'thinking_delta':
@@ -640,11 +658,9 @@ function createInProcessEventStream(
 
             // Tool execution events with full data
             case 'tool_execution_start': {
-              // Serialize full event for debugging
-              const fullEvent = JSON.stringify(event);
               send({
                 type: 'tool_start',
-                data: { toolCallId: event['toolCallId'], toolName: event['toolName'], args: event['args'], _debugRawEvent: JSON.parse(fullEvent) },
+                data: { toolCallId: event['toolCallId'], toolName: event['toolName'], args: event['args'] },
               });
               break;
             }
@@ -712,9 +728,7 @@ function createInProcessEventStream(
               send({ type: 'error', data: { message: (event as any)['error']?.message || 'Unknown error' } });
               break;
           }
-        } catch (err) {
-          console.error('[Stream] Error processing event:', err);
-        }
+        } catch { /* Ignore an unrenderable event. */ }
       });
 
       try {
@@ -738,23 +752,17 @@ function createInProcessEventStream(
         send({ type: 'error', data: { message: error instanceof Error ? error.message : 'Unknown error' } });
       } finally {
         unsubscribe();
-        controller.close();
       }
     },
-  });
+  );
 }
 
 /**
  * GET /api/agent/sessions/{sessionId}/messages
  * List all messages in a session
  */
-export async function GET(
-  _request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+export const GET = legacyRoute(async (_request, sessionId) => {
   try {
-    const { sessionId } = await params;
-
     const session = await agentSessionService.getSession(sessionId);
     if (!session) {
       return NextResponse.json<ApiResponse<unknown>>(
@@ -777,19 +785,7 @@ export async function GET(
         timestamp: new Date().toISOString(),
       },
     );
-  } catch (error) {
-    console.error('Error fetching messages:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: error instanceof ChatImageError ? error.code : 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: error instanceof ChatImageError ? 422 : 500 },
-    );
+  } catch {
+    return legacyFailure();
   }
-}
+});

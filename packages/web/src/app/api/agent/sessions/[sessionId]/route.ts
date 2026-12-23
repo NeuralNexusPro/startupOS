@@ -5,9 +5,9 @@
  * Load a specific agent session
  */
 
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
+
 import { agentSessionService } from '@originos/core/lib/features/agent';
-import type { ApiResponse } from '@originos/core/types';
 import { agentManager } from '@originos/core/lib/features/agent/server';
 import {
   restoreSessionAtBoundary,
@@ -16,19 +16,18 @@ import {
   type RestoreAgentEntryType,
 } from '@originos/core/lib/integrations/pi-agent/session-restore';
 
+import { legacyRoute, legacyFailure } from '../legacy';
+
+import type { ApiResponse } from '@originos/core/types';
+
 const RESTORE_ENTRY_TYPES = new Set<RestoreAgentEntryType>([
   'skill',
   'agent',
   'role-agent',
 ]);
 
-export async function GET(
-  _request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+export const GET = legacyRoute(async (_request, sessionId) => {
   try {
-    const { sessionId } = await params;
-
     // Get projectId from query params if provided
     const { searchParams } = new URL(_request.url);
     const projectId = searchParams.get('projectId') || undefined;
@@ -74,7 +73,6 @@ export async function GET(
       },
     );
   } catch (error) {
-    console.error('Error getting session:', error);
     const restoreError = error instanceof RestoreAgentSessionError
       ? error
       : toRestoreAgentSessionError(error);
@@ -98,18 +96,14 @@ export async function GET(
       { status },
     );
   }
-}
+});
 
 /**
  * API Route: Update Session
  * PUT /api/agent/sessions/{sessionId}
  */
-export async function PUT(
-  _request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+export const PUT = legacyRoute(async (_request, sessionId) => {
   try {
-    const { sessionId } = await params;
     const body = await _request.json();
 
     // Get projectId from query params if provided
@@ -139,33 +133,17 @@ export async function PUT(
         timestamp: new Date().toISOString(),
       },
     );
-  } catch (error) {
-    console.error('Error updating session:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: 500 },
-    );
+  } catch {
+    return legacyFailure();
   }
-}
+});
 
 /**
  * API Route: Delete Session
  * DELETE /api/agent/sessions/{sessionId}
  */
-export async function DELETE(
-  request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+export const DELETE = legacyRoute(async (request, sessionId) => {
   try {
-    const { sessionId } = await params;
     const projectId = request.nextUrl.searchParams.get('projectId') ?? undefined;
 
     const deleted = await agentSessionService.deleteSession(sessionId, projectId);
@@ -191,19 +169,7 @@ export async function DELETE(
         timestamp: new Date().toISOString(),
       },
     );
-  } catch (error) {
-    console.error('Error deleting session:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: 500 },
-    );
+  } catch {
+    return legacyFailure();
   }
-}
+});
