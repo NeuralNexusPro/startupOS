@@ -12,6 +12,7 @@ const sequence = z.number().int().nonnegative().safe();
 const scope = z.object({ projectId: id, entryType: z.literal('agent'), entryId: id }).strict();
 // The host must additionally verify the real IPC sender / HTTP visitor. Never log or persist this.
 const identity = scope.extend({ windowId: id, windowToken: id });
+const detach = z.object({ version, window: identity }).strict();
 const turn = z.object({ sessionId: id, streamId: id, requestId: id }).strict();
 const command = z.object({ version, requestId: id }).strict();
 const owned = command.extend({ window: identity });
@@ -24,7 +25,14 @@ const image = z.object({
 
 export type AssistantWindowScopeV1 = z.infer<typeof scope>;
 export type AssistantWindowIdentityV1 = z.infer<typeof identity>;
+export type AssistantWindowDetachV1 = z.infer<typeof detach>;
 export type AssistantTurnV1 = z.infer<typeof turn>;
+
+/** Web document loss is a separate DELETE notification, never a close command. */
+export function parseAssistantWindowDetach(input: unknown): AssistantWindowDetachV1 | null {
+  const parsed = detach.safeParse(input);
+  return parsed.success ? parsed.data : null;
+}
 
 /** Use on a send, receipt, or preview.executions.map(assistantTurnRef) before stop/status/confirm. */
 export function assistantTurnRef({ sessionId, streamId, requestId }: AssistantTurnV1): AssistantTurnV1 {

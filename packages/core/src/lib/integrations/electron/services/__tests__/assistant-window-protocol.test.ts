@@ -5,6 +5,8 @@ import {
   assistantTurnRef,
   assistantWindowFailure,
   assistantWindowSuccess,
+  detachAssistantWindowDocument,
+  parseAssistantWindowDetach,
   parseAssistantWindowRequest,
   requestAssistantWindow,
   sendAssistantWindowStream,
@@ -37,6 +39,65 @@ const snapshot = {
 const call = { window: owner, requestId: 'rpc' };
 
 afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('Web document detach', () => {
+  const body = { version: 1, window: owner };
+
+  it('T06 accepts only a V1 identity and keeps DELETE separate from commands', () => {
+    expect(parseAssistantWindowDetach(body)).toEqual(body);
+    expect(parseAssistantWindowRequest(body)).toBeNull();
+    expect(parseAssistantWindowRequest({ ...base, op: 'detach' })).toBeNull();
+    for (const invalid of [
+      null, {}, { window: owner }, { ...body, version: 2 }, { ...base, op: 'preflight' },
+      { ...body, sessionId: 'A' }, { ...body, window: scope },
+      { ...body, window: { ...owner, entryType: 'skill' } },
+      { ...body, window: { ...owner, windowToken: ' ' } },
+      { ...body, window: { ...owner, sessionId: 'A' } },
+    ]) {
+      expect(parseAssistantWindowDetach(invalid)).toBeNull();
+    }
+  });
+
+  it('sends only the window identity in a same-origin keepalive DELETE', () => {
+    vi.stubGlobal('window', {});
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(detachAssistantWindowDocument(owner)).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('/api/agent/sessions/window', {
+      method: 'DELETE', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+      keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  });
+
+  it('skips non-browser, malformed and Electron calls without an IPC fallback', () => {
+    const fetchMock = vi.fn();
+    const invoke = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    detachAssistantWindowDocument(owner);
+    vi.stubGlobal('window', {});
+    detachAssistantWindowDocument({ ...owner, windowId: '' });
+    vi.stubGlobal('window', { electron: { ipcRenderer: { invoke }, assistantWindow: { invoke } } });
+    detachAssistantWindowDocument(owner);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('absorbs synchronous and asynchronous transport failures without logging credentials', async () => {
+    vi.stubGlobal('window', {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failure = new Error(owner.windowToken);
+    const fetchMock = vi.fn().mockImplementationOnce(() => { throw failure; }).mockRejectedValueOnce(failure);
+    vi.stubGlobal('fetch', fetchMock);
+    expect(detachAssistantWindowDocument(owner)).toBeUndefined();
+    expect(detachAssistantWindowDocument(owner)).toBeUndefined();
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+});
 
 function transport(kind: 'IPC' | 'HTTP') {
   const handle = vi.fn();
