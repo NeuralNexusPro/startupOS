@@ -5,6 +5,7 @@
  * Provides caching, lifecycle management, and cleanup
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { OriginOSAgent, createOriginOSAgent } from './core/agent';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 import { getAgentToolsForScope } from './tools/index';
@@ -94,6 +95,15 @@ export interface RestoredAgentRuntime {
   historyMessageCount: number;
 }
 
+export interface AssistantRuntimeReservation {
+  initialize<T>(operation: () => Promise<T>): Promise<T>;
+  release(): void;
+}
+
+function runtimeKey(id: string): string {
+  return id.normalize('NFC').toLowerCase();
+}
+
 export interface AgentTaskRuntimeBindingOptions {
   persist(state: AgentTaskRuntimePersistenceV1): void | Promise<void>;
   onState?(snapshot: AgentTaskRuntimeSnapshotV1): void;
@@ -127,6 +137,10 @@ export class AgentManager {
   private agents = new Map<string, AgentEntry>();
   private runtimeRestorePromises = new Map<string, Promise<RestoredAgentRuntime>>();
   private taskRuntimes = new Map<string, AgentTaskRuntimeCoordinator>();
+  // These belong to the process-wide manager, including when Next loads separate route bundles.
+  private readonly reservations = new Map<string, AssistantRuntimeReservation>();
+  private readonly initializing = new AsyncLocalStorage<{ id: string; owner: AssistantRuntimeReservation; active: boolean }>();
+  private readonly pendingInitializations = new Map<string, number>();
   private config: Required<AgentManagerConfig>;
 
   constructor(config?: AgentManagerConfig, private readonly dependencies?: AgentManagerDependencies) {
@@ -142,13 +156,58 @@ export class AgentManager {
     }
   }
 
-  /**
-   * Get or create an agent for a session
-   */
+  /** Claim before any file read. A legacy caller already creating or restoring an agent wins the race. */
+  reserveAssistantRuntime(id: string): AssistantRuntimeReservation | null {
+    const key = runtimeKey(id);
+    if (this.reservations.has(key) || this.pendingInitializations.has(key)
+      || [...this.agents.keys(), ...this.taskRuntimes.keys()].some(other => runtimeKey(other) === key)) return null;
+
+    const reservation: AssistantRuntimeReservation = {
+      initialize: async operation => {
+        if (this.reservations.get(key) !== reservation) throw new Error('WINDOW_CONFLICT');
+        const scope = { id, owner: reservation, active: true };
+        try { return await this.initializing.run(scope, operation); }
+        finally { scope.active = false; } // Detached launcher callbacks cannot reuse this grant.
+      },
+      release: () => {
+        if (this.reservations.get(key) === reservation) this.reservations.delete(key);
+      },
+    };
+    this.reservations.set(key, reservation);
+    return reservation;
+  }
+
+  /** Check before joining a pending restore, writing a named session, or touching a tool context. */
+  async withRuntimeInitialization<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const key = runtimeKey(id);
+    const scope = this.initializing.getStore();
+    const grant = scope?.id === id ? scope : undefined;
+    // Legacy initialization has neither a grant nor a reservation. After pinning,
+    // even the original launcher must never reconfigure the running agent.
+    if (this.agents.get(id)?.assistantWindow || grant?.active === false
+      || grant?.owner !== this.reservations.get(key)) throw new Error('WINDOW_CONFLICT');
+
+    this.pendingInitializations.set(key, (this.pendingInitializations.get(key) ?? 0) + 1);
+    try { return await operation(); }
+    finally {
+      const remaining = this.pendingInitializations.get(key)! - 1;
+      if (remaining) this.pendingInitializations.set(key, remaining);
+      else this.pendingInitializations.delete(key);
+    }
+  }
+
   async getOrCreateAgent(
     sessionId: string,
     projectId: string,
     options?: InProcessAgentOptions
+  ): Promise<OriginOSAgent> {
+    return this.withRuntimeInitialization(sessionId, () => this.createOrRefreshAgent(sessionId, projectId, options));
+  }
+
+  private async createOrRefreshAgent(
+    sessionId: string,
+    projectId: string,
+    options?: InProcessAgentOptions,
   ): Promise<OriginOSAgent> {
     const startAt = Date.now();
     const entry = this.agents.get(sessionId);
@@ -250,6 +309,10 @@ export class AgentManager {
    * 调用完成后，下一条 prompt 会看到完整历史，但不会包含尚未提交的新用户消息。
    */
   async restoreAgentRuntime(session: AgentSession): Promise<RestoredAgentRuntime> {
+    return this.withRuntimeInitialization(session.sessionId, () => this.restoreSharedRuntime(session));
+  }
+
+  private async restoreSharedRuntime(session: AgentSession): Promise<RestoredAgentRuntime> {
     const pendingRestore = this.runtimeRestorePromises.get(session.sessionId);
     if (pendingRestore) {
       return pendingRestore;
@@ -305,6 +368,10 @@ export class AgentManager {
    * 获取已有运行时；进程重启或缓存回收后则先从持久化 Session 恢复。
    */
   async getOrRestoreAgentRuntime(session: AgentSession): Promise<OriginOSAgent> {
+    return this.withRuntimeInitialization(session.sessionId, () => this.acquireRuntime(session));
+  }
+
+  private async acquireRuntime(session: AgentSession): Promise<OriginOSAgent> {
     const pendingRestore = this.runtimeRestorePromises.get(session.sessionId);
     if (pendingRestore) {
       await pendingRestore;
@@ -338,9 +405,10 @@ export class AgentManager {
   }
 
   /** Hold the validated runtime (including its launcher context) through final persistence. */
-  pinAssistantRuntime(sessionId: string, agent: OriginOSAgent): void {
+  pinAssistantRuntime(sessionId: string, agent: OriginOSAgent, owner: AssistantRuntimeReservation): void {
     const entry = this.agents.get(sessionId);
-    if (!entry || entry.agent !== agent || entry.assistantWindow || agent.isBusy()) {
+    if (!owner || this.reservations.get(runtimeKey(sessionId)) !== owner
+      || !entry || entry.agent !== agent || entry.assistantWindow || agent.isBusy()) {
       throw new Error('WINDOW_CONFLICT');
     }
     entry.assistantWindow = true;
@@ -348,6 +416,19 @@ export class AgentManager {
   }
 
   async getOrCreateTaskRuntime(
+    session: AgentSession,
+    options: AgentTaskRuntimeBindingOptions,
+    windowOwner?: AssistantRuntimeReservation,
+  ): Promise<AgentTaskRuntimeCoordinator> {
+    if (windowOwner) {
+      if (this.reservations.get(runtimeKey(session.sessionId)) !== windowOwner
+        || !this.agents.get(session.sessionId)?.assistantWindow) throw new Error('WINDOW_CONFLICT');
+      return this.bindTaskRuntime(session, options);
+    }
+    return this.withRuntimeInitialization(session.sessionId, () => this.bindTaskRuntime(session, options));
+  }
+
+  private async bindTaskRuntime(
     session: AgentSession,
     options: AgentTaskRuntimeBindingOptions,
   ): Promise<AgentTaskRuntimeCoordinator> {

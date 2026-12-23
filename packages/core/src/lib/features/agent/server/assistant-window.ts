@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { AgentSession, SessionListItem } from '../../../../types/agent';
 import { getAgentsDataDir } from '../../../paths';
+import type { AssistantRuntimeReservation } from '../../../integrations/pi-agent/agent-manager';
 import {
   assistantTurnRef, assistantWindowFailure, assistantWindowSuccess, parseAssistantWindowRequest,
   type AssistantWindowDataV1,
@@ -79,7 +80,7 @@ const timeout = 15_000;
 
 class AssistantWindowService {
   private windows = new Map<string, WindowState>();
-  private owners = new Map<string, WindowState>();
+  private owners = new Map<string, { window: WindowState; reservation: AssistantRuntimeReservation }>();
   private legacy = new Map<string, number>();
   private releases = new Map<AssistantWindowSession, Promise<void>>();
 
@@ -225,7 +226,7 @@ class AssistantWindowService {
 
   private bound(window: WindowState, id: string) {
     const session = window.sessions.get(id);
-    requireWindow(session?.bound && !session.releasing && this.owners.get(key(id)) === window, 'OWNERSHIP_MISMATCH');
+    requireWindow(session?.bound && !session.releasing && this.owners.get(key(id))?.window === window, 'OWNERSHIP_MISMATCH');
     requireWindow(agentManager.getAgent(id) === session.agent, 'RESTORE_FAILED');
     return session;
   }
@@ -233,7 +234,7 @@ class AssistantWindowService {
   private checkClose(window: WindowState): void {
     requireWindow(!window.destroyed && !window.pending.size, 'SESSION_BUSY');
     for (const session of window.sessions.values()) {
-      requireWindow(this.owners.get(key(session.id)) === window && agentManager.getAgent(session.id) === session.agent,
+      requireWindow(this.owners.get(key(session.id))?.window === window && agentManager.getAgent(session.id) === session.agent,
         'RESTORE_FAILED');
       requireWindow(session.active || (!session.agent.isBusy() && !session.taskWriteFailed), 'SESSION_BUSY');
     }
@@ -280,9 +281,19 @@ class AssistantWindowService {
 
   private reserve(window: WindowState, id: string) {
     const name = key(id);
-    requireWindow(!this.owners.has(name) && !this.legacy.has(name)
-      && !agentManager.hasAgent(id) && !agentManager.getTaskRuntime(id), 'WINDOW_CONFLICT');
-    this.owners.set(name, window);
+    requireWindow(!this.owners.has(name) && !this.legacy.has(name), 'WINDOW_CONFLICT');
+    const reservation = agentManager.reserveAssistantRuntime(id);
+    requireWindow(reservation, 'WINDOW_CONFLICT');
+    this.owners.set(name, { window, reservation });
+    return reservation;
+  }
+
+  private unreserve(window: WindowState, id: string) {
+    const name = key(id);
+    const owner = this.owners.get(name);
+    if (owner?.window !== window) return;
+    owner.reservation.release();
+    this.owners.delete(name);
   }
 
   private async open(window: WindowState, request: AssistantWindowRequestV1<'create' | 'restore'>, options: AssistantWindowOptions) {
@@ -294,15 +305,17 @@ class AssistantWindowService {
     if (request.op === 'restore' && staged?.pendingDisplay && !staged.releasing) {
       return structuredClone(staged.pendingDisplay);
     }
-    this.reserve(window, id);
+    const reservation = this.reserve(window, id);
     let initialized = false;
     try {
       let stored = await agentSessionService.getSession(id, scope.projectId);
       if (request.op === 'create') {
         requireWindow(!stored, 'REQUEST_CONFLICT');
-        requireWindow(options.launch, 'UNAVAILABLE');
+        const launch = options.launch;
+        requireWindow(launch, 'UNAVAILABLE');
         initialized = true;
-        const result = await options.launch({ sessionId: id, entryType: 'agent', entryId: scope.entryId, isWindowBound: true });
+        const result = await reservation.initialize(() =>
+          launch({ sessionId: id, entryType: 'agent', entryId: scope.entryId, isWindowBound: true }));
         requireWindow(result.success && result.sessionId === id && result.projectId === scope.projectId
           && result.entryType === 'agent' && result.entryId === scope.entryId, 'RESTORE_FAILED');
         stored = await agentSessionService.getSession(id, scope.projectId);
@@ -315,10 +328,11 @@ class AssistantWindowService {
       requireWindow(!projection.workingDirectory || path.resolve(projection.workingDirectory) === directory, 'OWNERSHIP_MISMATCH');
       const trusted = { ...stored, projectContext: { ...stored.projectContext, currentPath: directory, outputDir: undefined } };
       initialized = true;
-      const agent = request.op === 'restore' ? await agentManager.getOrRestoreAgentRuntime(trusted) : agentManager.getAgent(id);
+      const agent = request.op === 'restore'
+        ? await reservation.initialize(() => agentManager.getOrRestoreAgentRuntime(trusted)) : agentManager.getAgent(id);
       requireWindow(agent, 'RESTORE_FAILED');
-      agentManager.pinAssistantRuntime(id, agent);
-      const session = new AssistantWindowSession(window.identity.windowId, scope, id, agent, trusted);
+      agentManager.pinAssistantRuntime(id, agent, reservation);
+      const session = new AssistantWindowSession(window.identity.windowId, scope, id, agent, trusted, reservation);
       if (stored.taskRuntime) await session.initializeTask(trusted);
       requireWindow(!window.destroyed, 'WINDOW_EXPIRED');
       const display = {
@@ -339,7 +353,7 @@ class AssistantWindowService {
       return display;
     } catch (error) {
       if (initialized) agentManager.removeAgent(id);
-      this.owners.delete(key(id));
+      this.unreserve(window, id);
       if (error instanceof RestoreAgentSessionError || error instanceof WindowError) throw error;
       throw new WindowError('RESTORE_FAILED');
     }
@@ -353,7 +367,7 @@ class AssistantWindowService {
     for (let index = 0; index < items.length; index += 16) {
       const batch = await Promise.all(items.slice(index, index + 16).map(async item => {
         if (!segment(item.sessionId) || item.projectId !== scope.projectId) return;
-        const owner = this.owners.get(key(item.sessionId));
+        const owner = this.owners.get(key(item.sessionId))?.window;
         if (owner && owner !== window) return;
         const stored = await agentSessionService.getSession(item.sessionId, scope.projectId, { skipLlmConfigBackfill: true });
         if (!stored) return;
@@ -363,7 +377,7 @@ class AssistantWindowService {
       for (const item of batch) if (item) sessions.push(item);
     }
     requireWindow(!window.destroyed && this.windows.has(window.identity.windowId), 'WINDOW_EXPIRED');
-    const visible = sessions.filter(item => !this.isManaged(item.sessionId) || this.owners.get(key(item.sessionId)) === window);
+    const visible = sessions.filter(item => !this.isManaged(item.sessionId) || this.owners.get(key(item.sessionId))?.window === window);
     return { sessions: visible, count: visible.length };
   }
 
@@ -383,7 +397,7 @@ class AssistantWindowService {
       requireWindow(await agentSessionService.deleteSession(id, window.host.scope.projectId), 'NOT_FOUND');
       return { sessionId: id, deleted: true as const };
     } finally {
-      if (!window.sessions.has(id)) this.owners.delete(key(id));
+      if (!window.sessions.has(id)) this.unreserve(window, id);
       else if (session) session.releasing = false;
     }
   }
@@ -413,7 +427,7 @@ class AssistantWindowService {
     agentManager.removeAgent(session.id);
     window.sessions.delete(session.id);
     if (window.selected === session.id) window.selected = undefined;
-    if (!deleting) this.owners.delete(key(session.id));
+    if (!deleting) this.unreserve(window, session.id);
     for (const dispose of session.watchers) dispose();
   }
 
@@ -483,7 +497,7 @@ class AssistantWindowService {
               session.active?.dispose();
               if (agentManager.getAgent(session.id) === session.agent) agentManager.removeAgent(session.id);
               w.sessions.delete(session.id);
-              this.owners.delete(key(session.id));
+              this.unreserve(w, session.id);
             }
           }
           this.windows.delete(w.identity.windowId);
