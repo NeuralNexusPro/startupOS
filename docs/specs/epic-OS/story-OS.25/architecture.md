@@ -5,3 +5,5 @@ Web 的 os/agent-dialog 组件依赖现有 Web store、服务和 core 公共门�
 ## OS.25-T2 对话窗配置
 
 Web 组件复用 getAgentContent 公共适配器读取原始 Agent.md，不解析拼装后的提示词。按 Agent 隔离配置，异步返回只对对应窗口生效。仅支持顶层模式和目标小节第一段。配置不覆盖工具校验或持久化边界。
+
+OS.25-T3 复用 AppWindowManager 和会话工作台的开关，常驻面板允许零视图。展示链接源于有效工具结果，沿用会话与导航校验。各 Agent 通过既有配置机制决定是否常驻。

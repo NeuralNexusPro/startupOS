@@ -54,3 +54,25 @@
 - `pnpm lint` 0 错误、3627 条警告。`pnpm lint:boundaries` 扫描 1088 个生产文件，零诊断。架构检查器自测、Core exports 白名单检查与 `openspec validate configure-agent-dialog-presentation --strict` 通过。
 
 隔离环境未启动原生 Electron 窗口或调用真实模型，无法覆盖打包后的 IPC 连接、原生拖动和真实工具事件。实机复核时可在测试 Agent 中依次配置三种模式，关闭并重开窗口，确认问候只出现首段，再生成模型结果并切换历史，核对入口与视图恢复。
+
+## OS.25-T3 文件窗口与预览
+
+| 用例 | 操作与预期 |
+|---|---|
+| AC10 | 覆盖 auto、always、off 和配置失败，检查独立窗口类型、当前对象及尺寸。分栏有模型时打开文件，不改变预览。 |
+| AC11 | 打开常驻工作台并收起重开，验证空状态没有目录、默认网页和新视图。在 400 px 抽屉下验证退出。 |
+| AC12 | 注入合法、跨会话和不允许的地址，确认只有受信任的工具结果能展示。验证实际模型网址参数、收起重开、历史恢复及本地配置完整性。 |
+
+复用上述回归命令与模拟 Web、Electron 适配器检查，另运行本提案严格校验。桌面实机复核步骤为重开指定 Agent，点工作台、触发模型预览、打开工作区，检查独立窗口和预览保留。
+
+### OS.25-T3 验证记录
+
+2026-12-23 在集成提交 258c8e54 复验 AC1 至 AC12。旧宿主上，常驻入口第一次打开时误添加一个 workspace 视图。独立测试提交 914aa1f4 新增 6 项用例，在旧版单文件执行有 5 项预期失败、22 项通过。界面提交 11812875 合入后，原范围 178 项通过。两项集成后配置用例 27 项全部通过。
+
+- `pnpm --filter @originos/web test src/components/os/agent-dialog src/components/workbench src/components/ui/__tests__/chat- src/components/os/workspace/__tests__/WorkspaceWindow.initial-file.test.tsx src/components/os/workspace/__tests__/DirectoryTree.test.ts src/services/__tests__/AppWindowManager.test.ts src/store/__tests__/appWindowStore.test.ts` 21 个文件 184 项通过。
+- `pnpm --filter @originos/core exec vitest run session-restore.test.ts session-index.test.ts session-presentation.test.ts use-workspace.test.ts workspace-paths.test.ts` 5 个文件 73 项通过。
+- 在隔离 Chromium 中使用真实对话窗、AppWindowManager、窗口状态和工作台。只读调用 Agent 内容路由，核对本机 engine-3d 新增的 workbench 行，首段欢迎语及其余正文未变。分别走 Web 和模拟 Electron IPC 的读取及窗口创建路径。1350 px 与 960 px 下，文件窗口为 1200 × 800，重复打开复用已有窗口。400 × 300 可收起、重开和按 Esc 退出，无目录或默认页面请求。
+- 用临时目录中的本机查看器副本、实际沙箱路由和合成 GLB 模型验证工具结果。拒绝跨会话及未授权路径，合法结果按工具提供的链接加载，查看器显示预览并生成正确的 GLB 与 STEP 链接。点击左栏打开工作区后模型未重载，右栏收起再展开可以再次预览。
+- `pnpm --filter @originos/web test` 727 项通过，4 项失败与 T2 的 Skill 历史用例逐项一致。Web 类型检查仍为同两处既有错误。lint 无错误，3627 条警告。1088 个生产文件架构扫描零诊断。检查器自测、Core exports 白名单与 `openspec validate separate-agent-workspace-and-workbench --strict` 通过。
+
+自动化使用模拟会话事件和原生窗口调用，未运行打包 Electron 和真实建模任务。上述实机步骤用于核对操作系统焦点、窗口位置以及实际建模产物。

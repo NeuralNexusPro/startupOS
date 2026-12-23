@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
-import { ExternalLink, FolderOpen, Loader2, RefreshCw, X } from 'lucide-react';
+import { ExternalLink, Loader2, PanelRight, RefreshCw, X } from 'lucide-react';
 import type { SessionPresentationArtifactView, SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
 import { WorkspaceWindow } from '@/components/os/workspace';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
@@ -301,13 +301,13 @@ export function WorkbenchSidebar({ sessionId, onOpenLegacyWorkspace, onOpenWorks
       )}
       <div className="min-h-0 flex-1 overflow-hidden">
         {active ? <WorkbenchView reloadToken={reloadToken} view={active} /> : (
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-gray-500">
+          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-gray-500 dark:text-gray-400">
             <div className="rounded-2xl bg-sky-50 p-3 text-sky-600 dark:bg-sky-950/40 dark:text-sky-300">
-              <FolderOpen className="h-6 w-6" />
+              <PanelRight aria-hidden="true" className="h-6 w-6" />
             </div>
             <div>
               <p className="text-sm font-medium text-gray-700 dark:text-gray-200">结果将在这里显示</p>
-              <p className="mt-1 max-w-72 text-xs leading-5">工作区、受控页面和三维模型会在当前会话中打开，不影响你继续对话。</p>
+              <p className="mt-1 max-w-72 text-xs leading-5">你可以继续对话，预览就绪后会自动打开。</p>
             </div>
             {onOpenWorkspaceView && (
               <button

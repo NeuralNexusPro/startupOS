@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 
 import { getAgentContent } from '@originos/core/lib/integrations/electron/services/agent-session';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
@@ -37,21 +37,21 @@ function configured(mode: string, greeting = welcome): ContentResponse {
   ].join('\n'));
 }
 
-function report(sessionId: string): RestoreToolExecution {
+function report(sessionId: string, view: SessionPresentationActionInput['view'] = {
+  viewId: 'report', kind: 'artifact', title: '进度报告', url: '/workspace',
+  artifact: { artifactId: 'report-1', mediaType: 'text/html' },
+}): RestoreToolExecution {
   const tool = { toolName: 'render_report', toolCallId: 'call-1' };
   const presentationAction: SessionPresentationActionInput = {
     version: '1.0', target: 'originos-conversation-sidebar', action: 'open', actionId: 'show-report',
     source: { ...tool, sessionId },
-    view: {
-      viewId: 'report', kind: 'artifact', title: '进度报告', url: '/workspace',
-      artifact: { artifactId: 'report-1', mediaType: 'text/html' },
-    },
+    view,
   };
   return { ...tool, isError: false, result: { presentationAction } };
 }
 
-function emitReport(): void {
-  act(() => listeners.forEach((listener) => listener({ type: 'tool_execution_end', ...report('draft') })));
+function emitReport(view?: SessionPresentationActionInput['view']): void {
+  act(() => listeners.forEach((listener) => listener({ type: 'tool_execution_end', ...report('draft', view) })));
 }
 
 function seedWorkspace(): void {
@@ -119,7 +119,7 @@ vi.mock('../use-agent-task-runtime', () => ({
 vi.mock('@/services/AppWindowManager', () => ({
   AppWindowManager: { getInstance: vi.fn(() => ({ openComponentWindow })) },
 }));
-vi.mock('@/components/os/workspace', () => ({ WorkspaceWindow: (): null => null }));
+vi.mock('@/components/os/workspace', () => ({ WorkspaceWindow: vi.fn(() => null) }));
 
 beforeEach(() => {
   vi.stubGlobal('innerWidth', 1350);
@@ -202,11 +202,7 @@ it('AC7 off 仍可聊天并从左栏打开独立工作区', async () => {
   fireEvent.click(button('发送消息'));
   await waitFor(() => expect(agent.sendMessageStream).toHaveBeenCalledTimes(1));
   expect(agent.sendMessageStream.mock.calls[0]?.[0]).toBe('继续规划');
-  fireEvent.click(button('打开工作区'));
-  expect(openComponentWindow).toHaveBeenCalledTimes(1);
-  expect(openComponentWindow.mock.calls[0]).toEqual(expect.arrayContaining([
-    WorkspaceWindow, expect.objectContaining({ entryType: 'agent', entryId: agentId }),
-  ]));
+  openAgentWorkspace();
   expectNoWorkbench();
 });
 
@@ -330,4 +326,73 @@ it('AC9 切换 Agent 后迟到的配置不能覆盖当前欢迎语和工作台�
   expect(screen.getByText('当前助手问候')).toBeVisible();
   expect(screen.queryByText('旧助手问候')).toBeNull();
   expectNoWorkbench();
+});
+
+function openAgentWorkspace(): void {
+  const navigation = screen.getByRole('navigation', { name: '会话列表' });
+  fireEvent.click(within(navigation).getByRole('button', { name: '打开工作区' }));
+  expect(openComponentWindow).toHaveBeenCalledTimes(1);
+  expect(openComponentWindow).toHaveBeenCalledWith(
+    `workspace-agent-${agentId}`, expect.any(String), WorkspaceWindow,
+    expect.objectContaining({ entryType: 'agent', entryId: agentId }),
+    expect.objectContaining({ position: expect.objectContaining({ width: 1200, height: 800 }) }),
+  );
+}
+
+it.each(['auto', 'always', 'off', '读取失败'])('AC10 %s 从左栏打开独立工作区，不创建工作台视图', async (mode) => {
+  readAgent.mockResolvedValue(mode === '读取失败'
+    ? { success: false, timestamp: new Date().toISOString() }
+    : configured(mode));
+  await mount();
+  openAgentWorkspace();
+  expect(workbench()).toBeNull();
+  expect(useConversationWorkbenchStore.getState().sessions['draft']?.views ?? []).toEqual([]);
+});
+
+it('AC11 always 在 400 px 下收起重开仍等待结果，按 Esc 退出空抽屉', async () => {
+  vi.stubGlobal('innerWidth', 400);
+  readAgent.mockResolvedValue(configured('always'));
+  await mount();
+  const openEmptyDrawer = (): void => {
+    fireEvent.click(button('展开工作台'));
+    const panel = screen.getByRole('complementary', { name: '会话工作台' });
+    expect(panel).toHaveAttribute('data-layout', 'drawer');
+    expect(within(panel).getByText('结果将在这里显示')).toBeVisible();
+    expect(within(panel).queryByRole('button', { name: /工作区|独立窗口/ })).toBeNull();
+    expect(panel.querySelector('iframe')).toBeNull();
+    expect(useConversationWorkbenchStore.getState().sessions['draft']?.views).toEqual([]);
+    expect(WorkspaceWindow).not.toHaveBeenCalled();
+    expect(openComponentWindow).not.toHaveBeenCalled();
+  };
+  openEmptyDrawer();
+  fireEvent.click(button('收起工作台'));
+  expect(workbench()).toBeNull();
+  openEmptyDrawer();
+  fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' });
+  expect(workbench()).toBeNull();
+  expect(button('展开工作台')).toHaveFocus();
+});
+
+it('AC10、AC12 等待时收到模型后按工具地址预览，收起重开和独立文件窗口都保留结果', async () => {
+  readAgent.mockResolvedValue(configured('always'));
+  await mount();
+  fireEvent.click(button('展开工作台'));
+  const artifact = { artifactId: 'candidate-7', projectId: 'proj-42', buildId: 'build-8', mediaType: 'model/gltf-binary' };
+  const query = new URLSearchParams({
+    project: artifact.projectId, build: artifact.buildId, artifact: artifact.artifactId, session: 'draft',
+  });
+  const url = `/api/sandbox/apps/agents/${agentId}/viewer?${query}`;
+  emitReport({ viewId: 'model', kind: 'artifact', title: '模型候选', url, artifact });
+  expect(workbench()?.querySelector('iframe')).toHaveAttribute('src', url);
+  fireEvent.click(button('收起工作台'));
+  expect(workbench()).toBeNull();
+  fireEvent.click(button('展开工作台'));
+  const preview = workbench()?.querySelector('iframe');
+  expect(preview).toHaveAttribute('src', url);
+  openAgentWorkspace();
+  expect(workbench()?.querySelector('iframe')).toBe(preview);
+  expect(preview).toHaveAttribute('src', url);
+  expect(useConversationWorkbenchStore.getState().sessions['draft']).toMatchObject({
+    isOpen: true, activeViewId: 'model', views: [{ viewId: 'model', url }],
+  });
 });

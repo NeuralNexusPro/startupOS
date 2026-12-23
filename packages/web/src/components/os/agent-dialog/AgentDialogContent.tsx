@@ -272,12 +272,12 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
   const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
   const workbenchState = useConversationWorkbenchStore((state) => workbenchEnabled ? state.sessions[sessionId] : undefined);
   const hasViews = Boolean(workbenchState?.views.length);
-  const workbenchOpen = hasViews && Boolean(workbenchState?.isOpen);
+  const canRenderWorkbench = hasViews || workbenchMode === 'always';
+  const workbenchOpen = canRenderWorkbench && Boolean(workbenchState?.isOpen);
   const {
     hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, workbenchDrawer, compactHeader,
     historyOpen, toggleHistory, dismissDrawer,
   } = useAgentDialogPanels(workbenchOpen);
-  const openWorkbenchWorkspace = useConversationWorkbenchStore((state) => state.openWorkspace);
   const openWorkbench = useConversationWorkbenchStore((state) => state.open);
   const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
   const clearWorkbenchSession = useConversationWorkbenchStore((state) => state.clearSession);
@@ -297,7 +297,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
       host: 'agent', restoredSession, policy: createWorkbenchPolicy(),
     });
   }, [createWorkbenchPolicy, restoredSession, sessionId, workbenchEnabled]);
-  const hasWorkbench = workbenchMode === 'always' || hasViews || replayableEvents.length > 0;
+  const hasWorkbench = canRenderWorkbench || replayableEvents.length > 0;
 
   useLayoutEffect(() => {
     if (workbenchEnabled && restoredSession?.sessionId === sessionId) {
@@ -725,17 +725,20 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
 
   const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
 
-  const handleOpenDirectory = useCallback((): void => {
+  const handleOpenWorkspace = useCallback((): void => {
+    dismissDrawer();
+    const entryType = resolvedAgentType === 'project' || resolvedAgentType === 'role-agent' ? resolvedAgentType : 'agent';
+    const projectId = entryType === 'project' ? agentId : `agent-${agentId}`;
     const windowManager = AppWindowManager.getInstance();
     windowManager.openComponentWindow(
-      `workspace-agent-${agentId}`,
+      `workspace-${projectId}`,
       `${displayName} 的工作区`,
       WorkspaceWindow,
       {
-        projectId: `agent-${agentId}`,
+        projectId,
         projectName: displayName,
-        basePath: `data/agents/${agentId}`,
-        entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
+        basePath: entryType === 'project' ? undefined : `data/agents/${agentId}`,
+        entryType,
         entryId: agentId,
       },
       {
@@ -745,27 +748,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
         },
       }
     );
-  }, [agentId, displayName, resolvedAgentType]);
-
-  const handleOpenWorkspace = useCallback((): void => {
-    if (!sessionId) {
-      return;
-    }
-    dismissDrawer();
-    if (!workbenchEnabled) {
-      handleOpenDirectory();
-      return;
-    }
-    openWorkbenchWorkspace(sessionId, {
-      viewId: `workspace-agent-${agentId}`,
-      kind: 'workspace',
-      title: `${displayName} 的工作区`,
-      workspace: {
-        entryType: resolvedAgentType === 'project' ? 'project' : 'agent',
-        entryId: agentId,
-      },
-    });
-  }, [agentId, dismissDrawer, displayName, handleOpenDirectory, openWorkbenchWorkspace, resolvedAgentType, sessionId, workbenchEnabled]);
+  }, [agentId, dismissDrawer, displayName, resolvedAgentType]);
 
   const handleToggleHistory = (): void => {
     if (!historyOpen && sessionId) {
@@ -778,21 +761,17 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
   };
 
   const handleToggleWorkbench = (): void => {
-    if (!workbenchEnabled || !sessionId) {
+    if (!hasWorkbench || !sessionId) {
       return;
     }
     if (workbenchOpen) {
       closeWorkbench(sessionId);
       return;
     }
-    if (!hasViews && !replayableEvents.length) {
-      handleOpenWorkspace();
-      return;
-    }
     if (workbenchDrawer) {
       dismissDrawer();
     }
-    if (hasViews) {
+    if (hasViews || replayableEvents.length === 0) {
       openWorkbench(sessionId);
       return;
     }
@@ -1013,7 +992,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
               key={sessionId}
               sessionId={sessionId}
               triggerRef={workbenchTriggerRef}
-              onOpenLegacyWorkspace={handleOpenDirectory}
+              onOpenLegacyWorkspace={handleOpenWorkspace}
             />
           )}
         </div>

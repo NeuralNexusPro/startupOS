@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
 
+import { WorkspaceWindow } from '@/components/os/workspace';
+
 import AgentDialogContent from '../AgentDialogContent';
 
 import type { SessionPresentationActionInput } from '@originos/core/lib/features/agent/presentation';
@@ -21,6 +23,7 @@ const subscribe: UseClientPiAgentState['subscribe'] = (listener) => {
 
 const mocks = vi.hoisted(() => ({
   content: vi.fn(),
+  openComponentWindow: vi.fn(),
   restore: vi.fn<[RestoreAgentSessionRequest], Promise<RestoreAgentSessionResult | null>>(),
   bind: vi.fn(),
   list: vi.fn(),
@@ -46,7 +49,9 @@ vi.mock('../use-agent-task-runtime', () => ({
   useAgentTaskRuntime: (): { blocksChat: boolean } => ({ blocksChat: false }),
 }));
 vi.mock('../MessageList', () => ({ default: (): null => null }));
-vi.mock('@/services/AppWindowManager', () => ({ AppWindowManager: {} }));
+vi.mock('@/services/AppWindowManager', () => ({
+  AppWindowManager: { getInstance: vi.fn(() => ({ openComponentWindow: mocks.openComponentWindow })) },
+}));
 vi.mock('@/components/os/workspace', () => ({
   WorkspaceWindow: ({ entryId }: { entryId: string }): JSX.Element => <div>工作目录 {entryId}</div>,
 }));
@@ -290,11 +295,20 @@ it.each([
   expectNoWorkbench();
 });
 
-it('AC4 lets a chat-only user open the current agent workspace from navigation', async () => {
+it('AC4 opens the current agent workspace in its own window and dismisses the session drawer', async () => {
+  resize(960);
   await mountDialog();
+  await act(async () => { fireEvent.click(button('展开会话列表')); });
   fireEvent.click(within(navigation()).getByRole('button', { name: '打开工作区' }));
-  expect(workbench()).toHaveTextContent(`工作目录 ${agentId}`);
-  expect(button(/收起工作台/)).toBeEnabled();
+  expect(mocks.openComponentWindow).toHaveBeenCalledWith(
+    `workspace-agent-${agentId}`, `${agentName} 的工作区`, WorkspaceWindow,
+    expect.objectContaining({ entryType: 'agent', entryId: agentId }),
+    expect.objectContaining({ position: { width: 1200, height: 800 } }),
+  );
+  expect(screen.queryByRole('navigation', { name: '会话列表' })).toBeNull();
+  expect(button('展开会话列表')).toHaveFocus();
+  expectNoWorkbench();
+  expect(useConversationWorkbenchStore.getState().sessions['empty']).toBeUndefined();
 });
 
 it('AC5 opens a valid result, preserves it on collapse and keeps it out of another session', async () => {
