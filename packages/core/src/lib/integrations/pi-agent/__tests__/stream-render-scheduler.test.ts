@@ -3,7 +3,54 @@ import { StreamRenderScheduler } from '../stream-render-scheduler';
 
 describe('StreamRenderScheduler', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it('uses the browser global as the timer receiver when scheduling and finishing', async () => {
+    vi.useFakeTimers();
+    const { setTimeout, clearTimeout } = globalThis;
+    vi.stubGlobal(
+      'setTimeout',
+      function (this: unknown, callback: () => void, delayMs: number) {
+        if (this !== globalThis) throw new TypeError('Illegal invocation');
+        return setTimeout(callback, delayMs);
+      }
+    );
+    vi.stubGlobal(
+      'clearTimeout',
+      function (this: unknown, timer: ReturnType<typeof setTimeout>) {
+        if (this !== globalThis) throw new TypeError('Illegal invocation');
+        clearTimeout(timer);
+      }
+    );
+    const onCommit = vi.fn();
+    const scheduler = new StreamRenderScheduler({ onCommit });
+
+    scheduler.schedule('收到图纸。');
+    expect(onCommit.mock.calls).toEqual([['收到图纸', true]]);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await scheduler.finish('收到图纸。');
+    expect(onCommit).toHaveBeenLastCalledWith('收到图纸。', false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('uses injected timers for scheduling and cancellation', () => {
+    vi.useFakeTimers();
+    const setTimer = vi.fn(globalThis.setTimeout);
+    const clearTimer = vi.fn(globalThis.clearTimeout);
+    const scheduler = new StreamRenderScheduler({
+      onCommit: vi.fn(),
+      setTimer,
+      clearTimer,
+    });
+
+    scheduler.schedule('收到图纸。');
+    expect(setTimer).toHaveBeenCalledWith(expect.any(Function), 32);
+    scheduler.cancel();
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[0]?.value);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('reveals content in adaptive batches with bounded commits', () => {
