@@ -1,7 +1,8 @@
-import { BrowserWindow, ipcMain, screen, shell, type Rectangle } from 'electron';
+import { BrowserWindow, ipcMain, screen, shell, type IpcMainInvokeEvent, type Rectangle } from 'electron';
 import path from 'node:path';
 import { IPC_CHANNELS } from './ipc-protocol';
 import { attachDevToolsContextMenu } from './devtools-context-menu';
+import { AssistantWindowIpc, isWindowSender, registeredAssistant } from './services/assistant-window-ipc';
 
 type DockSide = 'left' | 'bottom' | 'right';
 
@@ -23,6 +24,7 @@ export interface NativeWindowConfig {
 }
 
 export class ElectronWindowManager {
+  private readonly assistants = new AssistantWindowIpc();
   private readonly windows = new Map<string, BrowserWindow>();
   private mainWindow: BrowserWindow | null = null;
   private dockWindow: BrowserWindow | null = null;
@@ -43,24 +45,32 @@ export class ElectronWindowManager {
   }
 
   private registerIpcHandlers(): void {
-    ipcMain.handle(IPC_CHANNELS.WINDOW_CREATE, (_event, config: NativeWindowConfig) => {
+    const fromHome = (event: IpcMainInvokeEvent) => isWindowSender(event, this.mainWindow, new URL(this.rendererUrl).href);
+    const mayControl = (event: IpcMainInvokeEvent, id: string) => {
+      const target = this.windows.get(id);
+      return !target || !this.assistants.owns(target) || fromHome(event) || this.assistants.isSender(event, target);
+    };
+    ipcMain.handle(IPC_CHANNELS.WINDOW_CREATE, (event, config: NativeWindowConfig) => {
+      if (!mayControl(event, config.id) || (config.query?.['windowType'] === 'agent' && !fromHome(event))) {
+        throw new Error('Untrusted assistant opener');
+      }
       return this.createWindow(config);
     });
 
-    ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, (_event, windowId: string) => {
-      this.closeWindow(windowId);
+    ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, (event, windowId: string) => {
+      if (mayControl(event, windowId)) this.closeWindow(windowId);
     });
 
-    ipcMain.handle(IPC_CHANNELS.WINDOW_FOCUS, (_event, windowId: string) => {
-      this.focusWindow(windowId);
+    ipcMain.handle(IPC_CHANNELS.WINDOW_FOCUS, (event, windowId: string) => {
+      if (mayControl(event, windowId)) this.focusWindow(windowId);
     });
 
-    ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (_event, windowId: string) => {
-      this.minimizeWindow(windowId);
+    ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (event, windowId: string) => {
+      if (mayControl(event, windowId)) this.minimizeWindow(windowId);
     });
 
-    ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, (_event, windowId: string) => {
-      this.maximizeWindow(windowId);
+    ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, (event, windowId: string) => {
+      if (mayControl(event, windowId)) this.maximizeWindow(windowId);
     });
   }
 
@@ -69,12 +79,12 @@ export class ElectronWindowManager {
     const route = config.route && config.route.startsWith('/') ? config.route : '/';
     const targetUrl = new URL(route, baseUrl);
 
-    targetUrl.searchParams.set('nativeWindowId', config.id);
-    targetUrl.searchParams.set('nativeWindow', '1');
-
+    if (targetUrl.origin !== baseUrl.origin) throw new Error('Invalid window route');
     for (const [key, value] of Object.entries(config.query ?? {})) {
       targetUrl.searchParams.set(key, value);
     }
+    targetUrl.searchParams.set('nativeWindowId', config.id);
+    targetUrl.searchParams.set('nativeWindow', '1');
 
     return targetUrl.toString();
   }
@@ -158,7 +168,9 @@ export class ElectronWindowManager {
       this.dockWindow.setIgnoreMouseEvents(ignore, { forward: true });
     });
 
-    ipcMain.handle(IPC_CHANNELS.DOCK_ACTION, (_event, detail: unknown) => {
+    ipcMain.handle(IPC_CHANNELS.DOCK_ACTION, (event, detail: unknown) => {
+      if (!isWindowSender(event, this.dockWindow, dockUrl.href)
+        && !isWindowSender(event, this.mainWindow, new URL(this.rendererUrl).href)) return;
       this.notifyMainWindow(IPC_CHANNELS.DOCK_ACTION, detail);
     });
 
@@ -203,13 +215,9 @@ export class ElectronWindowManager {
   }
 
   createWindow(config: NativeWindowConfig): string {
+    if (this.assistants.quitting) throw new Error('Application is closing');
     const existing = this.windows.get(config.id);
     if (existing && !existing.isDestroyed()) {
-      console.log('[electron-window-manager] reuse window', {
-        id: config.id,
-        title: config.title,
-        count: this.windows.size,
-      });
       existing.setTitle(config.title);
       if (existing.isMinimized()) {
         existing.restore();
@@ -228,14 +236,7 @@ export class ElectronWindowManager {
     const y = config.y ?? Math.round((workArea.height - height) / 2);
 
     const windowUrl = this.buildWindowUrl(config);
-    console.log('[electron-window-manager] create window', {
-      id: config.id,
-      title: config.title,
-      route: config.route ?? '/',
-      windowType: config.query?.['windowType'],
-      countBefore: this.windows.size,
-      url: windowUrl,
-    });
+    const scope = config.route === '/window' && config.query ? registeredAssistant(config.query) : undefined;
 
     const window = new BrowserWindow({
       width,
@@ -258,6 +259,7 @@ export class ElectronWindowManager {
     });
 
     attachDevToolsContextMenu(window);
+    if (scope) this.assistants.attach(window, windowUrl, scope);
 
     // Keep native window titles owned by the window manager. Next.js may update
     // document.title after hydration, which would otherwise overwrite config.title.
@@ -278,16 +280,13 @@ export class ElectronWindowManager {
       return { action: 'deny' };
     });
 
-    void window.loadURL(windowUrl).catch((error: unknown) => {
-      console.error('[electron-window-manager] Failed to load native window URL', error);
+    void window.loadURL(windowUrl).catch(() => {
+      console.error('[electron-window-manager] Failed to load native window');
     });
 
     window.on('closed', () => {
+      if (this.windows.get(config.id) !== window) return;
       this.windows.delete(config.id);
-      console.log('[electron-window-manager] closed window', {
-        id: config.id,
-        count: this.windows.size,
-      });
       this.notifyMainWindow(IPC_CHANNELS.WINDOW_CLOSED, config.id);
     });
 
@@ -336,10 +335,13 @@ export class ElectronWindowManager {
     this.dockWindow.webContents.send('dock:animate', this.dockVisible ? 'show' : 'hide');
   }
 
-  closeAllWindows(): void {    for (const window of this.windows.values()) {
-      window.close();
-    }
-    this.windows.clear();
+  confirmAssistantExit(): Promise<boolean> {
+    return this.assistants.confirmExit(this.mainWindow ?? undefined);
+  }
+
+  closeAllWindows(): void {
+    // Keep entries until their actual 'closed' events, including cancelled or delayed closes.
+    for (const window of this.windows.values()) window.close();
   }
 
   private notifyMainWindow(channel: string, data: unknown): void {

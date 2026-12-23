@@ -20,6 +20,7 @@ vi.mock('@originos/core/lib/features/agent', () => ({
   agentSessionService: { createSession: mocks.createSession, getSession: mocks.getSession },
 }));
 vi.mock('@originos/core/lib/features/agent/server', () => ({
+  assistantWindowService: { acquireLegacy: () => () => undefined, isManaged: () => false },
   agentManager: { getStats: mocks.getStats, finalizeAndRemoveAgent: mocks.finalizeAndRemoveAgent },
 }));
 vi.mock('@originos/core/lib/features/user-config', () => ({ persistRuntimeLLMConfig: vi.fn() }));
