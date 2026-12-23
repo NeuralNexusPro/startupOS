@@ -21,3 +21,23 @@ export type {
 
 // Re-export types
 export type { ProjectContext, OriginOSAgentState } from "./types";
+
+// OS.26: opt in per ordinary assistant window. Legacy hooks retain their single-stream lifetime.
+export { SessionManager, type SessionManagerOptions } from './client-hooks/session-manager';
+export {
+  createAssistantWindowState,
+  type AssistantCloseState,
+  type AssistantCreateOptions,
+  type AssistantMessage,
+  type AssistantSession,
+  type AssistantSessionEvent,
+  type AssistantSessionSummary,
+  type AssistantTaskDraft,
+  type AssistantTool,
+  type AssistantWindowState,
+  type AssistantWindowStore,
+} from './client-hooks/assistant-window-state';
+export {
+  isBusy as isAssistantSessionBusy,
+  taskBlocksChat as assistantTaskBlocksChat,
+} from './client-hooks/assistant-window-state';
