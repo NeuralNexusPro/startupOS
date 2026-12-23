@@ -23,6 +23,7 @@ const { assistantTurnRef, assistantWindowSuccess, assistantWindowFailure } = awa
 const origin = 'https://localhost';
 const endpoint = `${origin}/api/agent/sessions/window`;
 const scope = { entryType: 'agent' as const, entryId: 'fixture', projectId: 'fixture' };
+const assistantEntries = { fixture: 'assistant', legacy: 'agent', untyped: undefined, unknown: 'unknown' };
 const hosts: AssistantWindowHost[] = [];
 let seq = 0;
 
@@ -38,8 +39,8 @@ function data<K extends AssistantWindowOperation>(result: AssistantWindowRespons
   return result.data as AssistantWindowDataV1[K];
 }
 
-async function issue() {
-  const body = { version: 1, op: 'issue', requestId: randomUUID(), scope };
+async function issue(entryId = scope.entryId) {
+  const body = { version: 1, op: 'issue', requestId: randomUUID(), scope: { ...scope, entryId, projectId: entryId } };
   const response = await request(body);
   const window = data(await response.json(), 'issue');
   const header = response.headers.get('set-cookie')!;
@@ -128,12 +129,16 @@ async function drain(reader: ReadableStreamDefaultReader<Uint8Array>) {
 }
 
 beforeAll(async () => {
-  for (const [entry, type] of [['fixture', 'assistant'], ['role', 'role-agent']] as const) {
-    const dir = path.join(root, 'agents', entry);
+  const agents = path.join(root, 'agents');
+  for (const [entry, type] of Object.entries({ ...assistantEntries, role: 'role-agent', project: 'project-agent' })) {
+    const dir = path.join(agents, entry);
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, 'Agent.md'), `---\nagentType: ${type}\n---\nprivate prompt`);
+    const frontmatter = type ? `agentType: ${type}` : `name: ${entry}`;
+    await writeFile(path.join(dir, 'Agent.md'), `---\n${frontmatter}\n---\nprivate prompt`);
   }
-  await symlink(path.join(root, 'agents', 'fixture'), path.join(root, 'agents', 'linked'), 'junction');
+  await symlink(path.join(agents, 'fixture'), path.join(agents, 'linked'), 'junction');
+  await mkdir(path.join(agents, 'linked-file'));
+  await symlink(path.join(agents, 'fixture', 'Agent.md'), path.join(agents, 'linked-file', 'Agent.md'));
 });
 
 const handle = service.handle.bind(service);
@@ -192,6 +197,12 @@ it.each([true, false])('T01/T02 overlapping HTTP streams survive switches, A fir
   expect((await c.close()).outcome).toBe('closed');
 });
 
+it.each(Object.keys(assistantEntries))('T06 issues a window from the registered %s Agent.md', async entryId => {
+  const c = await issue(entryId);
+  expect(c.window).toMatchObject({ entryType: 'agent', entryId, projectId: entryId });
+  expect((await c.close()).outcome).toBe('closed');
+});
+
 it('T06 authenticates simultaneous first issues, scopes, visitor cookies and expired windows', async () => {
   const [a, b] = await Promise.all([issue(), issue()]);
   const cookies = [a.cookie, b.cookie].join('; ');
@@ -222,7 +233,7 @@ it('T06 authenticates simultaneous first issues, scopes, visitor cookies and exp
     await request({ ...a.body, scope: { ...scope, entryType: 'skill' } }),
     await a.post('create', { sessionId: randomUUID(), projectName: 'fixture', agentBaseDir: '/forged' }),
   ];
-  for (const entryId of ['role', 'linked', 'missing', '../fixture']) {
+  for (const entryId of ['role', 'project', 'linked', 'linked-file', 'missing', '../fixture', '../agents/fixture']) {
     denied.push(await request({ ...a.body, scope: { ...scope, entryId, projectId: entryId } }));
   }
   for (const response of denied) {

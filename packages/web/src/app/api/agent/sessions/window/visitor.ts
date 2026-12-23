@@ -22,7 +22,7 @@ export function sameOrigin(request: NextRequest): boolean {
   return !origin || origin === `${request.nextUrl.protocol}//${host}`;
 }
 
-// Authorization follows the Home assistant registry, including untyped legacy assistants.
+// The registry preserves legacy "agent" values and defaults missing agentType to "unknown".
 // Never turn client-supplied paths into a launch directory, or follow a linked entry.
 async function registeredDirectory(entryId: string): Promise<string | null> {
   const root = getAgentsDataDir();
@@ -32,7 +32,7 @@ async function registeredDirectory(entryId: string): Promise<string | null> {
     .map(file => lstat(file).catch(() => null)));
   if (!base?.isDirectory() || !entry?.isDirectory() || !definition?.isFile()) { return null; }
   const agent = getUserAgent(entryId);
-  if (!agent || agent.dirPath !== directory || !['assistant', 'unknown'].includes(agent.agentType)) { return null; }
+  if (!agent || agent.dirPath !== directory || !['agent', 'assistant', 'unknown'].includes(agent.agentType)) { return null; }
   return directory;
 }
 
