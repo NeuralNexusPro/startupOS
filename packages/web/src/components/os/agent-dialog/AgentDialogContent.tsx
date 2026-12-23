@@ -12,8 +12,12 @@
 
 import { useEffect, useLayoutEffect, useRef, useCallback, useMemo, useState } from 'react';
 
+import { isElectron } from '@originos/core/lib/integrations/electron/env';
 import { bindAgentWindowSession, deleteAgentSession, getAgentContent, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
 import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
+import {
+  readSessionImage, sessionAttachmentUrl, statSessionAttachment, type SessionAttachmentRequest,
+} from '@originos/core/lib/integrations/electron/services/workspace';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
 import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { AgentStatus } from '@originos/core/types';
@@ -37,6 +41,7 @@ import { toast } from '@/store/toastStore';
 
 import { EntryExportButton } from '@/components/os/EntryExportButton';
 import { WorkspaceWindow } from '@/components/os/workspace';
+import { HistoryAttachments, SentAttachments } from '@/components/ui/chat/SentAttachments';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
@@ -50,6 +55,7 @@ import { AgentSessionSidebar, getSessionTitle, type SessionHistoryItem } from '.
 import { AgentTaskCard } from './AgentTaskCard';
 import { AgentTaskDraftCard } from './AgentTaskDraftCard';
 import MessageList, { type Message } from './MessageList';
+import { openSentFile } from './open-sent-file';
 import {
   createSessionTransitionGuard,
   findReusableEmptySessionId,
@@ -71,7 +77,6 @@ import {
 
 import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
 import type { RestoreAgentSessionResult } from '@originos/core/lib/integrations/pi-agent/session-restore';
-import type { ChatImageReference } from '@originos/core/types/chat-image';
 
 const headerButton = 'native-no-drag group inline-flex h-8 shrink-0 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-black/5 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white';
 
@@ -389,23 +394,68 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     setActiveSessionId(restoredId);
   }, []);
 
+  const historySessionId = runtimeReady && !switching ? sessionId : null;
+  // A desktop stat can finish after switching sessions or closing the dialog.
+  const openEpoch = useRef(0);
+  useLayoutEffect(() => (): void => { openEpoch.current += 1; }, [historySessionId]);
+
+  const desktop = isElectron();
   const messages: Message[] = agentMessages
-    ?.map((msg, idx: number) => ({
+    ?.map((msg, idx): Message => {
+      const { id: messageId, display, historyDisplay } = msg;
+      let caption: string | undefined;
+      let userAttachments: JSX.Element | undefined;
+      if (msg.role === 'user' && display?.files.length) {
+        caption = display.text;
+        userAttachments = (
+          <SentAttachments
+            files={display.files}
+            onOpenFile={desktop ? (file): Promise<void> => openSentFile(workingDirectory, file.path) : undefined}
+          />
+        );
+      } else if (msg.role === 'user' && historySessionId && messageId?.trim() && historyDisplay?.files.length) {
+        const { files, text } = historyDisplay;
+        const request = (index: number): SessionAttachmentRequest => ({
+          sessionId: historySessionId, projectId: agentId, entryId: agentId,
+          entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
+          messageId, index,
+        });
+        const statFile = (index: number): Promise<{ size: number }> => statSessionAttachment(request(index));
+        const openFile = async (index: number): Promise<void> => {
+          const file = files[index];
+          const epoch = openEpoch.current;
+          await statFile(index);
+          if (file && epoch === openEpoch.current) {
+            await openSentFile(workingDirectory, file.path);
+          }
+        };
+        caption = text;
+        userAttachments = (
+          <HistoryAttachments
+            files={files}
+            scopeKey={`${historySessionId}:${messageId}`}
+            statFile={statFile}
+            getUrl={desktop ? undefined : (index): string => sessionAttachmentUrl(request(index))}
+            readImage={(index) => readSessionImage(request(index))}
+            onOpenFile={desktop ? openFile : undefined}
+          />
+        );
+      }
+      return {
         id: msg.id || `msg-${idx}`,
         role: msg.role as Message['role'],
-        content: [msg.content, ...(msg.images ?? []).map((image: ChatImageReference) => `[图片: ${image.name ?? image.path}]`)].filter(Boolean).join("\n"),
+        content: caption ?? [
+          msg.content, ...(msg.images ?? []).map(image => `[图片: ${image.name ?? image.path}]`),
+        ].filter(Boolean).join('\n'),
+        userAttachments,
         timestamp: msg.timestamp,
         isStreaming: msg.isStreaming,
         usage: msg.usage,
         contextTokenEstimate: msg.contextTokenEstimate,
-      }))
-    // Hide only the user-side system trigger message
-    .filter((msg) => {
-      if (msg.role === 'user' && msg.content.startsWith('你好！请根据你的人设')) {
-        return false;
-      }
-      return true;
+      };
     })
+    // Hide only the user-side system trigger message
+    .filter(msg => !(msg.role === 'user' && !msg.userAttachments && msg.content.startsWith('你好！请根据你的人设')))
     || [];
 
   // Presentation only: the greeting must not create a turn or make an empty
@@ -734,13 +784,14 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     switchingSessionId,
   ]);
 
-  const handleSendMessage = useCallback(async (content: string, images?: ChatImageReference[]) => {
+  const handleSendMessage = useCallback(async (...args: Parameters<typeof sendMessageStream>) => {
+    const [content, images] = args;
     if (!runtimeReady || sessionBusy || (!content.trim() && !images?.length)) {
       return false;
     }
     setToolExecutions(clearActiveToolExecution);
     try {
-      await sendMessageStream(content, images);
+      await sendMessageStream(...args);
     } finally {
       setToolExecutions(clearActiveToolExecution);
     }
@@ -759,7 +810,12 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     void handleSendMessage(`已回答上一个问题：${selectedLabels.join('、')}。请基于这个选择继续执行，不要重复提问。`).catch(console.error);
   }, [handleSendMessage, sessionBusy]);
 
-  const wrappedSendMessage = (content: string) => attachments.submit(content, handleSendMessage);
+  const wrappedSendMessage = (text: string): Promise<boolean> => attachments.submit(text, (content, images) => {
+    const files = attachments.sentFiles;
+    return files?.length
+      ? handleSendMessage(content, images, { text, files })
+      : handleSendMessage(content, images);
+  });
 
   const handleOpenWorkspace = useCallback((): void => {
     dismissDrawer();
@@ -987,6 +1043,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
             <ChatComposerLayout composer={
               <ChatInputBar
                 draftKey={sessionId || agentId}
+                allowFileOnly
                 supportsVision={supportsVision}
                 onPasteFiles={attachments.handleUpload}
                 onSubmit={wrappedSendMessage}

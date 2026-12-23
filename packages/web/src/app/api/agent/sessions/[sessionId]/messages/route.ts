@@ -1,4 +1,4 @@
-import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
+import { ChatImageError, hasChatMessage, parseChatFiles, type ChatImageReference } from '@originos/core/types/chat-image';
 /**
  * API Route: Add Message to Session (with LLM Processing)
  * POST /api/agent/sessions/{sessionId}/messages
@@ -104,6 +104,9 @@ export async function POST(
       );
     }
 
+    const chatFiles = parseChatFiles(body.chatFiles, body.content, body.images, body.role);
+    const { chatFiles: _ignored, ...metadata } = body.metadata ?? {};
+
     // Get or create session
     let session = await agentSessionService.getSession(sessionId, projectId);
     if (!session) {
@@ -152,7 +155,7 @@ export async function POST(
       role: body.role || 'user',
       content: body.content,
       toolResults: body.toolResults,
-      metadata: { ...body.metadata, images: images.length ? images : undefined },
+      metadata: { ...metadata, images: images.length ? images : undefined, ...(chatFiles && { chatFiles }) },
     }, projectId);
 
     if (!session) {

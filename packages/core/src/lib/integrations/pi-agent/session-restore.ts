@@ -1,9 +1,12 @@
 import { parseChatImages, type ChatImageReference } from '../../../types/chat-image';
+import { restoreHistoryDisplay, type HistoryDisplay } from './history-attachments';
 import type { RuntimeLLMConfig } from './llm-config';
 import { extractDisplayContent } from './display-content';
 import type { ProjectContext } from './types';
 import type { AgentContextTokenEstimate, AgentTokenUsage } from '../../../types/agent';
 import { normalizeAgentTokenUsage } from './token-usage';
+
+export type { HistoryAttachment, HistoryDisplay } from './history-attachments';
 
 export const AGENT_SESSION_RESTORE_CONTRACT_VERSION = 1 as const;
 
@@ -34,6 +37,7 @@ export interface RestoreDisplayMessage {
   role: 'user' | 'assistant' | 'tool' | 'toolResult';
   content: string;
   images?: ChatImageReference[];
+  historyDisplay?: HistoryDisplay;
   timestamp?: number;
   usage?: AgentTokenUsage;
   contextTokenEstimate?: AgentContextTokenEstimate;
@@ -159,7 +163,20 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
   }
 
   const content = extractDisplayContent(rawContent);
-  const images = parseChatImages(isRecord(message['metadata']) ? message['metadata']['images'] : undefined);
+  const metadata = isRecord(message['metadata']) ? message['metadata'] : undefined;
+  let images: ChatImageReference[] = [];
+  let historyDisplay: HistoryDisplay | undefined;
+  try {
+    images = parseChatImages(metadata?.['images']);
+    // extractDisplayContent trims whitespace, including the required newline
+    // on a document-only message. Parse only the original user payload.
+    if (role === 'user') {
+      const originalText = typeof rawContent === 'string';
+      historyDisplay = restoreHistoryDisplay(originalText ? rawContent : content, metadata, images, originalText);
+    }
+  } catch {
+    // A corrupt attachment must not prevent restoring the conversation.
+  }
   if ((!content && !images.length) || isInternalMessage(message, content)) {
     return null;
   }
@@ -196,6 +213,7 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
     role: role as RestoreDisplayMessage['role'],
     content,
     ...(images.length ? { images } : {}),
+    ...(historyDisplay ? { historyDisplay } : {}),
     ...(typeof timestamp === 'number' ? { timestamp } : {}),
     ...(usage ? { usage } : {}),
     ...(normalizedContextTokenEstimate ? { contextTokenEstimate: normalizedContextTokenEstimate } : {}),

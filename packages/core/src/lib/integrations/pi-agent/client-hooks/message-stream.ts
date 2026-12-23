@@ -4,7 +4,7 @@
  * 这个模块不依赖任何 Node.js 特定包，可以在客户端安全使用
  */
 
-import type { ChatImageReference } from '../../../../types/chat-image';
+import { parseChatFiles, type ChatImageReference } from '../../../../types/chat-image';
 
 import type { Dispatch, SetStateAction } from "react";
 import {
@@ -19,6 +19,7 @@ import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../typ
 import { normalizeAgentTokenUsage } from "../token-usage";
 import { API_BASE, parseSSE } from "./api";
 import type { SendMessageDeps } from "./message-send";
+import type { ClientMessageDisplay } from "./types";
 
 /**
  * runSendMessageStream 的依赖集合（SendMessageDeps 全集 + 流式专属字段）
@@ -36,7 +37,12 @@ export interface SendMessageStreamDeps extends SendMessageDeps {
 /**
  * 流式发送流程主体（原 sendMessageStream useCallback 函数体外移）
  */
-export async function runSendMessageStream(deps: SendMessageStreamDeps, message: string, images?: ChatImageReference[]): Promise<void> {
+export async function runSendMessageStream(
+	deps: SendMessageStreamDeps,
+	message: string,
+	images?: ChatImageReference[],
+	display?: ClientMessageDisplay,
+): Promise<void> {
 		const {
 			sessionIdRef,
 			projectContextRef,
@@ -61,6 +67,18 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 		if (restoreTargetRef.current) {
 			throw new Error("会话正在恢复，请稍后再发送消息。");
 		}
+
+		// 仅提取上传回执，原生 File 和展示正文始终留在当前渲染进程。
+		const receipts = display?.files.length
+			? display.files.map(({ name, path, size, mimeType }) => ({
+				name, path, size, ...(mimeType ? { mimeType } : {}),
+			}))
+			: undefined;
+		const chatFiles = parseChatFiles(
+			receipts ?? (!images?.length && message.startsWith('[附件:') ? [] : undefined),
+			message,
+			images,
+		);
 
     if (images?.length && projectContextRef.current?.entryType && projectContextRef.current.entryId) {
       const context = projectContextRef.current;
@@ -101,6 +119,7 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 			role: "user" as const,
 			content: message,
 			images,
+			...(display && { display }),
 			timestamp: Date.now(),
 		}]);
 
@@ -329,7 +348,8 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				const response = await sendAgentMessageStream({
 					sessionId: streamSessionId,
 					content: message,
-				images,
+					images,
+					...(chatFiles && { chatFiles }),
 					role: "user",
 					projectId: streamProjectContext?.projectId,
 					entryType: streamProjectContext?.entryType,
@@ -377,7 +397,8 @@ export async function runSendMessageStream(deps: SendMessageStreamDeps, message:
 				body: JSON.stringify({
 					role: "user",
 					content: message,
-				images,
+					images,
+					...(chatFiles && { chatFiles }),
 					projectId: streamProjectContext?.projectId,
 					entryType: streamProjectContext?.entryType,
 					entryId: streamProjectContext?.entryId,

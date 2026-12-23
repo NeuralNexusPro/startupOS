@@ -1,4 +1,4 @@
-import { ChatImageError, type ChatImageReference } from '../../types/chat-image';
+import { ChatImageError, type ChatFileReference, type ChatImageReference } from '../../types/chat-image';
 import { randomUUID } from 'node:crypto';
 import { BoundedFlowPort, FlowPortClosedError } from './flow-port';
 import type { AgentOutputEvent, ChannelFlowRuntimePort, ChannelInvocation, FlowPacket } from './types';
@@ -35,7 +35,8 @@ export interface ChannelSessionResolverPort {
 }
 
 export interface ChannelSessionMessageStorePort {
-  appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata, images?: ChatImageReference[]): Promise<void>;
+  appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata,
+    images?: ChatImageReference[], chatFiles?: ChatFileReference[]): Promise<void>;
   appendAssistantMessage(sessionId: string, content: string, usage?: AgentTokenUsage): Promise<void>;
 }
 
@@ -93,7 +94,10 @@ export class StreamingSessionRuntimeAdapter implements ChannelFlowRuntimePort {
         stage = 'persist.user';
         const { id, origin, connectorId, actorId, actorDisplayName, conversationId, conversationKind, occurredAt, receivedAt } = input.message;
         const channel = isImChannel(origin) ? { id, origin, connectorId, actorId, actorDisplayName, conversationId, conversationKind, occurredAt, receivedAt } : undefined;
-        await this.messages.appendUserMessage(session.sessionId, input.message.content.text ?? '', input.message.content.attachmentRefs ?? [], channel, ...(input.message.content.images?.length ? [input.message.content.images] : []));
+        const { text, attachmentRefs, images, chatFiles } = input.message.content;
+        const media: [ChatImageReference[]?, ChatFileReference[]?] = chatFiles
+          ? [images, chatFiles] : images?.length ? [images] : [];
+        await this.messages.appendUserMessage(session.sessionId, text ?? '', attachmentRefs ?? [], channel, ...media);
         let pendingWrites = Promise.resolve();
         if (disposed) return;
         stage = 'subscribe';

@@ -1,4 +1,4 @@
-import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
+import { ChatImageError, hasChatMessage, parseChatFiles, type ChatFileReference, type ChatImageReference } from '@originos/core/types/chat-image';
 import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
@@ -732,6 +732,7 @@ export class AgentSessionService {
         sessionId: string;
         content: string;
         images?: ChatImageReference[];
+        chatFiles?: ChatFileReference[];
         role?: string;
         projectId?: string;
         entryType?: RestoreAgentEntryType;
@@ -765,9 +766,10 @@ export class AgentSessionService {
           this.taskRuntimeIpc.rememberSession(session, event.sender);
           assertSessionMessageOwnership(session, request);
 
+          const chatFiles = parseChatFiles(request.chatFiles, request.content, request.images, request.role);
+          const agent = await agentManager.getOrRestoreAgentRuntime(session);
+          const images = await agent.prepareChatImages(request.images);
           if (this.channelIngress) {
-            const runtime = await agentManager.getOrRestoreAgentRuntime(session);
-            const images = await runtime.prepareChatImages(request.images);
             const sender = event.sender;
             const send = (payload: Record<string, unknown>): void => {
               if (!sender.isDestroyed()) sender.send(IPC_CHANNELS.AGENT_EVENT, payload);
@@ -779,6 +781,7 @@ export class AgentSessionService {
               session,
               content: request.content,
               images,
+              ...(chatFiles && { chatFiles }),
               streamId: request.streamId,
               send,
               onToolResult: async (toolEvent) => {
@@ -797,13 +800,13 @@ export class AgentSessionService {
             };
           }
 
-          const agent = await agentManager.getOrRestoreAgentRuntime(session);
-          const images = await agent.prepareChatImages(request.images);
-
           await agentSessionService.addMessage(request.sessionId, {
             role: (request.role || 'user') as 'user' | 'assistant' | 'system' | 'tool' | 'toolResult',
             content: request.content,
-            ...(images.length ? { metadata: { images } } : {}),
+            ...(images.length || chatFiles ? { metadata: {
+              ...(images.length > 0 && { images }),
+              ...(chatFiles && { chatFiles }),
+            } } : {}),
           }, request.projectId);
 
           const sender = event.sender;

@@ -1,4 +1,4 @@
-import type { ChatImageReference } from '../../types/chat-image';
+import { parseChatFiles, parseChatImages, type ChatFileReference, type ChatImageReference } from '../../types/chat-image';
 import { withChannelFileWorkingDirectory } from '../../lib/integrations/pi-agent/channel-file-reply';
 import { withChannelMessageSource } from '../../lib/integrations/pi-agent/channel-message-source';
 import path from 'node:path';
@@ -94,14 +94,18 @@ export class PiAgentChannelSessionGateway implements ChannelSessionProvisionerPo
     };
   }
 
-  async appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata, images?: ChatImageReference[]): Promise<void> {
+  async appendUserMessage(sessionId: string, content: string, attachmentRefs: readonly string[], channel?: ChannelMessageMetadata,
+    imageRefs?: ChatImageReference[], fileRefs?: ChatFileReference[]): Promise<void> {
     const projectId = this.requiredProjectId(sessionId);
+    const images = parseChatImages(imageRefs);
+    const chatFiles = parseChatFiles(fileRefs, content, images);
     const saved = await this.dependencies.addMessage(sessionId, {
       role: 'user',
       content,
-      ...(attachmentRefs.length > 0 || channel || images?.length ? { metadata: {
+      ...(attachmentRefs.length > 0 || channel || images.length || chatFiles ? { metadata: {
         ...(attachmentRefs.length > 0 ? { attachmentRefs: [...attachmentRefs] } : {}),
-        ...(images?.length ? { images } : {}),
+        ...(images.length ? { images } : {}),
+        ...(chatFiles && { chatFiles }),
         ...(channel ? { channel: { ...channel } } : {}),
       } } : {}),
     }, projectId);

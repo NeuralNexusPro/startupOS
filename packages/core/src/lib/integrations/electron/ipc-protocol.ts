@@ -19,6 +19,8 @@ export const IPC_CHANNELS = {
   WORKSPACE_FILE_WRITE: 'workspace:file:write',
   WORKSPACE_FILE_DELETE: 'workspace:file:delete',
   WORKSPACE_FILE_UPLOAD: 'workspace:file:upload',
+  SESSION_ATTACHMENT_STAT: 'workspace:session-attachment:stat',
+  SESSION_ATTACHMENT_IMAGE: 'workspace:session-attachment:image',
   ENTRY_EXPORT: 'entry:export',
   AGENT_START: 'agent:start',
   AGENT_STOP: 'agent:stop',

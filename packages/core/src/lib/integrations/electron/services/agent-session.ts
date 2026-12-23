@@ -1,4 +1,4 @@
-import type { ChatImageReference } from '../../../../types/chat-image';
+import type { ChatFileReference, ChatImageReference } from '../../../../types/chat-image';
 import { getIpcRenderer, isElectron } from '../env';
 import { IPC_CHANNELS, type IpcResponse } from '../ipc-protocol';
 import type { AgentSession } from '../../../../types/agent';
@@ -247,6 +247,7 @@ export async function sendAgentMessageStream(request: {
   sessionId: string;
   content: string;
   images?: ChatImageReference[];
+  chatFiles?: ChatFileReference[];
   role?: string;
   projectId?: string;
   entryType?: RestoreAgentEntryType;
@@ -266,6 +267,7 @@ export async function sendAgentMessageStream(request: {
     body: JSON.stringify({
       content: request.content,
       images: request.images,
+      chatFiles: request.chatFiles,
       role: request.role,
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(request.entryType ? { entryType: request.entryType } : {}),

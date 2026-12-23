@@ -1,4 +1,4 @@
-import { parseChatImages } from '../../types/chat-image';
+import { parseChatFiles, parseChatImages } from '../../types/chat-image';
 import {
   CHANNEL_PROTOCOL_VERSION,
   type AgentOutputEvent,
@@ -30,6 +30,10 @@ export function validateChannelInboundMessage(message: ChannelInboundMessage): C
   const text = message.content.text ?? '';
   const attachments = message.content.attachmentRefs ?? [];
   const images = parseChatImages(message.content.images);
+  if (message.content.chatFiles !== undefined) {
+    if (message.origin !== 'originos-ui') throw new Error('CHANNEL_ATTACHMENTS_INVALID');
+    parseChatFiles(message.content.chatFiles, text, images);
+  }
   if (!text.trim() && attachments.length === 0 && images.length === 0) throw new Error('CHANNEL_CONTENT_EMPTY');
   if (text.length > MAX_TEXT_LENGTH) throw new Error('CHANNEL_TEXT_TOO_LONG');
   if (attachments.length > MAX_ATTACHMENTS || attachments.some((item) => !item || item.length > 2_048)) {

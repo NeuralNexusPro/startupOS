@@ -7,6 +7,7 @@ import type {
   WorkspaceUploadRequest,
   WorkspaceUploadResponse,
 } from '@originos/core/lib/integrations/electron';
+import { readSessionAttachment } from '@originos/core/lib/features/agent';
 import { getDataRoot, getMonorepoRoot } from '@originos/core/lib/paths';
 import { loadSkills } from '@originos/core/lib/integrations/pi-agent/core/skills';
 import { recordUploads } from '@originos/core/lib/integrations/pi-agent/upload-tracker';
@@ -202,6 +203,24 @@ export class WorkspaceService {
         }
       }
     );
+
+    for (const [channel, mode] of [
+      [IPC_CHANNELS.SESSION_ATTACHMENT_STAT, 'stat'],
+      [IPC_CHANNELS.SESSION_ATTACHMENT_IMAGE, 'image'],
+    ] as const) {
+      ipcMain.handle(channel, async (_event, request: unknown): Promise<IpcResponse> => {
+        try {
+          const data = await readSessionAttachment(request, mode);
+          return { success: true, data, timestamp: new Date().toISOString() };
+        } catch {
+          return {
+            success: false,
+            error: { code: 'NOT_FOUND', message: '附件不存在或无法读取' },
+            timestamp: new Date().toISOString(),
+          };
+        }
+      });
+    }
 
     // ── Workspace File Read ───────────────────────────────────
 

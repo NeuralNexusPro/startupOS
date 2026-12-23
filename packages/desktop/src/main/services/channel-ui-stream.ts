@@ -1,4 +1,4 @@
-import type { ChatImageReference } from '@originos/core/types/chat-image';
+import type { ChatFileReference, ChatImageReference } from '@originos/core/types/chat-image';
 import { randomUUID } from 'node:crypto';
 import type { AgentSession } from '@originos/core/types';
 import type { AgentTokenUsage } from '@originos/core/types';
@@ -18,6 +18,7 @@ interface UiChannelStreamRequest {
   session: AgentSession;
   content: string;
   images?: ChatImageReference[];
+  chatFiles?: ChatFileReference[];
   streamId?: string;
   send(payload: Record<string, unknown>): void;
   onToolResult?(event: Extract<AgentOutputEvent, { type: 'tool_result' }>): Promise<void> | void;
@@ -133,7 +134,11 @@ export async function runUiChannelStream(request: UiChannelStreamRequest): Promi
         connectorId: 'desktop',
         conversationId: session.sessionId,
         actorId: session.projectContext.userId ?? 'local-user',
-        content: { text: request.content, ...(request.images?.length ? { images: request.images } : {}) },
+        content: {
+          text: request.content,
+          ...(request.images?.length ? { images: request.images } : {}),
+          ...(request.chatFiles && { chatFiles: request.chatFiles }),
+        },
         receivedAt: new Date().toISOString(),
       },
       target: toUiChannelTarget(session),

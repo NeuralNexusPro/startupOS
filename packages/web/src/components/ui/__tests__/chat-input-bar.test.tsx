@@ -13,7 +13,7 @@ import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 import { ChatInputBar } from '../chat-input-bar';
 
 const image = { name: 'screenshot.png', size: 123, mimeType: 'image/png' };
-const textbox = () => screen.getByRole('textbox', { name: '消息' });
+const textbox = (): HTMLTextAreaElement => screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' });
 const send = () => screen.getByRole('button', { name: '发送消息' });
 const typeDraft = (value: string) =>
   fireEvent.change(textbox(), { target: { value } });
@@ -234,6 +234,26 @@ describe('ChatInputBar', () => {
         supportsVision
       />
     );
+    fireEvent.click(send());
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(''));
+  });
+
+  it('allows document-only sends on opt-in after upload and still checks mixed messages for vision support', async () => {
+    const onSubmit = vi.fn();
+    const doc = { name: 'part.step', path: 'part.step', size: 10 };
+    const props = { onSubmit, allowFileOnly: true, supportsVision: false, uploadedFiles: [doc] };
+    const { rerender } = render(<ChatInputBar {...props} uploadedFiles={[]} />);
+    expect(send()).toBeDisabled();
+    rerender(<ChatInputBar {...props} uploading />);
+    expect(send()).toBeDisabled();
+    rerender(<ChatInputBar {...props} uploadError="上传失败" />);
+    fireEvent.keyDown(textbox(), { key: 'Enter' });
+    expect(send()).toBeDisabled();
+    rerender(<ChatInputBar {...props} uploadedFiles={[doc, image]} />);
+    fireEvent.click(send());
+    expect(screen.getByText('当前模型不支持图片识别')).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+    rerender(<ChatInputBar {...props} />);
     fireEvent.click(send());
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(''));
   });
