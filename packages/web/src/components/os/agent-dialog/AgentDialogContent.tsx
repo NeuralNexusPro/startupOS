@@ -383,12 +383,20 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
 
   // Presentation only: the greeting must not create a turn or make an empty
   // session non-reusable. Session lifecycle checks keep using real messages.
-  const displayMessages: Message[] = welcome && sessionId && !agentMessages?.length && !switching
+  const [welcomedSessionId, setWelcomedSessionId] = useState<string | null>(null);
+  const showWelcome = welcome && sessionId && !switching
+    && (!agentMessages?.length || welcomedSessionId === sessionId);
+  useLayoutEffect(() => {
+    // Keep a visible greeting through the first turn, but never add one to restored history.
+    if (!switching) setWelcomedSessionId(showWelcome ? sessionId : null);
+  }, [sessionId, showWelcome, switching]);
+
+  const displayMessages: Message[] = showWelcome && welcome
     ? [{
       id: `assistant-welcome-${agentId}`,
       role: 'assistant',
       content: welcome,
-    }]
+    }, ...messages]
     : messages;
 
   const hasUserMessages = messages.some((message) => message.role === 'user');

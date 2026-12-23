@@ -62,7 +62,7 @@ function seedWorkspace(): void {
 
 const agent = {
   isRunning: false, isThinking: false, isRestoring: false, uiState: {},
-  messages: [] as RestoreAgentSessionResult['messages'],
+  messages: [] as Array<RestoreAgentSessionResult['messages'][number] & { isStreaming?: boolean }>,
   sendMessageStream: vi.fn(async (_message: string) => {}),
   subscribe(listener: (event: ClientAgentEvent) => void): () => void {
     listeners.add(listener);
@@ -282,6 +282,33 @@ it.each(['agent', 'assistant', 'role-agent'])('AC8 %s 只展示 Agent.md 指定�
   expect(agent.messages).toEqual([]);
   expect(readAgent).toHaveBeenCalledWith(agentId);
   expect(readAgent).toHaveBeenCalledTimes(1);
+});
+
+it('AC8 助手首条消息与流式回复保留已展示的欢迎语，恢复历史时不带入', async () => {
+  readAgent.mockResolvedValue(configured('auto'));
+  const props = { agentId, agentName: '规划师', agentType: 'assistant' };
+  const { rerender } = render(<AgentDialogContent {...props} />);
+  expect(await screen.findByText(welcome)).toBeVisible();
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '继续规划' } });
+  fireEvent.click(button('发送消息'));
+  await waitFor(() => expect(agent.sendMessageStream).toHaveBeenCalledTimes(1));
+  expect(agent.sendMessageStream.mock.calls[0]?.[0]).toBe('继续规划');
+
+  const user = { role: 'user', content: '继续规划' } as const;
+  agent.messages = [user];
+  rerender(<AgentDialogContent {...props} />);
+  expect(screen.getByText(welcome).compareDocumentPosition(screen.getByText(user.content)))
+    .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  for (const isStreaming of [true, false]) {
+    agent.messages = [user, { role: 'assistant', content: '下一步', isStreaming }];
+    rerender(<AgentDialogContent {...props} />);
+    expect(screen.getByText(welcome)).toBeVisible();
+    expect(screen.getByText('下一步')).toBeVisible();
+  }
+  await act(async () => { fireEvent.click(button('历史计划')); });
+  expect(screen.getByText('上次提交的任务')).toBeVisible();
+  expect(screen.queryByText(welcome)).toBeNull();
+  expect(agent.sendMessageStream).toHaveBeenCalledTimes(1);
 });
 
 it.each(['auto', 'off'])('AC7–9 %s 恢复历史后以真实消息为准，只有 auto 可手动重放结果', async (mode) => {
