@@ -19,6 +19,7 @@ export const IPC_CHANNELS = {
   AGENT_ABORT: 'agent:abort',
   AGENT_EVENT: 'agent:event',
   AGENT_EXIT: 'agent:exit',
+  AGENT_SESSION_WINDOW: 'agent:session:window',
   AGENT_TASK_CREATE: 'agent:task:create',
   AGENT_TASK_GET: 'agent:task:get',
   AGENT_TASK_CONTROL: 'agent:task:control',

@@ -44,6 +44,46 @@ describe('channel protocol', () => {
     expect(() => validateChannelRuntimeTarget({ kind: 'agent', id: '../escape' })).toThrow('CHANNEL_TARGET_ID_INVALID');
   });
 
+  it('accepts only UI upload receipts that reproduce the document prefix and ordered images', () => {
+    const document = { name: 'a、b (1).txt', path: 'a、b (1).txt', size: 0 };
+    const images = [
+      { path: 'p.png', mimeType: 'image/png' as const },
+      { path: 'q.jpg', mimeType: 'image/jpeg' as const },
+    ];
+    const photos = images.map(({ path }) => ({ name: path, path, size: 5 }));
+    const text = '[附件: a、b (1).txt (a、b (1).txt)]\n  read';
+    const content = { text, images, chatFiles: [document, ...photos] };
+    const ui = message({ origin: 'originos-ui', content });
+    expect(validateChannelInboundMessage(ui)).toEqual(ui);
+    expect(() => validateChannelInboundMessage(message({ content }))).toThrow('CHANNEL_ATTACHMENTS_INVALID');
+    for (const invalid of [
+      { images: [...images].reverse() }, { images: [] }, { text: text.replace('\n', ' ') },
+      { images: images.map(image => ({ ...image, name: 'other' })) },
+      { images: images.map(image => ({ ...image, mimeType: 'image/gif' as const })) },
+    ]) {
+      expect(() => validateChannelInboundMessage({ ...ui, content: { ...content, ...invalid } })).toThrow('不匹配');
+    }
+  });
+
+  it('rejects unsafe basenames, additional payload fields, invalid sizes, MIME and oversized lists', () => {
+    const file = { name: 'a.txt', path: 'a.txt', size: 1 };
+    const check = (chatFiles: typeof file[]) => validateChannelInboundMessage(message({
+      origin: 'originos-ui',
+      content: { text: `[附件: ${chatFiles.map(f => `${f.name} (${f.path})`).join('、')}]\n`, chatFiles },
+    }));
+    for (const name of ['', '.', '..', '../a', 'a/b', 'C:txt', 'a\\b', 'a\nb', 'a\0b', 'NUL.txt', 'a'.repeat(256)]) {
+      expect(() => check([{ ...file, name, path: name }])).toThrow('无效');
+    }
+    for (const extra of [
+      { name: 'b.txt' }, { size: -1 }, { size: 1.5 }, { size: NaN }, { size: 500 * 1024 * 1024 + 1 },
+      { mimeType: 'data:base64' }, { mimeType: 'text/plain\nheader' }, { mimeType: 'image/svg+xml' },
+      { source: new File(['secret'], 'a.txt') }, { data: 'aW5saW5l' }, { base64: 'aW5saW5l' },
+    ]) {
+      expect(() => check([{ ...file, ...extra }])).toThrow();
+    }
+    expect(() => check(Array.from({ length: 101 }, () => file))).toThrow('无效');
+  });
+
   it('passes validated messages to an injected runtime and preserves event order', async () => {
     const expected: AgentOutputEvent[] = [
       { type: 'accepted', sessionId: 'session-1' },

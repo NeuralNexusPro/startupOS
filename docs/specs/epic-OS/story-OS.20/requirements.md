@@ -97,7 +97,7 @@ Skill、Agent 与 RoleAgent 窗体必须通过同一会话切换语义处理历�
 - 点击当前 Session：幂等，不重复 restore，不清空消息。
 - 空消息 Session：成功恢复为空状态，不自动发送欢迎语。
 - 已删除 Session：从列表移除并提示，不创建同 ID 新 Session。
-- 正在流式生成：切换前先 abort/settle 当前流，迟到事件按 Session ID 丢弃。
+- 原单会话入口在切换前先停止或等候当前流结束，按会话标识丢弃迟到事件。普通助手接入 [OS.26](../story-OS.26/requirements.md) 后，切换只改变前台选择，原会话保留自己的执行。
 - 活跃 tool call：首版不迁移进程内 tool promise；按 runtime 契约恢复为可解释状态。
 - 超长历史：加载数据和渲染必须有界，不能造成窗体未响应。
 - 关闭并重开窗体：能够再次选择并恢复同一历史 Session。

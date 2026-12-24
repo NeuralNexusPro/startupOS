@@ -663,15 +663,18 @@ describe('usePiAgent stream isolation', () => {
 
   it('TC-U4/TC-I1 restores B, removes A subscription, and sends the next turn only to B', async () => {
     const { result } = renderHook(() => usePiAgent());
+    const source = new File(['A'], 'a.txt');
+    const display = { text: 'A request', files: [{ name: source.name, path: 'a.txt', size: source.size, source }] };
 
     await act(async () => {
       await result.current.initialize('session-a', {
         ...projectContext,
         projectId: 'skill-a',
       }, {});
-      void result.current.sendMessageStream('A request');
+      await result.current.sendMessageStream('[附件: a.txt (a.txt)]\nA request', [], display);
     });
 
+    expect(result.current.messages?.[0]?.display?.files[0]?.source).toBe(source);
     await waitFor(() => {
       expect(sendAgentMessageStreamMock).toHaveBeenCalledTimes(1);
       // The hook keeps its session-scoped task listener alongside the stream listener.
@@ -720,6 +723,7 @@ describe('usePiAgent stream isolation', () => {
     expect(result.current.messages?.map((message) => message.content)).toEqual([
       'session-b history',
     ]);
+    expect(result.current.messages?.[0]).not.toHaveProperty('display');
 
     await act(async () => {
       void result.current.sendMessageStream('B request');

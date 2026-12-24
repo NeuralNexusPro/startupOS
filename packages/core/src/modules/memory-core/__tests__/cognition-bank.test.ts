@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { CognitionBank, resolveCognitionBankDirectory } from '../bank';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CognitionBank, resolveCognitionBankDirectory, type RetainInput } from '../bank';
 
 const temporaryDirectories: string[] = [];
 
@@ -13,6 +13,7 @@ function createDataRoot(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -140,5 +141,82 @@ describe('CognitionBank', () => {
     expect(bank.list()).toHaveLength(1);
     expect(fs.readdirSync(bank.directory).some((name) => name.startsWith('records.corrupt-'))).toBe(true);
     expect(() => JSON.parse(fs.readFileSync(bank.filePath, 'utf8'))).not.toThrow();
+  });
+});
+
+describe('CognitionBank.retainMany', () => {
+  function fact(id: string, content = 'one fact'): RetainInput {
+    return {
+      kind: 'world_fact', content,
+      evidence: { id, source: 'document', sourceId: 'doc', excerpt: 'token=hidden-value', observedAt: '2026-01-01T00:00:00Z' },
+    };
+  }
+
+  it('merges in order with one read, atomic replacement and identical version, skipping exact replays', () => {
+    const bank = new CognitionBank({ scope: 'agent', ownerId: 'a', dataRoot: createDataRoot() });
+    const first = bank.retain({ ...fact('a'), status: 'active', tags: ['old'] });
+    const read = vi.spyOn(fs, 'readFileSync');
+    const write = vi.spyOn(fs, 'writeFileSync');
+    const rename = vi.spyOn(fs, 'renameSync');
+    const inputs: RetainInput[] = [
+      { ...fact('b', '  ONE  Fact  '), tags: ['new', 'old'], confidence: 2 },
+      { ...fact('c', 'password=hidden-value'), confidence: -1 },
+      fact('a'), fact('d', 'password=other-value'),
+    ];
+    const retained = bank.retainMany(inputs);
+    expect(read.mock.calls.map(([file]) => file)).toEqual([bank.filePath]);
+    expect(rename.mock.calls).toEqual([[`${bank.filePath}.${process.pid}.tmp`, bank.filePath]]);
+    expect(write).toHaveBeenCalledTimes(2);
+    const version = String(write.mock.calls[1]![0]);
+    expect(path.dirname(version)).toBe(path.join(bank.directory, 'versions'));
+    const serialized = fs.readFileSync(bank.filePath, 'utf8');
+    expect(fs.readFileSync(version, 'utf8')).toBe(serialized);
+    expect(serialized).not.toContain('hidden-value');
+    expect(serialized).not.toContain('other-value');
+    expect(retained.map((record) => record.id)).toEqual([first.id, retained[1]!.id, first.id, retained[1]!.id]);
+    const records = bank.list();
+    expect(records).toMatchObject([
+      { status: 'active', proofCount: 2, tags: ['old', 'new'], confidence: 1, evidence: [{ id: 'a' }, { id: 'b' }] },
+      { content: 'password=[REDACTED]', proofCount: 2, confidence: 0.5, evidence: [{ id: 'c' }, { id: 'd' }] },
+    ]);
+    bank.retainMany(inputs);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(bank.list()).toEqual(records);
+  });
+
+  it('does not replace a retracted record, mutate the file on invalid input, or swallow write failures', () => {
+    const bank = new CognitionBank({ scope: 'agent', ownerId: 'a', dataRoot: createDataRoot() });
+    const read = vi.spyOn(fs, 'readFileSync');
+    expect(bank.retainMany([])).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+    bank.retainMany([{ ...fact('prior'), status: 'retracted' }, fact('next')]);
+    expect(bank.list().map((item) => item.status)).toEqual(['retracted', 'candidate']);
+    const before = fs.readFileSync(bank.filePath);
+    const invalid = fact('bad');
+    invalid.evidence.excerpt = 'x'.repeat(4097);
+    expect(() => bank.retainMany([fact('new'), invalid])).toThrow('4096');
+    expect(() => bank.retainMany([fact('new'), fact('bad', ' ')])).toThrow('must not be empty');
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('replace failed'); });
+    expect(() => bank.retainMany([fact('new')])).toThrow('replace failed');
+    expect(fs.readFileSync(bank.filePath)).toEqual(before);
+    expect(fs.readdirSync(path.join(bank.directory, 'versions'))).toHaveLength(1);
+    bank.retainMany([fact('new')]);
+    expect(bank.list()[1]?.proofCount).toBe(2);
+  });
+
+  it('repairs a failed version from the latest data without repeating the primary replacement', () => {
+    const bank = new CognitionBank({ scope: 'agent', ownerId: 'a', dataRoot: createDataRoot() });
+    const versionDir = path.join(bank.directory, 'versions');
+    fs.mkdirSync(bank.directory, { recursive: true });
+    fs.writeFileSync(versionDir, 'blocked');
+    const replace = vi.spyOn(fs, 'renameSync');
+    expect(() => bank.retainMany([fact('a'), fact('b')])).toThrow();
+    expect(bank.list()[0]?.proofCount).toBe(2);
+    fs.unlinkSync(versionDir);
+    bank.retainMany([fact('a'), fact('b')]);
+    expect(replace).toHaveBeenCalledOnce();
+    const versions = fs.readdirSync(versionDir);
+    expect(versions).toHaveLength(1);
+    expect(fs.readFileSync(path.join(versionDir, versions[0]!))).toEqual(fs.readFileSync(bank.filePath));
   });
 });

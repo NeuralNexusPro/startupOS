@@ -5,10 +5,13 @@
 'use client';
 
 import { useMemo, useCallback } from 'react';
-import { useAppWindowStore } from '@/store/appWindowStore';
-import { AppWindowData, AppWindowPosition } from '@originos/core/types';
+
 import { isElectron } from '@originos/core/lib/integrations/electron';
-import { closeNativeWindow, focusNativeWindow, maximizeNativeWindow, minimizeNativeWindow } from '@originos/core/lib/integrations/electron/window';
+import { focusNativeWindow, maximizeNativeWindow, minimizeNativeWindow } from '@originos/core/lib/integrations/electron/window';
+import { AppWindowData, AppWindowPosition } from '@originos/core/types';
+
+import { AppWindowManager } from '@/services/AppWindowManager';
+import { useAppWindowStore } from '@/store/appWindowStore';
 
 export interface UseAppWindowOptions {
   windowId: string;
@@ -56,14 +59,7 @@ export function useAppWindow(options: UseAppWindowOptions): UseAppWindowReturn {
     [window]
   );
 
-  const close = useCallback(() => {
-    if (window?.metadata?.['renderMode'] === 'native' && isElectron()) {
-      void closeNativeWindow(windowId).catch((error: unknown) => {
-        console.error('[useAppWindow] native window close failed:', error);
-      });
-    }
-    store.closeWindow(windowId);
-  }, [store, window, windowId]);
+  const close = useCallback(() => AppWindowManager.getInstance().closeWindow(windowId), [windowId]);
 
   const minimize = useCallback(() => {
     if (window?.metadata?.['renderMode'] === 'native' && isElectron()) {

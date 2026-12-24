@@ -5,7 +5,7 @@
  * 重建 Patterns.md（可随时重建，无状态）。
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import type { ArchivalEntry, ArchivalMemory } from '../../../../../modules/memory-core/archival/archival-memory';
 
@@ -22,13 +22,22 @@ export type PatternSummarizer = (input: PatternSummaryInput) => Promise<string>;
 
 export class PatternRenderer {
   private readonly snapshotPath: string;
-  private readonly archival: ArchivalMemory;
+  private readonly archival: Pick<ArchivalMemory, 'getAll'>;
   private readonly summarizer: PatternSummarizer;
 
-  constructor(agentDir: string, archival: ArchivalMemory, summarizer: PatternSummarizer = summarizeWithAgent) {
+  constructor(agentDir: string, archival: Pick<ArchivalMemory, 'getAll'>, summarizer: PatternSummarizer = summarizeWithAgent) {
     this.snapshotPath = path.join(agentDir, 'Patterns.md');
     this.archival = archival;
     this.summarizer = summarizer;
+  }
+
+  private readSnapshot(): string | undefined {
+    try {
+      return readFileSync(this.snapshotPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   async regenerate(): Promise<void> {
@@ -53,7 +62,10 @@ export class PatternRenderer {
       return;
     }
 
+    const before = this.readSnapshot();
     const summary = await this.summarizer({ positives, negatives, reflections });
+    // The user or a different session may have edited, created or removed the file.
+    if (this.readSnapshot() !== before) return;
     const cleanSummary = summary.trim();
     if (cleanSummary.length > 0) {
       lines.push(cleanSummary.replace(/^#\s+Experience Patterns\s*/i, '').trim());
@@ -62,7 +74,7 @@ export class PatternRenderer {
       return;
     }
 
-    if (existsSync(this.snapshotPath) && readFileSync(this.snapshotPath, 'utf-8').trim()) {
+    if (before?.trim()) {
       return;
     }
 
@@ -80,8 +92,8 @@ async function summarizeWithAgent(input: PatternSummaryInput): Promise<string> {
       messages: [{ role: 'user', content: buildSummaryPrompt(input), timestamp: Date.now() }],
     });
     return extractText(result.content);
-  } catch (error) {
-    console.error('[PatternRenderer] Agent summary failed:', error);
+  } catch {
+    console.warn('[PatternRenderer] SUMMARY_FAILED');
     return '';
   }
 }

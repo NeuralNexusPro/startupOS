@@ -5,16 +5,22 @@
  * Get statistics for a project
  */
 
-import { NextRequest, NextResponse } from 'next/server';
-import { agentSessionService } from '@originos/core/lib/features/agent';
+import { NextResponse } from 'next/server';
+
+import { AgentSessionService, agentSessionService } from '@originos/core/lib/features/agent';
+
+import { legacyRoute, visibleSessions, legacyFailure } from '../../legacy';
+
 import type { ApiResponse } from '@originos/core/types';
 
-export async function GET(
-  _request: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> },
-) {
+// Reuse Core's aggregation with exactly the same authorized rows as the list API.
+class LegacyStatistics extends AgentSessionService {
+  override listSessions = visibleSessions;
+}
+const legacyStatistics = new LegacyStatistics();
+
+export const GET = legacyRoute(async (_request, sessionId) => {
   try {
-    const { sessionId } = await params;
     const session = await agentSessionService.getSession(sessionId);
 
     if (!session) {
@@ -32,7 +38,7 @@ export async function GET(
     }
 
     const projectId = session.projectContext.projectId;
-    const statistics = await agentSessionService.getProjectStatistics(projectId);
+    const statistics = await legacyStatistics.getProjectStatistics(projectId);
 
     return NextResponse.json<ApiResponse>(
       {
@@ -41,19 +47,7 @@ export async function GET(
         timestamp: new Date().toISOString(),
       },
     );
-  } catch (error) {
-    console.error('Error getting statistics:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: 500 },
-    );
+  } catch {
+    return legacyFailure();
   }
-}
+});

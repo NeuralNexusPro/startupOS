@@ -1,13 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CHAT_IMAGE_LIMITS, type ChatImageReference } from '../../types/chat-image';
+import { CHAT_FILE_LIMITS, composeChatAttachments, type ChatFileReference, type ChatImageReference } from '../../types/chat-image';
 import { uploadWorkspaceFiles } from '../integrations/electron/services/workspace';
+import type { ClientMessageDisplay } from '../integrations/pi-agent/client-hooks/types';
 
-export interface UploadedFile {
-  name: string;
-  path: string;
-  size: number;
-  mimeType?: string;
-}
+export { composeChatAttachments };
+export type UploadedFile = ChatFileReference;
 
 export type UploadState = 'idle' | 'uploading' | 'done' | 'error';
 
@@ -26,8 +23,6 @@ export interface UseFileUploadOptions {
   /** Allowed MIME type patterns (e.g. ['image/*', 'application/pdf']) */
   allowedTypes?: string[];
 }
-
-const DEFAULT_MAX_SIZE = 500 * 1024 * 1024; // 500MB
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -90,32 +85,6 @@ export function relativeUploadPath(filePath: string, basePath: string): string {
   return relative;
 }
 
-export function composeChatAttachments(content: string, files: UploadedFile[]) {
-  const images: ChatImageReference[] = [];
-  const documents: UploadedFile[] = [];
-  let bytes = 0;
-  for (const file of files) {
-    const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
-    const knownTypes: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
-    const mimeType = file.mimeType || knownTypes[extension];
-    if (mimeType?.startsWith('image/') || /^(avif|bmp|svg|heic|heif|tiff?)$/.test(extension)) {
-      if (!mimeType || !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(mimeType)) {
-        throw new Error('不支持的图片类型');
-      }
-      bytes += file.size;
-      if (file.size > CHAT_IMAGE_LIMITS.maxBytes) throw new Error('单张图片不能超过 10 MiB');
-      images.push({ path: file.path, name: file.name, mimeType: mimeType as ChatImageReference['mimeType'] });
-    } else documents.push(file);
-  }
-  if (images.length > CHAT_IMAGE_LIMITS.maxCount || bytes > CHAT_IMAGE_LIMITS.maxTotalBytes) {
-    throw new Error('每次最多发送 10 张图片，总大小不能超过 20 MiB');
-  }
-  return {
-    content: documents.length ? `[附件: ${documents.map(file => `${file.name} (${file.path})`).join('、')}]\n${content}` : content,
-    images,
-  };
-}
-
 export type FileUploadHandler = (files?: File[]) => Promise<void>;
 
 export function useFileUpload(options: UseFileUploadOptions): FileUploadHandler {
@@ -142,7 +111,7 @@ export function useFileUpload(options: UseFileUploadOptions): FileUploadHandler 
       let failed = false;
       try {
         let validationError: Error | undefined;
-        if (!validateFiles(files, captured.maxSize ?? DEFAULT_MAX_SIZE, captured.allowedTypes, error => { validationError = error; })) {
+        if (!validateFiles(files, captured.maxSize ?? CHAT_FILE_LIMITS.maxBytes, captured.allowedTypes, error => { validationError = error; })) {
           throw validationError;
         }
         const result = await uploadWorkspaceFiles({ basePath: base, files: await Promise.all(files.map(async file => ({
@@ -184,7 +153,12 @@ export function useFileUpload(options: UseFileUploadOptions): FileUploadHandler 
 
 /** Draft-scoped attachments, including late upload completions and in-flight sends. */
 export function useChatAttachments(basePath: UseFileUploadOptions['basePath'], draftKey: string, useUpload: typeof useFileUpload = useFileUpload) {
-  const drafts = useRef(new Map<string, { files: UploadedFile[]; failed: File[]; error: string | null; state: UploadState }>());
+  const drafts = useRef(new Map<string, {
+    files: Array<{ file: UploadedFile; source?: File }>;
+    failed: File[];
+    error: string | null;
+    state: UploadState;
+  }>());
   const [, refresh] = useState(0);
   const getDraft = (key: string) => {
     let draft = drafts.current.get(key);
@@ -194,7 +168,8 @@ export function useChatAttachments(basePath: UseFileUploadOptions['basePath'], d
   const draft = getDraft(draftKey);
   const handleUpload = useUpload({ basePath, draftKey,
     onUploaded: (files, sourceFiles) => {
-      draft.files.push(...files);
+      // Receipts may be renamed on upload. Pair by position within this batch.
+      files.forEach((file, index) => draft.files.push({ file, source: sourceFiles?.[index] }));
       draft.failed = draft.failed.filter(file => !sourceFiles?.includes(file));
       if (!draft.failed.length) draft.error = null;
       refresh(n => n + 1);
@@ -207,7 +182,13 @@ export function useChatAttachments(basePath: UseFileUploadOptions['basePath'], d
     onStateChange: state => { draft.state = state; refresh(n => n + 1); },
   });
   return {
-    uploadedFiles: [...draft.files, ...draft.failed.map(file => ({ name: `${file.name}（上传失败，点击附件重试）`, path: '', size: file.size, mimeType: file.type }))],
+    get sentFiles(): ClientMessageDisplay['files'] {
+      return draft.files.flatMap(({ file, source }) => source ? [{ ...file, source }] : []);
+    },
+    uploadedFiles: [
+      ...draft.files.map(({ file }) => file),
+      ...draft.failed.map(file => ({ name: `${file.name}（上传失败，点击附件重试）`, path: '', size: file.size, mimeType: file.type })),
+    ],
     uploadError: draft.error, uploading: draft.state === 'uploading',
     handleUpload: (files?: File[]) => handleUpload(files ?? (draft.failed.length ? [...draft.failed] : undefined)),
     onRemoveFile: (index: number) => {
@@ -222,7 +203,7 @@ export function useChatAttachments(basePath: UseFileUploadOptions['basePath'], d
     submit: async (content: string, send: (content: string, images: ChatImageReference[]) => void | boolean | Promise<void | boolean>) => {
       if (draft.state === 'uploading' || draft.failed.length || draft.error) return false;
       const files = [...draft.files];
-      const message = composeChatAttachments(content, files);
+      const message = composeChatAttachments(content, files.map(({ file }) => file));
       if (!message.content.trim() && !message.images.length) return false;
       const accepted = await send(message.content, message.images);
       if (accepted === false) return false;

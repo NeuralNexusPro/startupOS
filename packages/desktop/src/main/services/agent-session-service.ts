@@ -1,4 +1,4 @@
-import { ChatImageError, hasChatMessage, type ChatImageReference } from '@originos/core/types/chat-image';
+import { ChatImageError, hasChatMessage, parseChatFiles, type ChatFileReference, type ChatImageReference } from '@originos/core/types/chat-image';
 import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../ipc-protocol';
 import type { IpcResponse } from '@originos/core/lib/integrations/electron';
@@ -7,7 +7,7 @@ import {
   createPresentationToolReceipt,
 } from '@originos/core/lib/features/agent';
 import { persistRuntimeLLMConfig } from '@originos/core/lib/features/user-config';
-import { agentManager } from '@originos/core/lib/features/agent/server';
+import { agentManager, assistantWindowService } from '@originos/core/lib/features/agent/server';
 import { createAutoModel } from '@originos/core/lib/integrations/pi-agent/server-config';
 import { extractDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import { getVisibleStreamDelta, reconcileFinalStreamContent } from '@originos/core/lib/integrations/pi-agent/stream-dedupe';
@@ -24,6 +24,7 @@ import { existsSync, readFileSync } from 'fs';
 import { StreamEventBatcher } from './stream-event-batcher';
 import { applyAssistantMessageEnd } from './assistant-stream-state';
 import { processHealthMonitor } from './process-health-monitor';
+import { handleLegacySession, legacySessionDenied } from './legacy-session-ipc';
 import { AssistantSessionOwnership } from './assistant-session-ownership';
 import type { ChannelFlowMessageIngress } from '@originos/core/modules/channel-runtime';
 import { runUiChannelStream } from './channel-ui-stream';
@@ -131,9 +132,9 @@ export class AgentSessionService {
       IPC_CHANNELS.AGENT_SESSION_LIST,
       async (_event, request?: { projectId?: string }): Promise<IpcResponse<unknown>> => {
         const startedAt = Date.now();
-        console.log('[IPC] AGENT_SESSION_LIST', request);
         try {
-          const sessions = await agentSessionService.listSessions(request?.projectId);
+          const sessions = (await agentSessionService.listSessions(request?.projectId))
+            .filter(item => !assistantWindowService.isManaged(item.sessionId));
           console.log('[IPC] AGENT_SESSION_LIST completed', {
             projectId: request?.projectId,
             count: sessions.length,
@@ -156,7 +157,7 @@ export class AgentSessionService {
 
     // ── Session Create ────────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_CREATE,
       async (event, request: {
         projectId: string;
@@ -169,14 +170,6 @@ export class AgentSessionService {
         agentBaseDir?: string;
         outputDir?: string;
       }): Promise<IpcResponse<unknown>> => {
-        console.log('[IPC] AGENT_SESSION_CREATE', {
-          projectId: request.projectId,
-          projectName: request.projectName,
-          agentType: request.agentType,
-          agentBaseDir: request.agentBaseDir,
-          outputDir: request.outputDir,
-          sessionId: request.sessionId,
-        });
         try {
           if (!request.projectId || !request.projectName) {
             return {
@@ -249,7 +242,7 @@ export class AgentSessionService {
 
     // ── Session Get ───────────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_GET,
       async (event, request: RestoreAgentSessionRequest): Promise<IpcResponse<unknown>> => {
         try {
@@ -284,7 +277,7 @@ export class AgentSessionService {
 
     // ── Session Update ────────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_UPDATE,
       async (_event, request: { sessionId: string; updates: Record<string, unknown>; projectId?: string }): Promise<IpcResponse<unknown>> => {
         try {
@@ -316,7 +309,7 @@ export class AgentSessionService {
 
     // ── Session Delete ────────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_DELETE,
       async (_event, request: { sessionId: string; projectId?: string }): Promise<IpcResponse<unknown>> => {
         try {
@@ -348,7 +341,7 @@ export class AgentSessionService {
 
     // ── Session Destroy (runtime agent cleanup) ───────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_BIND_WINDOW,
       async (_event, request: { sessionId: string; projectId: string }): Promise<IpcResponse<unknown>> => {
         const runtime = agentManager.getStats().sessions.find((entry) =>
@@ -366,68 +359,48 @@ export class AgentSessionService {
       }
     );
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_DESTROY,
       async (_event, request: { sessionId?: string; projectId?: string; entryType?: string }): Promise<IpcResponse<unknown>> => {
         try {
+          const finalize = async (id: string) => {
+            if (id === request.sessionId) return agentManager.finalizeAndRemoveAgent(id);
+            // A remembered binding or project fallback is a different target from the supplied ID.
+            const release = assistantWindowService.acquireLegacy(id);
+            if (!release) return null;
+            try {
+              return await agentManager.finalizeAndRemoveAgent(id);
+            } finally {
+              release();
+            }
+          };
+          const byProject = (projectId: string) => agentManager.getStats().sessions.find(
+            entry => entry.projectId === projectId && !assistantWindowService.isManaged(entry.sessionId),
+          )?.sessionId;
+          let sessionId = request.sessionId;
+          let removed: boolean | null = false;
           if (request.entryType === 'agent') {
-            const sessionId = this.assistantSessionOwnership.resolve(
-              agentManager.getStats().sessions,
-              request.projectId,
-              request.sessionId,
+            sessionId = this.assistantSessionOwnership.resolve(
+              agentManager.getStats().sessions, request.projectId, request.sessionId,
             );
-            const removed = sessionId
-              ? await agentManager.finalizeAndRemoveAgent(sessionId)
-              : false;
-            if (request.projectId) {
-              this.assistantSessionOwnership.forget(request.projectId);
+            if (sessionId) removed = await finalize(sessionId);
+            if (removed !== null && request.projectId) this.assistantSessionOwnership.forget(request.projectId);
+          } else {
+            if (sessionId) removed = await finalize(sessionId);
+            if (removed === false && sessionId) {
+              const stored = await agentSessionService.getSession(sessionId);
+              const fallback = stored?.projectContext.projectId && byProject(stored.projectContext.projectId);
+              if (fallback) removed = await finalize(fallback);
             }
-            return {
-              success: true,
-              data: { sessionId: sessionId ?? request.sessionId ?? 'unknown', agentDestroyed: removed },
-              timestamp: new Date().toISOString(),
-            };
-          }
-
-          // In-process mode: try direct removal by sessionId
-          let removed = request.sessionId ? await agentManager.finalizeAndRemoveAgent(request.sessionId) : false;
-
-          // Fallback: resolve projectId from session and try removing by projectId
-          if (!removed && request.sessionId) {
-            const session = await agentSessionService.getSession(request.sessionId);
-            if (session?.projectContext?.projectId) {
-              const actualProjectId = session.projectContext.projectId;
-              const stats = agentManager.getStats();
-              for (const entry of stats.sessions) {
-                const agentEntry = (agentManager as unknown as { agents: Map<string, { projectId?: string }> }).agents.get(entry.sessionId);
-                if (agentEntry?.projectId === actualProjectId) {
-                  await agentManager.finalizeAndRemoveAgent(entry.sessionId);
-                  removed = true;
-                  break;
-                }
-              }
+            if (removed === false && request.projectId) {
+              const fallback = byProject(request.projectId);
+              if (fallback) removed = await finalize(fallback);
             }
           }
-
-          // Fallback: try by projectId directly
-          if (!removed && request.projectId) {
-            const stats = agentManager.getStats();
-            for (const entry of stats.sessions) {
-              const agentEntry = (agentManager as unknown as { agents: Map<string, { projectId?: string }> }).agents.get(entry.sessionId);
-              if (agentEntry?.projectId === request.projectId) {
-                await agentManager.finalizeAndRemoveAgent(entry.sessionId);
-                removed = true;
-                break;
-              }
-            }
-          }
-
+          if (removed === null) return legacySessionDenied();
           return {
             success: true,
-            data: {
-              sessionId: request.sessionId ?? request.projectId ?? 'unknown',
-              agentDestroyed: removed,
-            },
+            data: { sessionId: sessionId ?? request.sessionId ?? request.projectId ?? 'unknown', agentDestroyed: removed },
             timestamp: new Date().toISOString(),
           };
         } catch (error) {
@@ -438,7 +411,7 @@ export class AgentSessionService {
 
     // ── Session Statistics ────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_STATISTICS,
       async (_event, request: { sessionId: string }): Promise<IpcResponse<unknown>> => {
         try {
@@ -471,7 +444,7 @@ export class AgentSessionService {
 
     // ── Session Summary ───────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_SUMMARY,
       async (_event, request: { sessionId: string }): Promise<IpcResponse<unknown>> => {
         try {
@@ -503,7 +476,7 @@ export class AgentSessionService {
 
     // ── Session Message (non-streaming) ──────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_MESSAGE,
       async (event, request: {
         sessionId: string;
@@ -726,24 +699,19 @@ export class AgentSessionService {
 
     // ── Session Message Stream ──────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_MESSAGE_STREAM,
       async (event, request: {
         sessionId: string;
         content: string;
         images?: ChatImageReference[];
+        chatFiles?: ChatFileReference[];
         role?: string;
         projectId?: string;
         entryType?: RestoreAgentEntryType;
         entryId?: string;
         streamId?: string;
-      }): Promise<IpcResponse<unknown>> => {
-        console.log('[IPC] AGENT_SESSION_MESSAGE_STREAM', {
-          sessionId: request.sessionId,
-          content: request.content?.slice(0, 100),
-          role: request.role,
-          projectId: request.projectId,
-        });
+      }, stream): Promise<IpcResponse<unknown>> => {
         try {
           if (!request.sessionId || !hasChatMessage(request.content, request.images)) {
             return {
@@ -765,20 +733,22 @@ export class AgentSessionService {
           this.taskRuntimeIpc.rememberSession(session, event.sender);
           assertSessionMessageOwnership(session, request);
 
+          const chatFiles = parseChatFiles(request.chatFiles, request.content, request.images, request.role);
+          const agent = await agentManager.getOrRestoreAgentRuntime(session);
+          const images = await agent.prepareChatImages(request.images);
           if (this.channelIngress) {
-            const runtime = await agentManager.getOrRestoreAgentRuntime(session);
-            const images = await runtime.prepareChatImages(request.images);
             const sender = event.sender;
             const send = (payload: Record<string, unknown>): void => {
               if (!sender.isDestroyed()) sender.send(IPC_CHANNELS.AGENT_EVENT, payload);
             };
             processHealthMonitor.setAgentActivity(request.sessionId, 'prompt_start');
             this.taskRuntimeIpc.setActiveStream(request.sessionId, request.streamId);
-            void runUiChannelStream({
+            stream(runUiChannelStream({
               ingress: this.channelIngress,
               session,
               content: request.content,
               images,
+              ...(chatFiles && { chatFiles }),
               streamId: request.streamId,
               send,
               onToolResult: async (toolEvent) => {
@@ -789,7 +759,7 @@ export class AgentSessionService {
             }).finally(() => {
               this.taskRuntimeIpc.setActiveStream(request.sessionId);
               processHealthMonitor.clearAgentActivity(request.sessionId);
-            });
+            }));
             return {
               success: true,
               data: { started: true },
@@ -797,13 +767,13 @@ export class AgentSessionService {
             };
           }
 
-          const agent = await agentManager.getOrRestoreAgentRuntime(session);
-          const images = await agent.prepareChatImages(request.images);
-
           await agentSessionService.addMessage(request.sessionId, {
             role: (request.role || 'user') as 'user' | 'assistant' | 'system' | 'tool' | 'toolResult',
             content: request.content,
-            ...(images.length ? { metadata: { images } } : {}),
+            ...(images.length || chatFiles ? { metadata: {
+              ...(images.length > 0 && { images }),
+              ...(chatFiles && { chatFiles }),
+            } } : {}),
           }, request.projectId);
 
           const sender = event.sender;
@@ -1007,7 +977,7 @@ export class AgentSessionService {
 
           processHealthMonitor.setAgentActivity(request.sessionId, 'prompt_start');
           this.taskRuntimeIpc.setActiveStream(request.sessionId, request.streamId);
-          routeAgentSessionUserMessage({
+          stream(routeAgentSessionUserMessage({
             controller: this.taskRuntimeIpc,
             session,
             sender: event.sender,
@@ -1055,7 +1025,7 @@ export class AgentSessionService {
             batcher.dispose();
           }).finally(() => {
             processHealthMonitor.clearAgentActivity(request.sessionId);
-          });
+          }));
 
           return {
             success: true,
@@ -1077,7 +1047,7 @@ export class AgentSessionService {
 
     // ── Session Abort ──────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.AGENT_SESSION_ABORT,
       async (_event, request: { sessionId: string }): Promise<IpcResponse<unknown>> => {
         try {

@@ -13,11 +13,12 @@ import type { Static } from "@sinclair/typebox";
 import { Type } from "@sinclair/typebox";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@originos/pi-agent-adapter";
 import type { ToolRegistration } from "../types";
-import { spawn } from "child_process";
+import { runManagedProcess } from "./managed-process";
 import { accessSync, constants } from "fs";
 import { delimiter, join, win32 as pathWin32 } from "path";
 import { StringDecoder } from "string_decoder";
 import { getToolContext } from "./context";
+import { currentToolCall } from "./execution-scope";
 import { getDataRoot } from '../../../paths';
 import { hasChannelOfficeCapabilities } from '../channel-office-capabilities';
 
@@ -281,13 +282,14 @@ async function resolveWorkingDirectory(
   paramsWorkingDirectory?: string,
 ): Promise<string> {
   // 优先使用 tool context 中的 workingDirectory（由 agent-manager 设置）
-  // 使用 getEffectiveWorkingDirectory 解决多个 agent 系统共享 defaultContext 的问题
   const effectiveDir = getToolContext().workingDirectory;
   if (effectiveDir) {
     return effectiveDir;
   }
 
-  // 其次使用参数中的 workingDirectory（LLM 调用时可能传入）
+  if (currentToolCall()) throw new Error("TOOL_WORKING_DIRECTORY_MISSING");
+
+  // 兼容未绑定的直接调用
   if (paramsWorkingDirectory) {
     // Windows 绝对路径（C:\）或 Unix 绝对路径（/）直接使用，不拼接 dataRoot
     if (pathWin32.isAbsolute(paramsWorkingDirectory) || paramsWorkingDirectory.startsWith("/")) {
@@ -411,45 +413,20 @@ function checkAbort(signal?: AbortSignal): void {
   }
 }
 
-function logToolStart(
-  ctx: ToolExecutionCtx,
-  params: Record<string, unknown>,
-): void {
-  if (process.env["ORIGINOS_WORKER_STDOUT_JSON_LINE"] === "1") {
-    return;
+function logToolStart(ctx: ToolExecutionCtx): void {
+  if (process.env["ORIGINOS_WORKER_STDOUT_JSON_LINE"] !== "1") {
+    console.info(`[Tool:${ctx.toolName}] START`);
   }
-  const command = typeof params["command"] === "string" ? params["command"] : "";
-  const workingDirectory = typeof params["workingDirectory"] === "string"
-    ? params["workingDirectory"]
-    : "context-default";
-  const timeout = typeof params["timeout"] === "number" ? params["timeout"] : 30000;
-  console.info(
-    `[Tool:${ctx.toolName}] START_CALL_ID=${ctx.toolCallId} command(${summarizeText(command)}), workingDirectory=${JSON.stringify(workingDirectory)}, timeout=${timeout}`,
-  );
 }
 
-function logToolEnd(
-  ctx: ToolExecutionCtx,
-  result: Record<string, unknown>,
-): void {
-  const exitCode = typeof result["exitCode"] === "number" ? result["exitCode"] : undefined;
-  const failed = result["success"] === false || (exitCode !== undefined && exitCode !== 0);
-  const message = `[Tool:${ctx.toolName}] ${failed ? "ERROR" : "END"}_CALL_ID=${ctx.toolCallId}${exitCode !== undefined ? ` exitCode=${exitCode}` : ""}`;
-  const stdout = typeof result["stdout"] === "string" ? result["stdout"] : "";
-  const stderr = typeof result["stderr"] === "string" ? result["stderr"] : "";
-  const summary = `${message} stdout(${summarizeText(stdout)}), stderr(${summarizeText(stderr)})`;
-  if (failed) {
-    console.error(summary);
-  } else if (process.env["ORIGINOS_WORKER_STDOUT_JSON_LINE"] !== "1") {
-    console.info(summary);
+function logToolEnd(ctx: ToolExecutionCtx, result: { exitCode: number | null }): void {
+  if (process.env["ORIGINOS_WORKER_STDOUT_JSON_LINE"] !== "1") {
+    console.info(`[Tool:${ctx.toolName}] END exitCode=${result.exitCode}`);
   }
 }
 
 function logToolError(ctx: ToolExecutionCtx, error: unknown): void {
-  console.error(
-    `[Tool:${ctx.toolName}] ERROR_CALL_ID=${ctx.toolCallId}`,
-    error,
-  );
+  console.error(`[Tool:${ctx.toolName}] ERROR`, error instanceof Error ? error.name : "Error");
 }
 
 function sendProgress(
@@ -571,7 +548,7 @@ const ExecuteCommandTool: ToolRegistration = {
     const ctx = createToolCtx(toolCallId, "execute_command", signal, onUpdate);
 
     try {
-      logToolStart(ctx, params);
+      logToolStart(ctx);
       checkAbort(ctx.signal);
 
       // 安全检查
@@ -610,35 +587,15 @@ const ExecuteCommandTool: ToolRegistration = {
         ...shellEnv,
       } as NodeJS.ProcessEnv;
 
-      // 使用 spawn 执行命令（参考 Claude Code 的实现）
-      const child = spawn(shellPath, shellArgs, {
-        cwd,
-        timeout: timeout as number | undefined,
-        env: envVars,
-        // 防止 Windows 上显示控制台窗口
-        windowsHide: true,
-      });
-
       const stdoutBuffer = new BoundedTextBuffer();
       const stderrBuffer = new BoundedTextBuffer();
       const stdoutDecoder = new StringDecoder("utf8");
       const stderrDecoder = new StringDecoder("utf8");
 
-      child.stdout?.on("data", (data: Buffer | string) => {
-        stdoutBuffer.append(typeof data === "string" ? data : stdoutDecoder.write(data));
-      });
-
-      child.stderr?.on("data", (data: Buffer | string) => {
-        stderrBuffer.append(typeof data === "string" ? data : stderrDecoder.write(data));
-      });
-
-      // 等待子进程完成
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        child.on("close", (code: number | null) => resolve(code));
-        child.on("error", (err: Error) => {
-          // 处理 spawn 错误（如 shell 不存在、cwd 不存在等）
-          reject(err);
-        });
+      const exitCode = await runManagedProcess(shellPath, shellArgs, {
+        cwd, env: envVars, signal: ctx.signal, timeout,
+        stdout: data => stdoutBuffer.append(stdoutDecoder.write(data)),
+        stderr: data => stderrBuffer.append(stderrDecoder.write(data)),
       });
 
       checkAbort(ctx.signal);
@@ -678,11 +635,11 @@ const ExecuteCommandTool: ToolRegistration = {
         ],
         details: result,
       };
-    } catch (error: any) {
+    } catch (error) {
       logToolError(ctx, error);
 
       // 处理超时错误
-      if (error.code === "ETIMEDOUT" || (error.killed && error.signal === "SIGTERM")) {
+      if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
         const timeoutResult = {
           success: false,
           error: "命令执行超时",
@@ -706,8 +663,8 @@ const ExecuteCommandTool: ToolRegistration = {
         success: false,
         error: errorMessage,
         command: params.command,
-        stdout: error.stdout?.trim() || "",
-        stderr: error.stderr?.trim() || "",
+        stdout: "",
+        stderr: "",
       };
 
       return {

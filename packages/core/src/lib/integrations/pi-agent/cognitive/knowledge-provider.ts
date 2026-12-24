@@ -41,7 +41,9 @@ export class KnowledgeProvider implements CognitiveProvider {
   private readonly snapshotMdPath: string;
 
   /** 对话中提取的知识本体 */
-  private ontology: UnifiedOntology;
+  private readonly ontology: UnifiedOntology;
+  private persisted?: string;
+  private writableBaseline?: string;
   /** 从 business-model.json 导入的业务本体（独立存储，只读） */
   private businessOntology: UnifiedOntology | null;
 
@@ -63,6 +65,8 @@ export class KnowledgeProvider implements CognitiveProvider {
 
   /** 获取对话知识本体（可写） */
   getOntology(): UnifiedOntology {
+    // Only callers of this API can make unsaved changes outside the provider.
+    this.writableBaseline ??= this.ontology.toJSON();
     return this.ontology;
   }
 
@@ -85,16 +89,7 @@ export class KnowledgeProvider implements CognitiveProvider {
     if (extracted.entities.length === 0 && extracted.facts.length === 0) return;
 
     // 1. 写入统一本体
-    for (const ent of extracted.entities) {
-      // 避免重复创建同名同类型实体
-      const existing = this.ontology.entities.find(
-        e => e.name === ent.name && e.type === ent.type
-      );
-      if (!existing) {
-        this.ontology.createEntity(ent.type, ent.name, ent.attributes);
-      }
-    }
-    this.saveOntology();
+    this.persistEntities(extracted.entities);
 
     // 2. 更新衍生 wiki 页面
     this.writeWikiPages(extracted);
@@ -173,16 +168,7 @@ export class KnowledgeProvider implements CognitiveProvider {
       }
     }
 
-    for (const entity of merged.entities) {
-      const existing = this.ontology.entities.find(
-        (current) => current.name === entity.name && current.type === entity.type
-      );
-      if (!existing) {
-        this.ontology.createEntity(entity.type, entity.name, entity.attributes);
-      }
-    }
-
-    this.saveOntology();
+    this.persistEntities(merged.entities);
     this.writeWikiPages(merged);
     this.updateIndex(merged);
     this.exportSnapshot();
@@ -200,13 +186,16 @@ export class KnowledgeProvider implements CognitiveProvider {
   // ==========================================================================
 
   private loadOrCreateOntology(): UnifiedOntology {
-    if (existsSync(this.ontologyPath)) {
-      try {
-        const content = readFileSync(this.ontologyPath, 'utf-8');
-        return UnifiedOntology.fromJSON(content);
-      } catch (err) {
-        console.warn('[KnowledgeProvider] Failed to load ontology.json, creating new:', err);
+    try {
+      const content = this.readOntology();
+      if (content !== undefined) {
+        const ontology = this.parseOntology(content);
+        this.persisted = content;
+        return ontology;
       }
+    } catch {
+      // Keep startup available, but never accept damaged bytes as a writable baseline.
+      console.warn('[KnowledgeProvider] ONTOLOGY_LOAD_FAILED');
     }
     return new UnifiedOntology({
       id: 'knowledge-ontology',
@@ -227,8 +216,44 @@ export class KnowledgeProvider implements CognitiveProvider {
     return null;
   }
 
-  private saveOntology(): void {
-    this.ontology.saveToFile(this.ontologyPath);
+  private readOntology(): string | undefined {
+    try {
+      return readFileSync(this.ontologyPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  private parseOntology(content: string): UnifiedOntology {
+    const ontology = UnifiedOntology.fromJSON(content);
+    if (!ontology.id || !ontology.projectId || !ontology.name || !Array.isArray(ontology.entities)
+      || !Array.isArray(ontology.relations) || !Array.isArray(ontology.rules)
+      || !ontology.entities.every(entity => entity.id && entity.type && entity.name && Array.isArray(entity.attributes))) {
+      throw new Error('INVALID_KNOWLEDGE_ONTOLOGY');
+    }
+    return ontology;
+  }
+
+  /** Re-read, apply and save in one synchronous step. Each session has its own provider. */
+  private persistEntities(entities: ExtractedKnowledge['entities']): void {
+    const current = this.readOntology();
+    if (current !== this.persisted) {
+      if (current === undefined || (this.writableBaseline !== undefined && this.ontology.toJSON() !== this.writableBaseline)) {
+        throw new Error('KNOWLEDGE_ONTOLOGY_CONFLICT');
+      }
+      // Keep the writable object identity and refresh ID counters before allocating new entities.
+      Object.assign(this.ontology, this.parseOntology(current));
+    }
+    for (const entity of entities) {
+      if (!this.ontology.entities.some(item => item.name === entity.name && item.type === entity.type)) {
+        this.ontology.createEntity(entity.type, entity.name, entity.attributes);
+      }
+    }
+    const content = this.ontology.toJSON();
+    writeFileSync(this.ontologyPath, content, 'utf8');
+    this.persisted = content;
+    if (this.writableBaseline !== undefined) this.writableBaseline = content;
   }
 
   private ensureKnowledgeDir(): void {

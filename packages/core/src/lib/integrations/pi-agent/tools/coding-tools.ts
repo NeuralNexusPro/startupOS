@@ -7,19 +7,25 @@ import type { Static } from "@sinclair/typebox";
 import { Type } from "@sinclair/typebox";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@originos/pi-agent-adapter";
 import type { ToolRegistration } from "../types";
-import { spawn } from "child_process";
+import { runManagedProcess } from "./managed-process";
 import { promises as fs } from "fs";
 import path from "path";
 import { getDataRoot } from '../../../paths';
 import { getToolContext } from "./context";
+import { currentToolCall } from "./execution-scope";
+import { canonicalToolPath } from "./managed-file";
+import { resolveToolPath } from "./path-utils";
 
 // ============================================================================
 // 工具目录解析
 // ============================================================================
 
-function resolveBaseDir(): string {
-	const ctx = getToolContext();
-	return ctx.workingDirectory || getDataRoot();
+async function resolveSearchRoot(input?: string) {
+	const baseDir = getToolContext().workingDirectory || getDataRoot();
+	if (!currentToolCall()) return { baseDir, target: path.resolve(baseDir, input || ".") };
+	const target = resolveToolPath(input || ".");
+	await canonicalToolPath(target);
+	return { baseDir, target: target.fullPath };
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -89,23 +95,14 @@ async function runRipgrep(
 	cwd: string,
 	signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-	return new Promise((resolve, reject) => {
-		const rg = spawn("rg", args, { cwd, env: process.env });
-
-		let stdout = "";
-		let stderr = "";
-
-		rg.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
-		rg.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
-
-		rg.on("close", (code) => resolve({ stdout, stderr, exitCode: code }));
-		rg.on("error", reject);
-
-		signal?.addEventListener("abort", () => {
-			rg.kill();
-			reject(new DOMException("Aborted", "AbortError"));
-		});
+	let stdout = "";
+	let stderr = "";
+	const exitCode = await runManagedProcess("rg", args, {
+		cwd, signal,
+		stdout: chunk => { stdout += chunk.toString(); },
+		stderr: chunk => { stderr += chunk.toString(); },
 	});
+	return { stdout, stderr, exitCode };
 }
 
 const SearchCodeTool: ToolRegistration = {
@@ -123,10 +120,7 @@ const SearchCodeTool: ToolRegistration = {
 	): Promise<AgentToolResult<unknown>> {
 		try {
 			checkAbort(signal);
-			const baseDir = resolveBaseDir();
-			const searchPath = params.path
-				? path.resolve(baseDir, params.path)
-				: baseDir;
+			const { baseDir, target: searchPath } = await resolveSearchRoot(params.path);
 
 			sendProgress(onUpdate, signal, `搜索: ${params.pattern}`);
 
@@ -163,7 +157,7 @@ const SearchCodeTool: ToolRegistration = {
 					break;
 			}
 
-			args.push(params.pattern, searchPath);
+			args.push("--", params.pattern, searchPath);
 
 			const { stdout, exitCode } = await runRipgrep(args, baseDir, signal);
 			checkAbort(signal);
@@ -216,7 +210,7 @@ const SearchCodeTool: ToolRegistration = {
 				content: [{ type: "text", text: JSON.stringify(result) }],
 				details: result,
 			};
-		} catch (error: any) {
+		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
 			return {
 				content: [{ type: "text", text: JSON.stringify({ success: false, error: msg }) }],
@@ -259,10 +253,7 @@ const GlobFilesTool: ToolRegistration = {
 	): Promise<AgentToolResult<unknown>> {
 		try {
 			checkAbort(signal);
-			const baseDir = resolveBaseDir();
-			const searchRoot = params.path
-				? path.resolve(baseDir, params.path)
-				: baseDir;
+			const { baseDir, target: searchRoot } = await resolveSearchRoot(params.path);
 
 			sendProgress(onUpdate, signal, `查找文件: ${params.pattern}`);
 
@@ -342,7 +333,7 @@ const GlobFilesTool: ToolRegistration = {
 				content: [{ type: "text", text: JSON.stringify(result) }],
 				details: result,
 			};
-		} catch (error: any) {
+		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
 			return {
 				content: [{ type: "text", text: JSON.stringify({ success: false, error: msg }) }],

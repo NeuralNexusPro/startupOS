@@ -16,6 +16,7 @@ import { MarkdownContent, extractAskUserQuestionPayload, parseAskUserQuestion, r
 
 export interface ChatMessageItem extends ChatMessageData {
   id?: string;
+  userAttachments?: React.ReactNode;
   usage?: AgentTokenUsage;
   contextTokenEstimate?: AgentContextTokenEstimate;
 }
@@ -144,6 +145,12 @@ export function ChatMessageList({
     isNearBottomRef.current = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
   };
 
+  const handleAttachmentResize = (): void => {
+    // Images can finish loading after the new-message scroll, even mid-stream.
+    lastScrollTimeRef.current = 0;
+    scheduleScroll();
+  };
+
   useEffect(() => () => {
     if (pendingScrollFrameRef.current !== null) {
       cancelAnimationFrame(pendingScrollFrameRef.current);
@@ -245,16 +252,30 @@ export function ChatMessageList({
         const isUser = msg.role === 'user';
 
         if (isUser) {
+          const hasText = msg.content.trim().length > 0;
+          if (!hasText && !msg.userAttachments) {
+            return null;
+          }
+          const timestamp = showTimestamps && msg.timestamp !== undefined
+            ? new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+            : null;
           return (
-            <div key={key} className="flex min-w-0 justify-end">
-              <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm px-4 py-3 text-sm bg-primary text-white">
-                <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                {showTimestamps && msg.timestamp && (
-                  <div className="text-xs mt-1 text-white/60">
-                    {new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
-                  </div>
-                )}
-              </div>
+            <div key={key} className="flex min-w-0 flex-col items-end gap-2">
+              {msg.userAttachments && (
+                <div
+                  className="min-w-0 max-w-[85%]"
+                  onLoadCapture={handleAttachmentResize}
+                  onErrorCapture={handleAttachmentResize}
+                >
+                  {msg.userAttachments}
+                </div>
+              )}
+              {hasText ? (
+                <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm px-4 py-3 text-sm bg-primary text-white">
+                  <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                  {timestamp && <div className="mt-1 text-xs text-white/60">{timestamp}</div>}
+                </div>
+              ) : timestamp && <div className="text-xs text-muted-foreground">{timestamp}</div>}
             </div>
           );
         }

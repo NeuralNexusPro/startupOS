@@ -6,13 +6,21 @@
 
 import type { ChatImageReference, ChatModelCapability } from '../../../../types/chat-image';
 
+import type { WorkspaceUploadedFile } from "../../electron/ipc-protocol";
 import type { ProjectContext } from "../types";
 import type { RuntimeLLMConfig } from "../llm-config";
 import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 import type {
+	HistoryDisplay,
 	RestoreAgentSessionRequest,
 	RestoreAgentSessionResult,
 } from "../session-restore";
+
+/** 仅供当前渲染进程展示乐观用户消息，不进入请求和历史快照。 */
+export interface ClientMessageDisplay {
+	text: string;
+	files: readonly (Pick<WorkspaceUploadedFile, "name" | "path" | "size" | "mimeType"> & { source: File })[];
+}
 
 /**
  * Agent 事件类型（客户端版本）
@@ -54,16 +62,7 @@ export interface UseClientPiAgentState {
 		progressMessage: string | null;
 		errorMessage: string | null;
 	};
-	messages?: Array<{
-		id?: string;
-		role: "user" | "assistant" | "system" | "tool" | "toolResult";
-		content: string;
-		images?: ChatImageReference[];
-		timestamp?: number;
-		isStreaming?: boolean;
-		usage?: AgentTokenUsage;
-		contextTokenEstimate?: AgentContextTokenEstimate;
-	}>;
+	messages?: ClientHookMessage[];
 	artifactVersion: number;
 
 	// === Actions ===
@@ -78,7 +77,7 @@ export interface UseClientPiAgentState {
 	) => Promise<RestoreAgentSessionResult | null>;
 	destroy: () => void;
 	sendMessage: (message: string, images?: ChatImageReference[]) => Promise<void>;
-	sendMessageStream: (message: string, images?: ChatImageReference[]) => Promise<void>;
+	sendMessageStream: (message: string, images?: ChatImageReference[], display?: ClientMessageDisplay) => Promise<void>;
 	abort: () => void;
 	updateProjectContext: (context: Partial<ProjectContext>) => void;
 	setSystemPrompt: (prompt: string) => void;
@@ -88,15 +87,18 @@ export interface UseClientPiAgentState {
 }
 
 /**
- * Hook 内 messages state 的内联消息类型（与 UseClientPiAgentState.messages 一致）
+ * Hook 内的客户端消息类型
  */
 export type ClientHookMessage = {
 	id?: string;
 	role: "user" | "assistant" | "system" | "tool" | "toolResult";
 	content: string;
 	images?: ChatImageReference[];
+	display?: ClientMessageDisplay;
+	historyDisplay?: HistoryDisplay;
 	timestamp?: number;
 	isStreaming?: boolean;
+	stopped?: true;
 	usage?: AgentTokenUsage;
 	contextTokenEstimate?: AgentContextTokenEstimate;
 };

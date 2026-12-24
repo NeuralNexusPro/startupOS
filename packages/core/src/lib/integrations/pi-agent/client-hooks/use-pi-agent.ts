@@ -300,8 +300,8 @@ export function usePiAgent(): UseClientPiAgentState {
 	);
 
 	// 发送消息 (流式响应)
-	const sendMessageStream = useCallback(
-		(message: string, images?: ChatImageReference[]) => {
+	const sendMessageStream = useCallback<UseClientPiAgentState["sendMessageStream"]>(
+		(message, images, display) => {
 			return runSendMessageStream({
 				sessionIdRef,
 				projectContextRef,
@@ -319,7 +319,7 @@ export function usePiAgent(): UseClientPiAgentState {
 				setProgressMessage,
 				setActiveTools,
 				setArtifactVersion,
-			}, message, images);
+			}, message, images, display);
 		},
 		[emitEvent]
 	);

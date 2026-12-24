@@ -63,8 +63,12 @@ export class StreamRenderScheduler {
     );
     this.catchUpTicks = Math.max(1, options.catchUpTicks ?? 8);
     this.now = options.now ?? Date.now;
-    this.setTimer = options.setTimer ?? setTimeout;
-    this.clearTimer = options.clearTimer ?? clearTimeout;
+    // Browser timers reject the scheduler instance as their receiver.
+    this.setTimer =
+      options.setTimer ??
+      ((callback, delayMs) => globalThis.setTimeout(callback, delayMs));
+    this.clearTimer =
+      options.clearTimer ?? ((timer) => globalThis.clearTimeout(timer));
   }
 
   schedule(content: string): void {

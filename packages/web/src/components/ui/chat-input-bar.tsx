@@ -45,6 +45,8 @@ export interface ChatInputBarProps {
   isGenerating?: boolean;
   lightBg?: boolean;
   uploadedFiles?: UploadedFileDisplay[];
+  /** Allow a successfully uploaded document to be sent without a caption. */
+  allowFileOnly?: boolean;
   onRemoveFile?: (index: number) => void;
   uploadError?: string | null;
   uploading?: boolean;
@@ -88,6 +90,7 @@ const ChatInputDraft = ({
   isGenerating,
   lightBg = false,
   uploadedFiles = [],
+  allowFileOnly = false,
   onRemoveFile,
   uploadError,
   uploading,
@@ -145,8 +148,10 @@ const ChatInputDraft = ({
 
   const busyUploading = Boolean(uploading) || pasteCount > 0;
   const hasImage = uploadedFiles.some(isImage);
+  const canSendWithoutText = allowFileOnly ? uploadedFiles.length > 0 : hasImage;
   const canSend =
-    (input.trim().length > 0 || hasImage) &&
+    (input.trim().length > 0 || canSendWithoutText) &&
+    !(allowFileOnly && uploadError) &&
     !disabled &&
     !isGenerating &&
     !busyUploading &&

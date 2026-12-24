@@ -1,8 +1,3 @@
-/**
- * StatusIndicator Component
- * Displays the current status of an agent
- */
-
 import { AgentStatus } from '@originos/core/types';
 
 interface StatusIndicatorProps {
@@ -10,24 +5,30 @@ interface StatusIndicatorProps {
   isThinking?: boolean;
 }
 
-export default function StatusIndicator({ status, isThinking }: StatusIndicatorProps) {
+function getStatus(status: AgentStatus, isThinking?: boolean): [string, string] {
   if (isThinking) {
-    return (
-      <span className="text-xs text-blue-500 flex items-center gap-1">
-        <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
-        思考中...
-      </span>
-    );
+    return ['思考中', 'text-blue-700 dark:text-blue-300'];
   }
-
   switch (status) {
     case AgentStatus.RUNNING:
-      return <span className="text-xs text-teal-400">● 在线</span>;
+      return ['在线', 'text-green-700 dark:text-green-300'];
     case AgentStatus.IDLE:
-      return <span className="text-xs text-gray-500">○ 空闲</span>;
+      return ['空闲', 'text-gray-600 dark:text-gray-300'];
     case AgentStatus.ERROR:
-      return <span className="text-xs text-red-500">⚠ 错误</span>;
+      return ['错误', 'text-red-700 dark:text-red-300'];
     default:
-      return <span className="text-xs text-gray-400">○ 离线</span>;
+      return ['离线', 'text-gray-500 dark:text-gray-400'];
   }
 }
+
+const StatusIndicator = ({ status, isThinking }: StatusIndicatorProps): JSX.Element => {
+  const [label, color] = getStatus(status, isThinking);
+  return (
+    <span role="status" className={`inline-flex shrink-0 items-center gap-1 text-xs font-medium ${color}`}>
+      <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full bg-current ${isThinking ? 'motion-safe:animate-pulse' : ''}`} />
+      {label}
+    </span>
+  );
+};
+
+export default StatusIndicator;

@@ -14,6 +14,7 @@ export type ChannelRuntimeTarget =
 
 export interface ChannelMessageContent {
   images?: import("../../types/chat-image").ChatImageReference[];
+  chatFiles?: import("../../types/chat-image").ChatFileReference[];
   text?: string;
   attachmentRefs?: string[];
 }

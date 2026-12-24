@@ -8,27 +8,9 @@ import { Type } from "@sinclair/typebox";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@originos/pi-agent-adapter";
 import type { ToolRegistration } from "../types";
 import { promises as fs } from "fs";
+import { changeManagedFile, FileVersionConflict, readManagedPath } from "./managed-file";
 import path from "path";
 import { joinToolDisplayPath, normalizeToolDisplayPath, resolveToolPath } from "./path-utils";
-
-// ============================================================================
-// 数据目录配置
-// ============================================================================
-
-async function ensureDir(dirPath: string): Promise<void> {
-	await fs.mkdir(dirPath, { recursive: true });
-}
-
-/**
- * 解析工具调用传入的相对路径，并强制限制在工具边界之内。
- *
- * - boundary 必须由上游（agent-manager / persistent-agent / skill-tools 等）
- *   通过 setToolContext / setDefaultContext 显式注入，工具层不再 fallback 到 process.cwd()。
- * - workingDirectory 是文件工具的唯一语义根。
- * - 传入路径不能是绝对路径，且 resolve 之后必须仍位于 boundary 内（防止 `..` 越界、
- *   symlink 越界等情形）。
- */
-const resolveInsideBoundary = resolveToolPath;
 
 function checkAbort(signal?: AbortSignal): void {
 	if (signal?.aborted) {
@@ -64,16 +46,14 @@ function sendProgress(ctx: ToolExecutionContext, message: string, progress?: num
 	});
 }
 
-function logToolStart(ctx: ToolExecutionContext, params: Record<string, unknown>): void {
-	console.error(`[Tool:${ctx.toolName}] START_CALL_ID=${ctx.toolCallId}`, JSON.stringify(params, null, 2));
-}
-
-function logToolEnd(ctx: ToolExecutionContext, result: Record<string, unknown>): void {
-	console.error(`[Tool:${ctx.toolName}] END_CALL_ID=${ctx.toolCallId}`, JSON.stringify(result, null, 2));
-}
-
-function logToolError(ctx: ToolExecutionContext, error: unknown): void {
-	console.error(`[Tool:${ctx.toolName}] ERROR_CALL_ID=${ctx.toolCallId}`, error);
+function fileError(error: unknown, filePath: string): AgentToolResult<unknown> {
+	const details = {
+		success: false,
+		error: error instanceof Error ? error.message : String(error),
+		...(error instanceof FileVersionConflict && { code: error.code }),
+		filePath: normalizeToolDisplayPath(filePath),
+	};
+	return { details, content: [{ type: "text", text: JSON.stringify(details) }] };
 }
 
 /**
@@ -89,7 +69,7 @@ function addLineNumbers(content: string, startLine = 1): string {
 
 // ============================================================================
 // 文件内容校验
-// 写入文件后按类型验证内容格式是否正确，避免产生脏数据
+// 提交前校验，失败时保留原文件。
 // ============================================================================
 
 interface ValidationResult {
@@ -173,35 +153,12 @@ const ReadFileTool: ToolRegistration = {
 		const ctx = createToolContext(toolCallId, "read_file", signal, onUpdate);
 
 		try {
-			logToolStart(ctx, params);
 			checkAbort(ctx.signal);
 
-			const { fullPath, boundary: workingDir, displayPath } = resolveInsideBoundary(params.filePath);
-
-			console.error(`[read_file] Resolving: "${params.filePath}" -> "${fullPath}" (workingDir=${workingDir})`);
-
+			const target = resolveToolPath(params.filePath);
+			const { displayPath } = target;
 			sendProgress(ctx, `正在读取文件: ${displayPath}`, 0.3);
-
-			// 检查文件是否存在
-			try {
-				await fs.access(fullPath);
-			} catch {
-				// 尝试列出父目录帮助调试
-				const parentDir = path.dirname(fullPath);
-				try {
-					const entries = await fs.readdir(parentDir, { withFileTypes: true });
-					const files = entries.filter(e => e.isFile()).map(e => e.name);
-					console.error(`[read_file] Parent dir (${parentDir}) contents: ${files.join(', ') || '(empty)'}`);
-				} catch {
-					console.error(`[read_file] Parent dir does not exist: ${parentDir}`);
-				}
-				throw new Error(`File not found: ${displayPath}`);
-			}
-
-			checkAbort(ctx.signal);
-			sendProgress(ctx, `读取文件内容...`, 0.6);
-
-			const rawContent = await fs.readFile(fullPath, "utf-8");
+			const { content: rawContent, version } = await readManagedPath(target, signal, file => fs.readFile(file, "utf8"));
 			const allLines = rawContent.split("\n");
 			const totalLines = allLines.length;
 
@@ -230,6 +187,7 @@ const ReadFileTool: ToolRegistration = {
 			const result = {
 				success: true,
 				filePath: displayPath,
+				version,
 				content,
 				totalLines,
 				startLine,
@@ -239,26 +197,12 @@ const ReadFileTool: ToolRegistration = {
 				}),
 			};
 
-			logToolEnd(ctx, { ...result, content: `[${content.length} chars]` });
-
 			return {
 				details: result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
-			logToolError(ctx, error);
-			const errorResult = {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				filePath: normalizeToolDisplayPath(params.filePath),
-			};
-			return {
-				details: errorResult,
-				content: [{
-					type: "text" as const,
-					text: JSON.stringify(errorResult),
-				}],
-			};
+			return fileError(error, params.filePath);
 		}
 	},
 };
@@ -268,7 +212,10 @@ const ReadFileTool: ToolRegistration = {
 // 参考 Claude Code FileWriteTool — 区分 create/update，返回操作类型
 // ============================================================================
 
+const expectedVersion = Type.Optional(Type.String({ description: "可传入 read_file 返回的版本。版本冲突时请先重新读取文件。" }));
+
 const WriteFileParamsSchema = Type.Object({
+	expectedVersion,
 	filePath: Type.String({ minLength: 1, description: "文件路径，相对于工作目录。不要拼接绝对路径。不存在的目录会自动创建。" }),
 	content: Type.String({ description: "要写入的完整内容。注意：会完整覆盖原文件，如需追加请先 read_file 再 write_file。" }),
 });
@@ -289,50 +236,23 @@ const WriteFileTool: ToolRegistration = {
 		const ctx = createToolContext(toolCallId, "write_file", signal, onUpdate);
 
 		try {
-			logToolStart(ctx, { filePath: params.filePath, contentLength: params.content.length });
 			checkAbort(ctx.signal);
 
-			const { fullPath, displayPath } = resolveInsideBoundary(params.filePath);
-			const dirPath = path.dirname(fullPath);
-
-			// 检查文件是否已存在（区分 create/update）
-			let operationType: "create" | "update" = "create";
-			try {
-				await fs.access(fullPath);
-				operationType = "update";
-			} catch {
-				// 文件不存在，将创建
-			}
-
-			sendProgress(ctx, `准备目录: ${path.dirname(displayPath)}`, 0.2);
-			await ensureDir(dirPath);
-
-			checkAbort(ctx.signal);
-
-			sendProgress(ctx, `${operationType === "create" ? "创建" : "更新"}文件: ${displayPath}`, 0.6);
+			const target = resolveToolPath(params.filePath);
+			const { displayPath } = target;
 			const bytesWritten = Buffer.byteLength(params.content, "utf8");
-			await fs.writeFile(fullPath, params.content, "utf-8");
-
-			checkAbort(ctx.signal);
-
-			// 文件内容校验（按类型验证格式正确性）
-			const validationResult = validateFileContent(params.filePath, params.content);
-			if (!validationResult.valid) {
-				console.warn(`[write_file] Validation failed for ${params.filePath}: ${validationResult.error}`);
-				// 删除写入的无效文件，避免产生脏数据
-				try {
-					await fs.unlink(fullPath);
-				} catch {
-					// ignore
-				}
-				throw new Error(`文件写入后校验失败: ${validationResult.error}`);
-			}
-
+			const { type: operationType, version } = await changeManagedFile(target, signal, params.expectedVersion, ({ exists }) => {
+				const validation = validateFileContent(params.filePath, params.content);
+				if (!validation.valid) throw new Error(`文件写入校验失败: ${validation.error}`);
+				sendProgress(ctx, `${exists ? "更新" : "创建"}文件: ${displayPath}`, 0.6);
+				return params.content;
+			});
 			sendProgress(ctx, `文件${operationType === "create" ? "创建" : "更新"}完成 (${bytesWritten} bytes)`, 1);
 
 			const result = {
 				success: true,
 				type: operationType,
+				version,
 				filePath: displayPath,
 				bytesWritten,
 				message: operationType === "create"
@@ -340,26 +260,12 @@ const WriteFileTool: ToolRegistration = {
 					: `文件已更新: ${displayPath}`,
 			};
 
-			logToolEnd(ctx, result);
-
 			return {
 				details: result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
-			logToolError(ctx, error);
-			const errorResult = {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				filePath: normalizeToolDisplayPath(params.filePath),
-			};
-			return {
-				details: errorResult,
-				content: [{
-					type: "text" as const,
-					text: JSON.stringify(errorResult),
-				}],
-			};
+			return fileError(error, params.filePath);
 		}
 	},
 };
@@ -370,6 +276,7 @@ const WriteFileTool: ToolRegistration = {
 // ============================================================================
 
 const EditFileParamsSchema = Type.Object({
+	expectedVersion,
 	filePath: Type.String({ minLength: 1, description: "文件路径，相对于工作目录。不要拼接绝对路径。" }),
 	oldString: Type.String({ minLength: 1, description: "要查找的字符串，必须是文件内唯一存在的子串。如果有多处相同内容，需提供更多上下文或设置 replaceAll=true。" }),
 	newString: Type.String({ description: "替换后的字符串。可以为空字符串（表示删除 oldString）。" }),
@@ -392,90 +299,75 @@ const EditFileTool: ToolRegistration = {
 		const ctx = createToolContext(toolCallId, "edit_file", signal, onUpdate);
 
 		try {
-			logToolStart(ctx, params);
 			checkAbort(ctx.signal);
 
 			if (params.oldString === params.newString) {
 				throw new Error("No changes to make: oldString and newString are exactly the same");
 			}
 
-			const { fullPath, boundary: workingDir, displayPath } = resolveInsideBoundary(params.filePath);
+			const target = resolveToolPath(params.filePath);
+			const { displayPath } = target;
+			let replacementCount = 0;
+			let originalLength = 0;
+			let newLength = 0;
+			const { version } = await changeManagedFile(target, signal, params.expectedVersion, async ({ exists, read }) => {
+				if (!exists) throw new Error(`File not found: ${displayPath}`);
+				sendProgress(ctx, `读取文件: ${displayPath}`, 0.2);
+				const originalContent = await read();
+				checkAbort(ctx.signal);
+				sendProgress(ctx, `查找匹配内容...`, 0.4);
 
-			console.error(`[edit_file] Editing: "${params.filePath}" -> "${fullPath}" (workingDir=${workingDir})`);
-
-			sendProgress(ctx, `读取文件: ${displayPath}`, 0.2);
-
-			let originalContent: string;
-			try {
-				originalContent = await fs.readFile(fullPath, "utf-8");
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-					throw new Error(`File not found: ${displayPath}`);
+				if (!originalContent.includes(params.oldString)) {
+					const preview = params.oldString.length > 100
+						? params.oldString.substring(0, 100) + '...'
+						: params.oldString;
+					throw new Error(`String to replace not found in file.\nString: ${preview}`);
 				}
-				throw error;
-			}
 
-			checkAbort(ctx.signal);
-			sendProgress(ctx, `查找匹配内容...`, 0.4);
+				const matches = originalContent.split(params.oldString).length - 1;
 
-			if (!originalContent.includes(params.oldString)) {
-				const preview = params.oldString.length > 100
-					? params.oldString.substring(0, 100) + '...'
-					: params.oldString;
-				throw new Error(`String to replace not found in file.\nString: ${preview}`);
-			}
+				// 多个匹配但未设置 replaceAll — 报错要求明确（参考 Claude Code 行为）
+				if (matches > 1 && !params.replaceAll) {
+					const preview = params.oldString.length > 100
+						? params.oldString.substring(0, 100) + '...'
+						: params.oldString;
+					throw new Error(
+						`Found ${matches} matches of the string to replace, but replaceAll is false. ` +
+						`To replace all occurrences, set replaceAll to true. ` +
+						`To replace only one occurrence, please provide more context to uniquely identify the instance.\n` +
+						`String: ${preview}`
+					);
+				}
 
-			const matches = originalContent.split(params.oldString).length - 1;
+				checkAbort(ctx.signal);
 
-			// 多个匹配但未设置 replaceAll — 报错要求明确（参考 Claude Code 行为）
-			if (matches > 1 && !params.replaceAll) {
-				const preview = params.oldString.length > 100
-					? params.oldString.substring(0, 100) + '...'
-					: params.oldString;
-				throw new Error(
-					`Found ${matches} matches of the string to replace, but replaceAll is false. ` +
-					`To replace all occurrences, set replaceAll to true. ` +
-					`To replace only one occurrence, please provide more context to uniquely identify the instance.\n` +
-					`String: ${preview}`
-				);
-			}
+				let newContent: string;
 
-			checkAbort(ctx.signal);
+				if (params.replaceAll) {
+					newContent = originalContent.split(params.oldString).join(params.newString);
+					replacementCount = matches;
+				} else {
+					const index = originalContent.indexOf(params.oldString);
+					newContent =
+						originalContent.substring(0, index) +
+						params.newString +
+						originalContent.substring(index + params.oldString.length);
+					replacementCount = 1;
+				}
 
-			let newContent: string;
-			let replacementCount: number;
+				if (originalContent === newContent) {
+					throw new Error("No changes made after replacement");
+				}
 
-			if (params.replaceAll) {
-				newContent = originalContent.split(params.oldString).join(params.newString);
-				replacementCount = matches;
-			} else {
-				const index = originalContent.indexOf(params.oldString);
-				newContent =
-					originalContent.substring(0, index) +
-					params.newString +
-					originalContent.substring(index + params.oldString.length);
-				replacementCount = 1;
-			}
+				checkAbort(ctx.signal);
+				sendProgress(ctx, `写入修改后的内容...`, 0.7);
 
-			if (originalContent === newContent) {
-				throw new Error("No changes made after replacement");
-			}
-
-			checkAbort(ctx.signal);
-			sendProgress(ctx, `写入修改后的内容...`, 0.7);
-
-			const dirPath = path.dirname(fullPath);
-			await ensureDir(dirPath);
-			await fs.writeFile(fullPath, newContent, "utf-8");
-
-			checkAbort(ctx.signal);
-
-			// 文件内容校验（按类型验证格式正确性）
-			const validationResult = validateFileContent(params.filePath, newContent);
-			if (!validationResult.valid) {
-				console.warn(`[edit_file] Validation failed for ${params.filePath}: ${validationResult.error}`);
-				throw new Error(`文件编辑后校验失败: ${validationResult.error}`);
-			}
+				const validation = validateFileContent(params.filePath, newContent);
+				if (!validation.valid) throw new Error(`文件编辑校验失败: ${validation.error}`);
+				originalLength = originalContent.length;
+				newLength = newContent.length;
+				return newContent;
+			});
 
 			sendProgress(ctx, `文件编辑完成 (${replacementCount} 处替换)`, 1);
 
@@ -483,33 +375,20 @@ const EditFileTool: ToolRegistration = {
 				success: true,
 				filePath: displayPath,
 				replacementCount,
-				originalLength: originalContent.length,
-				newLength: newContent.length,
+				version,
+				originalLength,
+				newLength,
 				message: params.replaceAll
 					? `已替换所有 ${replacementCount} 处匹配内容`
 					: `已替换 1 处匹配内容`,
 			};
-
-			logToolEnd(ctx, result);
 
 			return {
 				details: result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
-			logToolError(ctx, error);
-			const errorResult = {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				filePath: normalizeToolDisplayPath(params.filePath),
-			};
-			return {
-				details: errorResult,
-				content: [{
-					type: "text" as const,
-					text: JSON.stringify(errorResult),
-				}],
-			};
+			return fileError(error, params.filePath);
 		}
 	},
 };
@@ -540,16 +419,13 @@ const ListFilesTool: ToolRegistration = {
 		const ctx = createToolContext(toolCallId, "list_files", signal, onUpdate);
 
 		try {
-			logToolStart(ctx, params);
 			checkAbort(ctx.signal);
 
 			const dirPath = params.directory || ".";
-			const { fullPath, boundary, displayPath } = resolveInsideBoundary(dirPath);
+			const target = resolveToolPath(dirPath);
+			const { boundary, displayPath } = target;
 
 			sendProgress(ctx, `扫描目录: ${displayPath}`, 0.3);
-
-			await fs.access(fullPath);
-			checkAbort(ctx.signal);
 
 			// 递归列目录时通过 realpath 检查每个 entry，防止 symlink 指向 boundary 外。
 			let realBoundary: string;
@@ -563,6 +439,7 @@ const ListFilesTool: ToolRegistration = {
 				const entries = await fs.readdir(dir, { withFileTypes: true });
 				const items: Array<{ name: string; path: string; type: string }> = [];
 				for (const entry of entries) {
+					checkAbort(signal);
 					const entryAbs = path.join(dir, entry.name);
 					let realEntry: string;
 					try {
@@ -584,7 +461,7 @@ const ListFilesTool: ToolRegistration = {
 				return items;
 			}
 
-			const files = await readDirRecursive(fullPath, "");
+			const { content: files, version } = await readManagedPath(target, signal, dir => readDirRecursive(dir, ""));
 
 			checkAbort(ctx.signal);
 			sendProgress(ctx, `找到 ${files.length} 个项目`, 1);
@@ -592,21 +469,20 @@ const ListFilesTool: ToolRegistration = {
 			const result = {
 				success: true,
 				directory: displayPath,
+				version,
 				files,
 				count: files.length,
 			};
-
-			logToolEnd(ctx, result);
 
 			return {
 				details: result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
-			logToolError(ctx, error);
 			const errorResult = {
 				success: false,
 				error: error instanceof Error ? error.message : String(error),
+				...(error instanceof FileVersionConflict && { code: error.code }),
 				directory: normalizeToolDisplayPath(params.directory || "."),
 			};
 			return {
@@ -625,6 +501,7 @@ const ListFilesTool: ToolRegistration = {
 // ============================================================================
 
 const DeleteFileParamsSchema = Type.Object({
+	expectedVersion,
 	filePath: Type.String({ minLength: 1, description: "文件或目录路径，相对于工作目录。注意：目录会被递归删除，操作不可逆。" }),
 });
 
@@ -644,54 +521,28 @@ const DeleteFileTool: ToolRegistration = {
 		const ctx = createToolContext(toolCallId, "delete_file", signal, onUpdate);
 
 		try {
-			logToolStart(ctx, params);
 			checkAbort(ctx.signal);
 
-			const { fullPath, displayPath } = resolveInsideBoundary(params.filePath);
-
+			const target = resolveToolPath(params.filePath);
+			const { displayPath } = target;
 			sendProgress(ctx, `删除文件: ${displayPath}`, 0.5);
-
-			await fs.access(fullPath);
-			checkAbort(ctx.signal);
-
-			const stats = await fs.stat(fullPath);
-			const type = stats.isDirectory() ? "directory" : "file";
-
-			if (stats.isDirectory()) {
-				await fs.rm(fullPath, { recursive: true });
-			} else {
-				await fs.unlink(fullPath);
-			}
-
+			const { type, version } = await changeManagedFile(target, signal, params.expectedVersion, "delete");
 			sendProgress(ctx, `删除完成: ${displayPath}`, 1);
 
 			const result = {
 				success: true,
 				filePath: displayPath,
+				version,
 				type,
 				message: `已删除: ${displayPath}`,
 			};
-
-			logToolEnd(ctx, result);
 
 			return {
 				details: result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
-			logToolError(ctx, error);
-			const errorResult = {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				filePath: normalizeToolDisplayPath(params.filePath),
-			};
-			return {
-				details: errorResult,
-				content: [{
-					type: "text" as const,
-					text: JSON.stringify(errorResult),
-				}],
-			};
+			return fileError(error, params.filePath);
 		}
 	},
 };

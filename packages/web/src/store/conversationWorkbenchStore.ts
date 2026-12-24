@@ -26,7 +26,7 @@ interface ConversationWorkbenchStore {
   close: (sessionId: string) => void;
   setActiveView: (sessionId: string, viewId: string) => void;
   setWidth: (sessionId: string, width: number) => void;
-  closeView: (sessionId: string, viewId: string) => void;
+  closeView: (sessionId: string, viewId: string, keepOpenWhenEmpty?: boolean) => void;
   clearSession: (sessionId: string) => void;
   resetAll: () => void;
 }
@@ -123,7 +123,7 @@ export const useConversationWorkbenchStore = create<ConversationWorkbenchStore>(
     },
   })),
 
-  closeView: (sessionId, viewId) => set((state) => {
+  closeView: (sessionId, viewId, keepOpenWhenEmpty = false) => set((state) => {
     const current = state.sessions[sessionId];
     if (!current) return state;
     const views = current.views.filter((view) => view.viewId !== viewId);
@@ -133,7 +133,7 @@ export const useConversationWorkbenchStore = create<ConversationWorkbenchStore>(
         [sessionId]: {
           ...current,
           views,
-          isOpen: views.length > 0 && current.isOpen,
+          isOpen: current.isOpen && (views.length > 0 || keepOpenWhenEmpty),
           activeViewId: current.activeViewId === viewId ? views.at(-1)?.viewId : current.activeViewId,
         },
       },

@@ -5,20 +5,25 @@
  * List all agent sessions, optionally filtered by project
  */
 
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+
 import { NextRequest, NextResponse } from 'next/server';
-import { mkdirSync } from 'fs';
+
 import { agentSessionService } from '@originos/core/lib/features/agent';
+import { assistantWindowService } from '@originos/core/lib/features/agent/server';
 import { persistRuntimeLLMConfig, readUserConfig } from '@originos/core/lib/features/user-config';
+
+import { legacyConflict, visibleSessions, legacyFailure } from './legacy';
+
 import type { ApiResponse } from '@originos/core/types';
 
-export async function GET(request: NextRequest) {
+export async function GET(request: NextRequest): Promise<Response> {
   try {
     const searchParams = request.nextUrl.searchParams;
     const projectId = searchParams.get('projectId');
 
-    const sessions = await agentSessionService.listSessions(
-      projectId ?? undefined,
-    );
+    const sessions = await visibleSessions(projectId ?? undefined);
 
     return NextResponse.json<ApiResponse>(
       {
@@ -29,21 +34,10 @@ export async function GET(request: NextRequest) {
         },
         timestamp: new Date().toISOString(),
       },
+      { headers: { 'Cache-Control': 'no-store' } },
     );
-  } catch (error) {
-    console.error('Error listing sessions:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: 500 },
-    );
+  } catch {
+    return legacyFailure();
   }
 }
 
@@ -51,7 +45,8 @@ export async function GET(request: NextRequest) {
  * API Route: Create New Session
  * POST /api/agent/sessions
  */
-export async function POST(request: NextRequest) {
+export async function POST(request: NextRequest): Promise<Response> {
+  let release: (() => void) | null = null;
   try {
     const body = await request.json();
 
@@ -70,6 +65,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const sessionId = body.sessionId ?? randomUUID();
+    release = assistantWindowService.acquireLegacy(sessionId);
+    if (!release) { return legacyConflict(); }
+
     persistRuntimeLLMConfig(body.llmConfig);
 
     // 从用户配置中读取 mapping 并合并到 llmConfig
@@ -83,14 +82,15 @@ export async function POST(request: NextRequest) {
     if (body.sessionId) {
       const existing = await agentSessionService.getSession(body.sessionId, body.projectId);
       if (existing) {
+        if (existing.sessionId !== sessionId) { return legacyConflict(); }
         existing.projectContext = {
           ...existing.projectContext,
           ...body.projectContext,
           ...(body.agentBaseDir ? { currentPath: body.agentBaseDir } : {}),
           ...(body.outputDir ? { outputDir: body.outputDir } : {}),
         };
-        if (body.agentType) existing.agentType = body.agentType;
-        if (body.llmConfig) existing.llmConfig = llmConfigWithMapping;
+        if (body.agentType) { existing.agentType = body.agentType; }
+        if (body.llmConfig) { existing.llmConfig = llmConfigWithMapping; }
         await agentSessionService.saveSession(existing);
         return NextResponse.json<ApiResponse>(
           { success: true, data: existing, timestamp: new Date().toISOString() },
@@ -101,7 +101,7 @@ export async function POST(request: NextRequest) {
 
     // 确保 agentBaseDir 目录存在（bash-tools 在目录不存在时会回退到 cwd）
     if (body.agentBaseDir) {
-      mkdirSync(body.agentBaseDir, { recursive: true });
+      await mkdir(body.agentBaseDir, { recursive: true });
     }
 
     const createRequest = {
@@ -114,7 +114,7 @@ export async function POST(request: NextRequest) {
         ...(body.agentBaseDir ? { currentPath: body.agentBaseDir } : {}),
         ...(body.outputDir ? { outputDir: body.outputDir } : {}),
       },
-      sessionId: body.sessionId,
+      sessionId,
       llmConfig: llmConfigWithMapping,
     };
 
@@ -128,19 +128,9 @@ export async function POST(request: NextRequest) {
       },
       { status: 201 },
     );
-  } catch (error) {
-    console.error('Error creating session:', error);
-
-    return NextResponse.json<ApiResponse<unknown>>(
-      {
-        success: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        },
-        timestamp: new Date().toISOString(),
-      },
-      { status: 500 },
-    );
+  } catch {
+    return legacyFailure();
+  } finally {
+    release?.();
   }
 }

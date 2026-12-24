@@ -42,10 +42,15 @@ export class ObservationEngine {
     });
   }
 
+  shouldPromote(record: CognitionRecord, policy: ObservationPolicy): boolean {
+    return record.status === 'candidate' && (
+      record.evidence.some((evidence) => policy.trustedSources.includes(evidence.source))
+      || record.proofCount >= policy.minimumIndependentEvidence
+    );
+  }
+
   private promote(record: CognitionRecord, bank: CognitionBank, policy: ObservationPolicy): CognitionRecord {
-    if (record.status !== 'candidate') return record;
-    const trusted = record.evidence.some((evidence) => policy.trustedSources.includes(evidence.source));
-    if (!trusted && record.proofCount < policy.minimumIndependentEvidence) return record;
+    if (!this.shouldPromote(record, policy)) return record;
     return bank.update(record.id, (candidate) => {
       candidate.status = 'active';
     });
