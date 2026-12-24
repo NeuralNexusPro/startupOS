@@ -213,7 +213,7 @@ it('AC7 off 忽略有效展示事件，不打开工作台或新增视图', async
   expect(useConversationWorkbenchStore.getState().sessions['draft']?.views ?? []).toEqual([]);
 });
 
-it('AC7 off 仍可聊天并从左栏打开独立工作区', async () => {
+it('AC7 off 仍可聊天，左栏不显示工作区入口', async () => {
   readAgent.mockResolvedValue(configured('off'));
   await mount();
   expect(screen.getByRole('textbox')).toBeEnabled();
@@ -221,8 +221,8 @@ it('AC7 off 仍可聊天并从左栏打开独立工作区', async () => {
   fireEvent.click(button('发送消息'));
   await waitFor(() => expect(agent.sendMessageStream).toHaveBeenCalledTimes(1));
   expect(agent.sendMessageStream.mock.calls[0]?.[0]).toBe('继续规划');
-  openAgentWorkspace();
   expectNoWorkbench();
+  expectNoWorkspaceEntry();
 });
 
 it('AC7 auto 可重新展开已有视图', async () => {
@@ -414,25 +414,21 @@ it('AC9 切换 Agent 后迟到的配置不能覆盖当前欢迎语和工作台�
   expectNoWorkbench();
 });
 
-function openAgentWorkspace(): void {
+function expectNoWorkspaceEntry(): void {
   const navigation = screen.getByRole('navigation', { name: '会话列表' });
-  fireEvent.click(within(navigation).getByRole('button', { name: '打开工作区' }));
-  expect(openComponentWindow).toHaveBeenCalledTimes(1);
-  expect(openComponentWindow).toHaveBeenCalledWith(
-    `workspace-agent-${agentId}`, expect.any(String), WorkspaceWindow,
-    expect.objectContaining({ entryType: 'agent', entryId: agentId }),
-    expect.objectContaining({ position: expect.objectContaining({ width: 1200, height: 800 }) }),
-  );
+  expect.soft(within(navigation).queryByRole('button', { name: '打开工作区' })).toBeNull();
+  expect.soft(navigation.querySelector('footer')).toBeNull();
+  expect(openComponentWindow).not.toHaveBeenCalled();
 }
 
-it.each(['auto', 'always', 'off', '读取失败'])('AC10 %s 从左栏打开独立工作区，不创建工作台视图', async (mode) => {
+it.each(['auto', 'always', 'off', '读取失败'])('AC10 %s 左栏无工作区入口或底栏，不创建工作台视图', async (mode) => {
   readAgent.mockResolvedValue(mode === '读取失败'
     ? { success: false, timestamp: new Date().toISOString() }
     : configured(mode));
   await mount();
-  openAgentWorkspace();
   expect(workbench()).toBeNull();
   expect(useConversationWorkbenchStore.getState().sessions['draft']?.views ?? []).toEqual([]);
+  expectNoWorkspaceEntry();
 });
 
 it('AC11 always 在 400 px 下收起重开仍等待结果，按 Esc 退出空抽屉', async () => {
@@ -459,7 +455,7 @@ it('AC11 always 在 400 px 下收起重开仍等待结果，按 Esc 退出空抽
   expect(button('展开工作台')).toHaveFocus();
 });
 
-it('AC10、AC12 等待时收到模型后按工具地址预览，收起重开和独立文件窗口都保留结果', async () => {
+it('AC10、AC12 按工具地址预览模型，重开工作台保留结果，切换会话列表不重载预览', async () => {
   readAgent.mockResolvedValue(configured('always'));
   await mount();
   fireEvent.click(button('展开工作台'));
@@ -475,12 +471,15 @@ it('AC10、AC12 等待时收到模型后按工具地址预览，收起重开和�
   fireEvent.click(button('展开工作台'));
   const preview = workbench()?.querySelector('iframe');
   expect(preview).toHaveAttribute('src', url);
-  openAgentWorkspace();
+  fireEvent.click(button('收起会话列表'));
+  expect(workbench()?.querySelector('iframe')).toBe(preview);
+  await act(async () => { fireEvent.click(button('展开会话列表')); });
   expect(workbench()?.querySelector('iframe')).toBe(preview);
   expect(preview).toHaveAttribute('src', url);
   expect(useConversationWorkbenchStore.getState().sessions['draft']).toMatchObject({
     isOpen: true, activeViewId: 'model', views: [{ viewId: 'model', url }],
   });
+  expectNoWorkspaceEntry();
 });
 
 it.each(['role-agent', 'skill', 'project'])('assistant-window T13 %s continues to launch a single session', async entryType => {

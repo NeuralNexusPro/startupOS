@@ -28,7 +28,6 @@ function props(sessions: readonly SessionHistoryItem[] = []): AgentSessionSideba
     onSelect: vi.fn(),
     onDelete: vi.fn(),
     onRetry: vi.fn(),
-    onOpenWorkspace: vi.fn(),
   };
 }
 
@@ -54,7 +53,8 @@ describe('AgentSessionSidebar', () => {
     ]);
     render(<AgentSessionSidebar {...props(sessions)} activeSessionId="agent-pm-昨晚" />);
 
-    const nav = within(screen.getByRole('navigation', { name: '会话列表' }));
+    const sidebar = screen.getByRole('navigation', { name: '会话列表' });
+    const nav = within(sidebar);
     expect(nav.getByRole('heading', { name: '会话' })).toBeInTheDocument();
     expect(nav.getByText('6')).toBeInTheDocument();
     expect(nav.getAllByRole('list').map((list) => list.getAttribute('aria-label'))).toEqual([
@@ -73,7 +73,8 @@ describe('AgentSessionSidebar', () => {
     expect(titles('更早')).toEqual(['旧记录']);
     expect(nav.getByRole('button', { current: true })).toHaveAccessibleName('昨晚');
     expect(nav.getByRole('button', { name: '昨晚' })).toHaveAttribute('title', expect.stringContaining('3 条消息'));
-    expect(nav.queryByRole('button', { name: /新建会话|收起会话列表/ })).toBeNull();
+    expect(nav.queryByRole('button', { name: /新建会话|收起会话列表|打开工作区/ })).toBeNull();
+    expect(sidebar.querySelector('footer')).toBeNull();
   });
 
   it('moves an open history to yesterday at midnight and omits empty groups', () => {
@@ -126,11 +127,13 @@ describe('AgentSessionSidebar', () => {
     expect(handlers.onSelect).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('button', { name: '目标' }));
     expect(handlers.onSelect).toHaveBeenLastCalledWith('agent-pm-目标');
-    await user.click(screen.getByRole('button', { name: '打开工作区' }));
-    expect(handlers.onOpenWorkspace).toHaveBeenCalledTimes(1);
+    await user.tab();
+    expect(screen.getByRole('button', { name: '删除会话 目标' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('navigation')).not.toContainElement(document.activeElement);
   });
 
-  it('separates loading, retry and empty feedback while keeping workspace access', () => {
+  it('separates loading, retry and empty feedback without a workspace button', () => {
     const handlers = props();
     const { rerender } = render(<AgentSessionSidebar {...handlers} loading />);
     expect(screen.getByRole('status')).toHaveTextContent('正在加载会话');
@@ -142,8 +145,7 @@ describe('AgentSessionSidebar', () => {
     rerender(<AgentSessionSidebar {...handlers} />);
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('status')).toHaveTextContent('暂无历史会话');
-    fireEvent.click(screen.getByRole('button', { name: '打开工作区' }));
-    expect(handlers.onOpenWorkspace).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
   it('locks actions during restore, keeps the current marker on failure and allows retry', () => {
@@ -158,7 +160,6 @@ describe('AgentSessionSidebar', () => {
     }
     expect(handlers.onSelect).not.toHaveBeenCalled();
     expect(handlers.onDelete).not.toHaveBeenCalled();
-    expect(handlers.onOpenWorkspace).not.toHaveBeenCalled();
     rerender(<AgentSessionSidebar {...handlers} error="恢复失败" disabled />);
     for (const button of screen.getAllByRole('button')) {
       expect(button).toBeDisabled();

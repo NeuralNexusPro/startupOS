@@ -3,8 +3,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
 
-import { WorkspaceWindow } from '@/components/os/workspace';
-
 import AgentDialogContent from '../AgentDialogContent';
 import { assistantHost, capturePresentation } from './assistant-window-host';
 
@@ -40,9 +38,6 @@ vi.mock('../use-agent-task-runtime', () => ({
 vi.mock('../MessageList', () => ({ default: (): null => null }));
 vi.mock('@/services/AppWindowManager', () => ({
   AppWindowManager: { getInstance: vi.fn(() => ({ openComponentWindow: mocks.openComponentWindow })) },
-}));
-vi.mock('@/components/os/workspace', () => ({
-  WorkspaceWindow: ({ entryId }: { entryId: string }): JSX.Element => <div>工作目录 {entryId}</div>,
 }));
 
 function report(sessionId: string, url = '/workspace'): RestoreToolExecution {
@@ -133,6 +128,7 @@ beforeEach(() => {
     return host.result(request, { sessionId: request.sessionId, deleted: true });
   });
   mocks.content.mockClear().mockResolvedValue({ success: true, data: { content: '' } });
+  mocks.openComponentWindow.mockClear();
   mocks.bind.mockResolvedValue({ success: true });
   mocks.remove.mockImplementation(async (id: string) => {
     sessions.splice(sessions.findIndex(session => session.sessionId === id), 1);
@@ -309,18 +305,17 @@ it.each([
   expectNoWorkbench();
 });
 
-it('AC4 opens the current agent workspace in its own window and dismisses the session drawer', async () => {
-  resize(960);
+it.each([400, 960])('AC4 omits the workspace footer and restores focus on drawer dismissal at %ipx', async (size) => {
+  resize(size);
   await mountDialog();
   await act(async () => { fireEvent.click(button('展开会话列表')); });
-  fireEvent.click(within(navigation()).getByRole('button', { name: '打开工作区' }));
-  expect(mocks.openComponentWindow).toHaveBeenCalledWith(
-    `workspace-agent-${agentId}`, `${agentName} 的工作区`, WorkspaceWindow,
-    expect.objectContaining({ entryType: 'agent', entryId: agentId }),
-    expect.objectContaining({ position: { width: 1200, height: 800 } }),
-  );
+  const drawer = navigation();
+  expect.soft(within(drawer).queryByRole('button', { name: '打开工作区' })).toBeNull();
+  expect.soft(drawer.querySelector('footer')).toBeNull();
+  fireEvent.click(button('关闭会话列表'));
   expect(screen.queryByRole('navigation', { name: '会话列表' })).toBeNull();
   expect(button('展开会话列表')).toHaveFocus();
+  expect(mocks.openComponentWindow).not.toHaveBeenCalled();
   expectNoWorkbench();
   expect(useConversationWorkbenchStore.getState().sessions['empty']).toBeUndefined();
 });

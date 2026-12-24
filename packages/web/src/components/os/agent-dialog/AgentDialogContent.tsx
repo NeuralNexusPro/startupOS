@@ -1153,7 +1153,6 @@ const AgentDialogView = ({
               onRetry={retryHistory}
               onSelect={choose}
               onDelete={deleteSession}
-              onOpenWorkspace={handleOpenWorkspace}
             />
           </div>
         )}

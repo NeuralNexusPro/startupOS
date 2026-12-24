@@ -2,7 +2,7 @@
 
 import { memo, useEffect, useId, useSyncExternalStore, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
 
-import { FolderOpen, Loader2, Trash2 } from 'lucide-react';
+import { Loader2, Trash2 } from 'lucide-react';
 
 import type { AssistantSessionSummary, AssistantWindowStore } from '@originos/core/lib/integrations/pi-agent/hooks';
 
@@ -26,7 +26,6 @@ export interface AgentSessionSidebarProps {
   onRetry: () => void;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
-  onOpenWorkspace: () => void;
 }
 
 const titleTime = new Intl.DateTimeFormat('zh-CN', {
@@ -216,7 +215,6 @@ export const AgentSessionSidebar = memo(function AgentSessionSidebar({
   onRetry,
   onSelect,
   onDelete,
-  onOpenWorkspace,
 }: AgentSessionSidebarProps): ReactElement {
   const [today, setToday] = useState(localMidnight);
   useEffect(() => {
@@ -308,18 +306,6 @@ export const AgentSessionSidebar = memo(function AgentSessionSidebar({
             ),
         )}
       </div>
-
-      <footer className="shrink-0 border-t border-gray-200/80 p-2 dark:border-white/10">
-        <button
-          type="button"
-          disabled={locked}
-          onClick={onOpenWorkspace}
-          className={`flex w-full items-center gap-2 rounded-lg px-2 py-2 transition-colors enabled:hover:bg-gray-200/60 disabled:opacity-50 dark:enabled:hover:bg-white/5 ${focusRing}`}
-        >
-          <FolderOpen aria-hidden="true" className="h-4 w-4 text-gray-500 dark:text-gray-400" />
-          打开工作区
-        </button>
-      </footer>
     </nav>
   );
 });
