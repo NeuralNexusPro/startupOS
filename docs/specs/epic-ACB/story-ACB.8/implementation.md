@@ -10,7 +10,7 @@
 ## ACB8-T1 接收受信清单并生成子项
 
 1. 在 `packages/core/src/lib/features/agent-collaboration/` 的 `board-request.ts`、`run-binding.ts` 核查短引用与单次要求的传递。维持原请求长度、摘要和权限规则。
-2. 在 `packages/core/src/modules/collaboration-runtime/facade/` 下扩展 `standalone-agent-worker.ts` 的结构化回执与 `standalone-work-item-plan.ts` 的子项类型，在 `contract-execution.ts` 实现清单验收后的一次性写入及重读校验。
+2. 在 `packages/core/src/modules/collaboration-runtime/facade/` 下扩展 `standalone-agent-worker.ts` 的结构化回执与 `standalone-work-item-plan.ts` 的子项类型，在 `standalone-run-executor.ts` 传递受信分发回执，在 `contract-execution.ts` 实现清单验收后的一次性写入及重读校验。
 
 ## ACB8-T2 隔离并核对每次执行的输入输出
 

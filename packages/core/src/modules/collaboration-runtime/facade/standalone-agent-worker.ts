@@ -1,6 +1,9 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
+import {
+  prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
+} from './standalone-batch-manifest';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState } from './standalone-work-item-plan';
@@ -27,6 +30,7 @@ export interface StandaloneWorkerRequest {
 export interface StandaloneWorkerResult {
   readonly sessionId: string;
   readonly evidenceText: string;
+  readonly batchReceipt?: StandaloneBatchReceipt;
 }
 
 export interface StandaloneWorkerPort {
@@ -81,54 +85,111 @@ function verifyWorkerOwner(request: StandaloneWorkerRequest, launched: LaunchRes
   }
 }
 
+// A deserialized Worker return, even with correct hashes, cannot establish live tool provenance.
+const captured = new WeakSet<StandaloneBatchReceipt>();
+
+export function isCapturedStandaloneBatchReceipt(value: unknown): value is StandaloneBatchReceipt {
+  return captured.has(value as StandaloneBatchReceipt);
+}
+
+/** Select only for the dispatch node identified by the frozen plan. No request selects a host. */
+export function createStandaloneBatchWorker(host: StandaloneBatchHost): StandaloneWorkerPort {
+  if (!host?.userId?.trim() || !host.toolName?.trim() || typeof host.authorize !== 'function') {
+    throw new Error('缺少分发工具宿主授权');
+  }
+  const batch = { userId: host.userId, toolName: host.toolName, authorize: host.authorize.bind(host) };
+  return { execute: request => executeWorker(request, batch) };
+}
+
 /** Existing Assistant/RoleAgent launchers supply identity, tools and memory scope. */
 export const originOSStandaloneWorker: StandaloneWorkerPort = {
-  async execute(request): Promise<StandaloneWorkerResult> {
-    await fs.mkdir(request.artifactRoot, { recursive: true });
-    const sessionId = standaloneWorkerSessionId(request);
-    const { launch } = await import('../../../lib/features/services/launcher');
-    const { agentManager, agentSessionService } = await import('../../../lib/features/agent/server');
-    const launched = await launch({
-      entryId: request.identity.entryId,
-      entryType: request.identity.entryType,
-      sessionId,
-      isWindowBound: false,
-    });
-    if (!launched.success || launched.sessionId !== sessionId) {
-      throw new Error(launched.error || '独立协作 Worker 启动失败');
-    }
-    const agent = agentManager.getAgent(sessionId);
-    if (!agent) throw new Error('独立协作 Worker 会话不存在');
-    const runtime = agentManager.getStats?.().sessions.find((entry) => entry.sessionId === sessionId);
-    verifyWorkerOwner(request, launched, runtime?.projectId);
-    await request.onSessionStarted?.(launched.sessionId);
-    const prompt = buildStandaloneWorkerPrompt(request);
-    const prior = (await agent.getSessionState()).messages;
-    const priorPromptIndex = prior.findIndex((message) => message && typeof message === 'object'
-      && 'role' in message && message.role === 'user' && messageText(message) === prompt);
-    if (priorPromptIndex >= 0) {
-      const recovered = prior.slice(priorPromptIndex + 1).find((message) => message && typeof message === 'object'
-        && 'role' in message && message.role === 'assistant' && messageText(message).trim());
-      if (recovered) return { sessionId, evidenceText: messageText(recovered).trim() };
-      throw new Error('Worker 上一轮执行尚无可恢复结果，请检查会话后重试');
-    }
-    const before = prior.length;
-    const recorder = await agentSessionService.beginWorkerHistory({
-      sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: 'default',
-    });
-    const unsubscribe = agent.subscribe(recorder.observe);
-    let messages: typeof prior = [];
+  execute: request => executeWorker(request),
+};
+
+async function executeWorker(
+  request: StandaloneWorkerRequest, batch?: StandaloneBatchHost,
+): Promise<StandaloneWorkerResult> {
+  const sessionId = standaloneWorkerSessionId(request);
+  const { item, operationId, runId } = request;
+  const attempt = item.workerAttempts?.at(-1);
+  if (batch && (!attempt || item.status !== 'running' || item.id !== `${request.runId}:${item.deliveryId}`
+    || item.claimOperationId !== operationId || attempt.claimOperationId !== operationId
+    || attempt.attemptId !== operationId || attempt.expectedSessionId !== sessionId || attempt.itemId !== undefined
+    || attempt.assignedAgentId !== item.assignedAgentId || request.identity.entryId !== item.assignedAgentId
+    || request.identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')
+    || !request.onSessionStarted)) {
+    throw new Error('分发工具缺少有效的 Worker 执行尝试');
+  }
+  await fs.mkdir(request.artifactRoot, { recursive: true });
+  const { launch } = await import('../../../lib/features/services/launcher');
+  const server = await import('../../../lib/features/agent/server');
+  const { agentManager, agentSessionService } = server;
+  const launched = await launch({
+    ...(batch ? { userId: batch.userId } : {}),
+    entryId: request.identity.entryId,
+    entryType: request.identity.entryType,
+    sessionId,
+    isWindowBound: false,
+  });
+  if (!launched.success || launched.sessionId !== sessionId) {
+    throw new Error(launched.error || '独立协作 Worker 启动失败');
+  }
+  const agent = agentManager.getAgent(sessionId);
+  if (!agent) throw new Error('独立协作 Worker 会话不存在');
+  const runtime = agentManager.getStats?.().sessions.find((entry) => entry.sessionId === sessionId);
+  verifyWorkerOwner(request, launched, runtime?.projectId);
+  await request.onSessionStarted?.(launched.sessionId);
+  const prompt = buildStandaloneWorkerPrompt(request);
+  const state = await agent.getSessionState();
+  const prior = state.messages;
+  if (batch && (state.sessionId !== sessionId || prior.length)) {
+    throw new Error('分发工具需要本次 Worker 的独立新会话');
+  }
+  const priorPromptIndex = prior.findIndex((message) => message && typeof message === 'object'
+    && 'role' in message && message.role === 'user' && messageText(message) === prompt);
+  if (priorPromptIndex >= 0) {
+    const recovered = prior.slice(priorPromptIndex + 1).find((message) => message && typeof message === 'object'
+      && 'role' in message && message.role === 'assistant' && messageText(message).trim());
+    if (recovered) return { sessionId, evidenceText: messageText(recovered).trim() };
+    throw new Error('Worker 上一轮执行尚无可恢复结果，请检查会话后重试');
+  }
+  const before = prior.length;
+  const recorder = await agentSessionService.beginWorkerHistory({
+    sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: batch?.userId ?? 'default',
+  });
+  let messages: typeof prior = [];
+  if (batch) {
+    let receipt: StandaloneBatchReceipt;
     try {
-      await agent.prompt(prompt);
-      messages = (await agent.getSessionState()).messages.slice(before);
+      receipt = await server.captureAgentToolReceipt(agent, {
+        toolName: batch.toolName, observe: recorder.observe,
+        prompt: `${prompt}\n本轮仅调用一次 ${batch.toolName} 提交清单，由协作运行时派发，禁止启动前台队列。`,
+        prepare: (toolCallId, signal) => prepareStandaloneBatchTool(batch, {
+          userId: batch.userId, runId, workItemId: item.id,
+          assignedAgentId: item.assignedAgentId, attemptId: operationId, claimOperationId: operationId,
+          sessionId, toolName: batch.toolName, toolCallId,
+        }, signal),
+      });
+      const after = await agent.getSessionState();
+      if (after.sessionId !== sessionId) throw new Error('分发工具回执会话不匹配');
+      messages = after.messages.slice(before);
     } finally {
-      unsubscribe();
       await recorder.flush(messages);
     }
-    const evidenceText = [...messages].reverse()
-      .filter((message) => message && typeof message === 'object' && 'role' in message && message.role === 'assistant')
-      .map(messageText).find((text) => text.trim())?.trim() ?? '';
-    if (!evidenceText) throw new Error('Worker 未产生可审阅的交付证据');
-    return { sessionId, evidenceText };
-  },
-};
+    captured.add(receipt);
+    return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
+  }
+  const unsubscribe = agent.subscribe(recorder.observe);
+  try {
+    await agent.prompt(prompt);
+    messages = (await agent.getSessionState()).messages.slice(before);
+  } finally {
+    unsubscribe();
+    await recorder.flush(messages);
+  }
+  const evidenceText = [...messages].reverse()
+    .filter((message) => message && typeof message === 'object' && 'role' in message && message.role === 'assistant')
+    .map(messageText).find((text) => text.trim())?.trim() ?? '';
+  if (!evidenceText) throw new Error('Worker 未产生可审阅的交付证据');
+  return { sessionId, evidenceText };
+}

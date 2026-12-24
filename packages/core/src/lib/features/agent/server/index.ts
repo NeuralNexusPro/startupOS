@@ -3,6 +3,7 @@ import { agentManager } from '../runtime';
 import { agentSessionService as sessions } from '../session-service';
 
 export { agentManager };
+export { captureAgentToolReceipt } from './tool-receipt';
 export { PersistentAgentManager, persistentAgentManager } from '../persistent-agent-manager';
 export * from '../skill-evolution';
 export * from '../tools';

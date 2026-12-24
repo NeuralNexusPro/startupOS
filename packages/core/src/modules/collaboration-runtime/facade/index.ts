@@ -85,6 +85,16 @@ export {
   type StandaloneExecutionSession, type StandaloneWorkerSessionAccess, type StandaloneWorkerSessionQuery,
   type StandaloneWorkerSessionResult, type StandaloneWorkerSessionEvent,
 } from './standalone-worker-session';
+export {
+  createStandaloneBatchWorker, isCapturedStandaloneBatchReceipt, originOSStandaloneWorker,
+  type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+} from './standalone-agent-worker';
+export {
+  verifyStandaloneBatchReceipt, type StandaloneBatchAttempt, type StandaloneBatchCandidate,
+  type StandaloneBatchGrant, type StandaloneBatchHost,
+  type StandaloneBatchInput, type StandaloneBatchManifest, type StandaloneBatchReceipt, type StandaloneBatchScope,
+  type StandaloneBatchToolParameters, type StandaloneBatchToolResult,
+} from './standalone-batch-manifest';
 export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 export {
   assertCollaborationArtifactIdentifier,
