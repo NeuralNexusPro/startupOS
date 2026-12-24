@@ -95,7 +95,7 @@ export {
   type StandaloneBatchInput, type StandaloneBatchManifest, type StandaloneBatchReceipt, type StandaloneBatchScope,
   type StandaloneBatchToolParameters, type StandaloneBatchToolResult,
 } from './standalone-batch-manifest';
-export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+export type { StandaloneBatch, StandaloneBatchItem, StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 export {
   assertCollaborationArtifactIdentifier,
   collaborationArtifactPath,

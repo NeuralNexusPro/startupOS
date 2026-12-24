@@ -3,9 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Type } from '@sinclair/typebox';
-import type { AgentEvent, AgentTool, AgentToolResult } from '@originos/pi-agent-adapter';
-import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { AgentSessionService } from '../../../../lib/features/agent';
@@ -18,14 +15,14 @@ import {
 } from '../standalone-agent-worker';
 import {
   prepareStandaloneBatchTool, verifyStandaloneBatchReceipt, type StandaloneBatchHost, type StandaloneBatchInput,
-  type StandaloneBatchScope, type StandaloneBatchToolParameters,
+  type StandaloneBatchScope,
 } from '../standalone-batch-manifest';
 import { planStandaloneWorkItems } from '../standalone-work-item-plan';
 import { reserveWorkerAttempt } from '../standalone-worker-attempt';
 
+import { installAgent, toolDetails, toolName, toolCallId } from './standalone-batch-fixture';
+
 const agentId = 'dispatcher';
-const toolName = 'prepare_drawings';
-const toolCallId = 'call-3';
 const operationId = 'claim-dispatch';
 const userId = 'default';
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
@@ -77,63 +74,6 @@ async function boundRequest(input: StandaloneBatchInput) {
     identity: { entryId: agentId, entryType: 'agent', agentBaseDir: path.join(root, 'agents', agentId) },
   };
   return request;
-}
-
-function toolDetails(parameters: StandaloneBatchToolParameters) {
-  const { source, inputs, batchId } = parameters;
-  return {
-    source,
-    manifest: {
-      batchId, schemaVersion: 1,
-      entries: inputs.slice(0, -2).reverse().map(({ inputRef, digest, sourceKey, displayName }) =>
-        ({ digest, displayName, inputRef, sourceKey })),
-      exclusions: inputs.slice(-2).map(({ displayName, sourceKey }, i) =>
-        ({ displayName, sourceKey, reason: i ? '重复图纸' : '格式不支持' })),
-    },
-  };
-}
-
-// Use the installed Pi loop and session history. Only the model stream and private tools are synthetic.
-async function installAgent(sessionId: string, mode: 'normal' | 'text' | 'failed' | 'double' = 'normal') {
-  const { Agent } = await vi.importActual<typeof import('@originos/pi-agent-adapter')>('@originos/pi-agent-adapter');
-  const execute = vi.fn(async (_call: string, params: unknown): Promise<AgentToolResult<unknown>> => ({
-    content: [{ type: 'text', text: 'PRIVATE_CONTENT' }], details: toolDetails(params as StandaloneBatchToolParameters),
-  }));
-  const dispatch = vi.fn();
-  const tool = { name: toolName, label: toolName, description: '', parameters: Type.Object({}), execute };
-  const tools = [tool, { ...tool, name: 'dispatch_frontend', execute: dispatch }];
-  const seen: string[][] = [];
-  const pi = new Agent({
-    sessionId, initialState: { tools },
-    streamFn: (_model, context) => {
-      seen.push(context.tools?.map(t => t.name) ?? []);
-      const call = { type: 'toolCall', id: toolCallId, name: toolName, arguments: {} };
-      const textOnly = mode === 'text' || seen.length > 1;
-      const response = {
-        role: 'assistant', stopReason: textOnly ? 'stop' : 'toolUse',
-        content: textOnly ? [{ type: 'text', text: '{"source":"forged","manifest":{"entries":[{}]}}' }]
-          : mode === 'double' ? [call, { ...call, id: 'call-4' }] : [call],
-      };
-      return { async *[Symbol.asyncIterator]() { yield { type: 'done' }; }, result: async () => response } as unknown as AssistantMessageEventStream;
-    },
-    ...(mode === 'failed' ? { afterToolCall: async () => ({ isError: true }) } : {}),
-  });
-  const unsubscribe = vi.fn();
-  const session = {
-    getSessionState: async () => ({ sessionId, messages: pi.state.messages }),
-    isBusy: () => pi.state.isStreaming,
-    getTools: () => pi.state.tools, setTools: (next: AgentTool[]) => { pi.state.tools = next; },
-    subscribe: (listener: (event: AgentEvent) => void) => {
-      const stop = pi.subscribe(listener);
-      return () => { unsubscribe(); stop(); };
-    },
-    prompt: vi.fn((prompt: string) => pi.prompt(prompt)),
-  };
-  const { agentManager } = await import('../../../../lib/features/agent/server');
-  const agent = session as unknown as NonNullable<ReturnType<typeof agentManager.getAgent>>;
-  vi.spyOn(agentManager, 'getOrCreateAgent').mockResolvedValue(agent);
-  vi.spyOn(agentManager, 'getAgent').mockReturnValue(agent);
-  return { execute, dispatch, seen, session, unsubscribe, tools, pi };
 }
 
 describe('ACB.8-C1 受信分发工具', () => {

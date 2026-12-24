@@ -93,6 +93,11 @@ function verifyItemAttempts(
     switch (operation.kind) {
       case 'claim': {
         claimOperationId = operation.operationId;
+        if (operation.batchOwner) {
+          // A retry cannot carry over a rejected batch's machine or evidence receipts.
+          submission = undefined;
+          submittedAttempt = undefined;
+        }
         if (operation.workerAttemptId === undefined) {
           check(!attempt);
           break;
@@ -128,13 +133,21 @@ function verifyItemAttempts(
     check(item.failureReason === expected.at(-1)?.failureReason);
   }
   const last = operations.at(-1)?.kind;
-  check((item.status === 'running') === (last === 'claim' || last === 'confirm'));
+  if (last === 'materialize') {
+    // A batch has no parent Worker. Its only transition is the atomic upstream handoff.
+    check(operations.length === 1 && item.execution?.mode === 'forEach' && item.batch && !item.leaseExpiresAt);
+  }
+  check((item.status === 'running') === (last === 'claim' || last === 'confirm' || last === 'materialize'));
 }
 
 function verifyTransition(operation: StandaloneRunOperation, previous?: StandaloneRunOperation): void {
+  check(!previous || previous.kind !== 'materialize');
   if (operation.kind === 'claim') { return; }
   check(operation.workerAttemptId === undefined);
   switch (operation.kind) {
+    case 'materialize':
+      check(!previous);
+      break;
     case 'confirm':
       check(previous?.kind === 'claim');
       break;

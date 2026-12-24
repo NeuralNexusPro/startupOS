@@ -3,6 +3,8 @@ import {
   type AgentCollaborationRunBinding, type CollaborationExecutionCapabilities, type CollaborationPlanStep,
 } from '../../../lib/features/agent-collaboration';
 
+import type { StandaloneBatchReceipt } from './standalone-batch-manifest';
+
 export interface StandaloneWorkItemPlan {
   readonly id: string;
   readonly deliveryId: string;
@@ -41,10 +43,35 @@ export interface StandaloneWorkerAttempt {
   readonly failureReason?: string;
 }
 
+export interface StandaloneBatchItem {
+  readonly runId: string;
+  readonly workItemId: string;
+  readonly itemId: string;
+  readonly ordinal: number;
+  readonly sourceKey: string;
+  readonly displayName: string;
+  readonly inputRef: string;
+  readonly digest: string;
+  readonly revision: number;
+  readonly status: 'pending';
+}
+
+/** The submit operation keeps the original tool receipt. Only accepted entries become items. */
+export interface StandaloneBatch {
+  readonly submissionId: string;
+  readonly source: StandaloneBatchReceipt['source'];
+  readonly manifestDigest: string;
+  readonly schemaVersion: 1;
+  readonly batchId: string;
+  readonly exclusions: StandaloneBatchReceipt['manifest']['exclusions'];
+  readonly items: readonly StandaloneBatchItem[];
+}
+
 export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
   readonly status: 'pending' | 'running' | 'revision' | 'waiting_hitl' | 'completed' | 'failed';
   readonly revision: number;
   readonly claimOperationId?: string;
+  readonly batch?: StandaloneBatch;
   readonly workerAttempts?: readonly StandaloneWorkerAttempt[];
   readonly leaseExpiresAt?: string;
   readonly machineReceipt?: {
@@ -70,7 +97,14 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 
 export interface StandaloneRunOperation {
   readonly operationId: string;
-  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure';
+  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize';
+  readonly batchOwner?: { readonly userId: string; readonly toolName: string };
+  readonly batchReceipt?: StandaloneBatchReceipt;
+  readonly batchDecision?: {
+    readonly decision: 'approve' | 'reject' | 'revise';
+    readonly note?: string;
+    readonly payloadHash: string;
+  };
   /** Marks claims that require a matching attempt, even if the Worker never launches. */
   readonly workerAttemptId?: string;
   readonly workItemId: string;
@@ -83,7 +117,7 @@ export function standalonePlanFromState(item: StandaloneWorkItemState): Standalo
   const {
     status: _status, revision: _revision, claimOperationId: _claim, leaseExpiresAt: _lease,
     machineReceipt: _machine, approvalReceipt: _approval, workerReceipt: _worker,
-    workerAttempts: _attempts, failureReason: _failure, ...plan
+    workerAttempts: _attempts, batch: _batch, failureReason: _failure, ...plan
   } = item;
   return plan;
 }

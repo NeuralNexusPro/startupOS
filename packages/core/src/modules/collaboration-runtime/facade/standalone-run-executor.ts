@@ -8,6 +8,7 @@ import type { CollaborationExecutionStore } from './contract-execution';
 import {
   originOSStandaloneWorker, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
 } from './standalone-agent-worker';
+import { isBatchDispatcher } from './standalone-batch-ledger';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
 
@@ -30,7 +31,8 @@ interface StandaloneExecutionInput {
   pendingRevision?: number;
 }
 
-const activeExecutions = new Map<string, Promise<StandaloneRunLedger>>();
+// Never share a trusted host's in-flight dispatch with another store's request.
+const executionsByStore = new WeakMap<CollaborationExecutionStore, Map<string, Promise<StandaloneRunLedger>>>();
 
 /** Close the callback as soon as the Worker settles, including the gap before the ledger submit/failure. */
 async function dispatchWorker(
@@ -63,6 +65,8 @@ export function executeStandaloneWorkItem(
   ports: StandaloneRunExecutionPorts = defaultPorts,
 ): Promise<StandaloneRunLedger> {
   const key = `${root}\0${input.definitionId}\0${input.runId}\0${input.workItemId}\0${input.operationId}`;
+  const activeExecutions = executionsByStore.get(store) ?? new Map<string, Promise<StandaloneRunLedger>>();
+  executionsByStore.set(store, activeExecutions);
   const active = activeExecutions.get(key);
   if (active) return active;
   const execution = runStandaloneWorkItem(store, { ...input }, root, ports);
@@ -79,9 +83,12 @@ async function runStandaloneWorkItem(
   root: string,
   ports: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
-  const { binding, ledger: before } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
+  const { binding, ledger: before, batchWorker } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
+  if (item.execution?.mode === 'forEach') throw new Error('不能将逐项父任务交给普通 Worker');
+  const worker = isBatchDispatcher(before, item.id) ? batchWorker : ports.worker;
+  if (!worker) throw new Error('缺少分发工具宿主授权');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
   const priorClaim = before.operations.find((operation) => operation.operationId === input.operationId);
   if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status !== 'running') {
@@ -117,7 +124,7 @@ async function runStandaloneWorkItem(
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
     }));
-    const result = await dispatchWorker(store, input, ports.worker, {
+    const result = await dispatchWorker(store, input, worker, {
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
       ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
@@ -131,7 +138,7 @@ async function runStandaloneWorkItem(
     const submitted = await store.submitStandaloneDelivery({
       ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
       payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
-      evidenceText: result.evidenceText, workerSessionId: result.sessionId,
+      evidenceText: result.evidenceText, workerSessionId: result.sessionId, batchReceipt: result.batchReceipt,
       expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
     });
     const submittedItem = submitted.workItems.find((candidate) => candidate.id === item.id);

@@ -85,3 +85,7 @@ pnpm --filter @originos/web test src/app/api/agent-collaborations src/app/api/co
 ```bash
 pnpm --filter @originos/web test src/services/agent-collaboration/worker-session.test.ts src/components/os/task-board src/components/os/agent-dialog src/components/workbench src/app/api/collaboration/task-board
 ```
+
+### 2026-12-24 · 看板与读取服务联调
+
+在功能分支 `76a1a2de` 上，用临时目录、真实运行账本和会话文件将 `workerSessionSelection`、`createWorkerSessionReader` 直接接到看板与执行会话的 GET 处理函数。两个同名任务按 A → B → A 重开，三次均匹配各自的会话号、公开消息和模型构建引用。归属错误的展示回执没有替换当前预览。对比所有文件内容，读取前后字节一致。此项替换网络传输，未启动实际模型查看器。
