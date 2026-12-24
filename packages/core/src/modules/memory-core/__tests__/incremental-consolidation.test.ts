@@ -72,6 +72,28 @@ function gate() {
 }
 
 describe('OS.26 T14 incremental memory handoff', () => {
+  it.each([0, 55])('releases old recall entries while preserving %i pending turns and a late append', async (count) => {
+    seedHistory(70);
+    const { provider, owner } = open();
+    const append = (n: number) => provider.sync_turn(turn(n, {
+      toolCalls: [{ name: 'lookup', result: 'ok', success: true, params: {} }],
+    }));
+    for (let n = 1; n <= count; n++) await append(n);
+    expect(provider.recallMemory.count()).toBe(70 + count);
+    const read = vi.spyOn(fs, 'readFileSync');
+    const write = vi.spyOn(fs, 'writeFileSync');
+    provider.releaseHistoryForMaintenance();
+    expect(provider.recallMemory.count()).toBe(50);
+    expect(read).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    await append(count + 1);
+    await provider.on_session_end([], incremental);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(owner.list()).toMatchObject([{ proofCount: count + 1 }]);
+    if (!count) expect(complete.mock.calls[0]![1].messages[0].content).toContain('我喜欢旧内容 70');
+  });
+
   it('does no I/O on a restored idle session, even if messages are supplied, and keeps the default full-history entry', async () => {
     seedHistory(5);
     const { provider } = open();

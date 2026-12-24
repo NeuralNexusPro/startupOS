@@ -145,6 +145,11 @@ export class MemoryProvider implements CognitiveProvider {
     return sections.join('\n\n');
   }
 
+  /** 仅在宿主确认释放后裁剪历史。待整理回合由 pending 独立持有。 */
+  releaseHistoryForMaintenance(): void {
+    this.core.recall.retainRecent(RECENT_TURN_LIMIT);
+  }
+
   on_session_end(_messages: unknown[], options?: { incremental?: boolean }): Promise<ConsolidationResult | null> {
     const through = this.pending.at(-1);
     const incremental = options?.incremental === true;

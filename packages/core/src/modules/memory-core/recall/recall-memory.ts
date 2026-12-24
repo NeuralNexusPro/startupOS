@@ -58,6 +58,10 @@ export class RecallMemory {
     return entry;
   }
 
+  retainRecent(limit: number): void {
+    if (this.entries.length > limit) this.entries = this.entries.slice(this.entries.length - limit);
+  }
+
   /** Context ends before the first pending append, even if newer turns arrive during analysis. */
   recentBefore(first: RecallEntry, limit: number): RecallEntry[] {
     const end = this.entries.lastIndexOf(first);
