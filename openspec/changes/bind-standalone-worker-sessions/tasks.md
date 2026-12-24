@@ -12,8 +12,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.6 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.6/testing.md)中本任务的 AC1、AC3–5 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate bind-standalone-worker-sessions --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.6 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.6/testing.md)中本任务的 AC1、AC3–5 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate bind-standalone-worker-sessions --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -25,3 +25,5 @@
 - 1.5　提交 `545398e0` 和联调修正 `0a7c1f30`。旧运行响应、执行报错、看板失败详情和原始文件对照共新增 5 项。提案 Web 12 个文件、87 项通过。
 - 2.1　五个工作包均已审查并集成。旧接口对应功能分支提交 `19da11da`、`c2b8af5d`，联调保留 ACB7-T1 的校验错误分类。Web 28 个文件、352 项通过，Web 类型诊断与基线一致。Story、两处变更记录与公共契约已同步。
 - 1.2 联调修正　提案提交 `39bd0f73`，功能分支 `2c205924`。新增 33 项，提案 Core 11 个文件、98 项通过。双文件回执在捕获和重读时仅保留核验过的 GLB。功能分支通过实际查看器、合成 GLB 与两次服务重启复测。
+- 2.2　功能分支 `a26d5dce` 完成“通过 ACB.6 中定义的测试 case”。C1–C5 通过，Core 153 项、Web 296 项、桌面 230 项通过。真实看板的执行中查看、重启重开和原卡焦点已在隔离 Electron 和无头 Chrome 中复测。使用合成模型和模拟回执，环境、命令与限制见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.6/testing.md)。
+- 2.3　提案分支与功能分支已执行本节列出的五项检查。OpenSpec 严格校验、架构扫描、自测和 Core 导出白名单通过。Web lint 零错误，提案分支有 3559 条警告，功能分支有 3526 条。按用户授权保留本地分支，未提 PR 或修改 dev。

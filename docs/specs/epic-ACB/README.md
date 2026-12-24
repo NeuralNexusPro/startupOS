@@ -1,6 +1,6 @@
 # Epic ACB：构建 Agent 协作
 
-**状态：** In Progress（独立协作可从看板发起和验收，ACB.6–8 正在实施，ACB.9–11 待接入）
+**状态：** In Progress（独立协作可从看板发起和验收，ACB.6 已通过本地联合验收，ACB.7–8 正在实施，ACB.9–11 待接入）
 **优先级：** High  
 **基线：** `origin/dev` `7b893d4`（2026-12-09）  
 **负责人：** 待分配
@@ -43,7 +43,7 @@
 | [ACB.3](story-ACB.3/README.md) | 运行与交付验收门控 | 复用多 Agent 运行时，按契约判定完成和推进 | ACB.1–2 |
 | [ACB.4](story-ACB.4/README.md) | 通知渠道与投递回执 | 复用感知连接器，增加受控主动通知能力 | ACB.1、ACB.3 |
 | [ACB.5](story-ACB.5/README.md) | 任务看板与恢复 | In Progress：交付验收与历史已接入；[ACB5-T1 看板会话发起](story-ACB.5/interaction.md)已在功能分支实现并完成[分层验证](story-ACB.5/testing.md) | ACB.3–4 |
-| [ACB.6](story-ACB.6/README.md) | 从任务看板查看执行会话与模型 | In Progress · 在任务详情打开真实执行记录和受信工作台 | ACB.3、ACB.5 |
+| [ACB.6](story-ACB.6/README.md) | 从任务看板查看执行会话与模型 | Review · 在任务详情打开真实执行记录和受信工作台 | ACB.3、ACB.5 |
 | [ACB.7](story-ACB.7/README.md) | 在 Flow 节点配置按需并发 | In Progress · 冻结执行方式与最大并发数 | ACB.1、ACB.2、ACB.3 |
 | [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | In Progress · 一份有效清单生成可追溯的子项 | ACB.7 |
 | [ACB.9](story-ACB.9/README.md) | 限流调度、滚动补位与单项异常隔离 | Planning · 后台按空位补入，异常仅影响当前项 | ACB.7、ACB.8 |

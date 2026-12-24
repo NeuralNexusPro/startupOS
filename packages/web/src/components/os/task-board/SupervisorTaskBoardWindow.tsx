@@ -37,9 +37,10 @@ import { boardTasks, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
 import { TaskConversation } from './TaskConversation';
 import { TaskKanban, formatTime, runLabel, taskStatus } from './TaskKanban';
-import { useBoardRuns, runKey, problem } from './useBoardRuns';
+import { useBoardRuns, runKey, problem, lostRunAccess } from './useBoardRuns';
 import { collaborationKey, useCollaborationCatalog, useCollaborationHistory } from './useCollaborationCatalog';
 import { useTaskDrawer } from './useTaskDrawer';
+import { WorkerSessionEntry, WorkerSessionPanel } from './WorkerSession';
 
 import type { SupervisorTaskBoardProject, SupervisorTaskBoardTask } from '@originos/core/modules/collaboration-runtime/facade';
 import type { CollaborationTopology, RuntimeEvent } from '@originos/core/modules/collaboration-runtime/session/types';
@@ -184,6 +185,7 @@ export function restoredConversationEvents(project: SupervisorTaskBoardProject |
 
 export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName, initialRun, onBuild }: SupervisorTaskBoardWindowProps): React.ReactElement => {
   const [projection, setProjection] = useState<BoardProjection>();
+  const [accessLost, setAccessLost] = useState(false);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -250,15 +252,19 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
         extra.push(...older.standaloneRuns ?? []);
         next = older.nextCursor;
       }
-      setProjection(page); setHistory(extra); setCursor(next); setError(undefined);
+      setProjection(page); setHistory(extra); setCursor(next); setError(undefined); setAccessLost(false);
     } catch (reason) {
-      if (id === sequence.current) {setError(problem(reason));}
+      if (id === sequence.current) {
+        setError(problem(reason));
+        if (lostRunAccess(reason)) {setAccessLost(true);}
+      }
     } finally {
       if (id === sequence.current) {setLoading(false);}
     }
   }, [initialProjectId]);
   const runs = useBoardRuns(initialRun, load);
-  const drawer = useTaskDrawer(Boolean(runs.detail || initialProjectId));
+  const selectedRun = runs.detail ?? (!runs.selected && currentProject?.standaloneRun ? { ...currentProject.standaloneRun, tasks: currentProject.tasks } : undefined);
+  const drawer = useTaskDrawer(selectedRun, projection, runs.selected ? runs.accessLost : accessLost);
   const selectedTask = drawer.task;
   const catalog = useMemo(() => {
     const converted = new Set(projection?.projects.flatMap(project => project.standaloneRun ? [runKey(project.standaloneRun)] : []));
@@ -296,7 +302,6 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     } else {setNotice(ref);}
     void runs.advance(ref); void load();
   }
-  const selectedRun = runs.detail ?? (!runs.selected && currentProject?.standaloneRun ? { ...currentProject.standaloneRun, tasks: currentProject.tasks } : undefined);
   const preferred = selectedRun?.definitionId ?? runs.selected?.definitionId ?? definitionFilter ?? currentProject?.tasks[0]?.standalone?.definitionId;
   const closeConversation = (): void => {
     setCompose(false); setConversationCollapsed(true); trigger.current?.focus();
@@ -443,11 +448,11 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
       <span className="shrink-0 text-xs text-muted-foreground">子任务 {parent.children.filter(child => child.task.status === 'completed').length}/{parent.children.length}</span>
     </div>}
     <TaskKanban items={items} onOpen={openParent} query={query}
-      selected={drawer.selection?.key} onSelect={drawer.open} />
+      selected={drawer.selection?.key} selectedRef={drawer.origin} onSelect={drawer.open} />
   </>;
 
-  return (
-    <main ref={root} className="task-board-surface relative flex h-full min-h-0 overflow-hidden bg-background text-foreground" aria-label="任务看板">
+  const board = (
+    <div hidden={Boolean(drawer.viewer)} className={drawer.viewer ? undefined : 'contents'}>
       <div className={!compose ? 'hidden' : compact ? 'absolute inset-0 z-20' : 'w-80 shrink-0'}>
         <TaskConversation open={compose} scope={initialProjectId} preferred={preferred} onClose={closeConversation} onBuild={onBuild}
           onAccepted={accepted} generation={generation.current} />
@@ -569,6 +574,8 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           key={drawer.selection?.key}
           task={selectedTask}
           run={drawer.selection?.run}
+          workerEntry={selectedTask.source === 'standalone' && <WorkerSessionEntry
+            task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
           onClose={drawer.close}
           onResolveHitl={async (answer, isNote) => {
             if (!selectedTask.runId) {return false;}
@@ -598,6 +605,12 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           }}
         />
       )}
+    </div>
+  );
+  return (
+    <main ref={root} className="task-board-surface relative flex h-full min-h-0 overflow-hidden bg-background text-foreground" aria-label="任务看板">
+      {board}
+      {drawer.viewer && <WorkerSessionPanel view={drawer.viewer} onBack={drawer.back} />}
     </main>
   );
 }
@@ -699,9 +712,10 @@ const CollaborationConversationPanel = ({ compact, projectId, projectName, colla
   );
 };
 
-const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
+const TaskDetail = ({ task, run, workerEntry, onClose, onResolveHitl, onRetry }: {
   task: BoardTask;
   run?: Omit<BoardRun, 'tasks'>;
+  workerEntry: React.ReactNode;
   onClose: () => void;
   onResolveHitl: (answer: string, isNote: boolean) => Promise<boolean>;
   onRetry: () => Promise<boolean>;
@@ -726,12 +740,13 @@ const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
     <aside className="absolute inset-y-0 right-0 z-30 flex w-full max-w-md flex-col border-l border-border bg-card shadow-xl" aria-label="任务详情" onKeyDown={event => {if (event.key === 'Escape') {onClose();}}}>
       <header className="flex items-start gap-3 border-b border-slate-200 p-4">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-medium text-indigo-600">{task.projectName}</p>
-          <h2 className="mt-1 text-sm font-semibold leading-6">{task.title}</h2>
+          <p className="truncate text-xs font-medium text-indigo-600">{task.projectName}</p>
+          <h2 className="mt-1 line-clamp-2 break-words text-sm font-semibold leading-6" title={task.title}>{task.title}</h2>
         </div>
         <button type="button" autoFocus onClick={onClose} aria-label="关闭任务详情" className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
       </header>
       <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4">
+        {workerEntry}
         <dl className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2 text-xs">
           {(run?.taskTitle || task.parentTask) && <><dt className="text-muted-foreground">主任务</dt><dd className="break-words">{run?.taskTitle ?? task.parentTask?.title}</dd></>}
           {run && <><dt className="text-muted-foreground">协作版本</dt><dd>v{run.definitionVersion}</dd></>}
@@ -740,7 +755,7 @@ const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
           {task.acceptance && <><dt className="text-slate-400">确认主体</dt><dd className="text-slate-700">{task.acceptance.approverName}</dd></>}
           <dt className="text-slate-400">协同目标</dt><dd className="text-slate-700">{task.sessionGoal ?? '未记录'}</dd>
           <dt className="text-slate-400">派发时间</dt><dd className="text-slate-700">{formatTime(task.createdAt)}</dd>
-          <dt className="text-slate-400">会话</dt><dd className="break-all font-mono text-[11px] text-slate-500">{task.sessionId}</dd>
+          <dt className="text-slate-400">{task.source === 'standalone' ? '运行编号' : '会话'}</dt><dd className="break-all font-mono text-[11px] text-slate-500">{task.sessionId}</dd>
         </dl>
         <DetailBlock title="任务说明" value={task.description} />
         {task.standalone && <>

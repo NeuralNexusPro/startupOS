@@ -50,7 +50,8 @@ interface Props {
   onOpen: (parent: MainTask) => void;
   query: string;
   selected?: string;
-  onSelect: (card: Card, trigger: HTMLButtonElement) => void;
+  selectedRef: React.RefObject<HTMLButtonElement>;
+  onSelect: (card: Card) => void;
 }
 
 function cardAction(task: BoardTask): string | undefined {
@@ -61,13 +62,13 @@ function cardAction(task: BoardTask): string | undefined {
   return undefined;
 }
 
-const DeliveryCard = ({ card, selected, onSelect }: Pick<Props, 'onSelect' | 'selected'> & { card: Card }): React.ReactElement => {
+const DeliveryCard = ({ card, selected, selectedRef, onSelect }: Pick<Props, 'onSelect' | 'selected' | 'selectedRef'> & { card: Card }): React.ReactElement => {
   const { task, source, run, key } = card;
   const Source = run && !task.projectId ? GitBranch : FolderKanban;
   const issue = task.standalone?.failureReason ?? task.failure?.reason;
   const action = cardAction(task);
   const agent = task.agentName ?? task.assignedTo ?? '待分配 Agent';
-  return <button type="button" aria-expanded={selected === key} onClick={event => onSelect(card, event.currentTarget)}
+  return <button type="button" ref={selected === key ? selectedRef : undefined} aria-expanded={selected === key} onClick={() => onSelect(card)}
     className="group block w-full space-y-2.5 rounded-xl border border-border bg-card p-3 text-left text-card-foreground shadow-sm transition-colors hover:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-primary">
     <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground" title={source}>
       <Source className="size-3.5 shrink-0" aria-hidden />
@@ -89,15 +90,17 @@ const DeliveryCard = ({ card, selected, onSelect }: Pick<Props, 'onSelect' | 'se
   </button>;
 };
 
-const MainTaskCard = ({ parent, onOpen, onSelect, selected }: Omit<Props, 'items' | 'query'> & { parent: MainTask }): React.ReactElement => {
+const MainTaskCard = ({ parent, onOpen, onSelect, selected, selectedRef }: Omit<Props, 'items' | 'query'> & { parent: MainTask }): React.ReactElement => {
   const { children, run } = parent;
   const completed = children.filter(({ task }) => task.status === 'completed').length;
   const state = mainLane(parent);
   const current = children.find(({ task }) => lane(task) === state) ?? children.find(({ task }) => task.status !== 'completed');
   const Source = run ? GitBranch : FolderKanban;
   const action = current && cardAction(current.task);
+  // If the shortcut has moved to the next delivery, return to its original parent.
+  const returnToParent = selected && (state === 'done' || current?.key !== selected) && children.some(child => child.key === selected);
   return <article className="overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-sm transition-colors hover:border-primary/60">
-    <button type="button" onClick={() => onOpen(parent)}
+    <button type="button" ref={returnToParent ? selectedRef : undefined} onClick={() => onOpen(parent)}
       className="group block w-full space-y-2.5 rounded-xl p-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
         <Source className="size-3.5 shrink-0" aria-hidden />
@@ -113,7 +116,7 @@ const MainTaskCard = ({ parent, onOpen, onSelect, selected }: Omit<Props, 'items
     </button>
     {current && state !== 'done' && <button type="button" aria-expanded={selected === current.key}
       aria-label={`查看子任务：${current.task.title} · ${parent.title} · ${formatTime(parent.createdAt)}`}
-      onClick={event => onSelect(current, event.currentTarget)}
+      ref={selected === current.key ? selectedRef : undefined} onClick={() => onSelect(current)}
       className="flex w-full items-center gap-2 border-t border-border bg-muted/30 px-3 py-2 text-left text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="min-w-0 flex-1">
         <span className="block truncate">{current.task.title}</span>
@@ -130,7 +133,7 @@ function matches({ task, source, run }: Card, search: string): boolean {
     .some(value => value?.toLowerCase().includes(search));
 }
 
-export const TaskKanban = ({ items, query, onOpen, onSelect, selected }: Props): React.ReactElement => {
+export const TaskKanban = ({ items, query, onOpen, onSelect, selected, selectedRef }: Props): React.ReactElement => {
   const search = query.trim().toLowerCase();
   const groups: Record<Lane, (MainTask | Card)[]> = { todo: [], active: [], review: [], done: [], attention: [] };
   for (const item of items) {
@@ -153,8 +156,8 @@ export const TaskKanban = ({ items, query, onOpen, onSelect, selected }: Props):
           <span className="rounded-md bg-card px-1.5 text-xs font-medium tabular-nums text-muted-foreground">{tasks.length}</span>
         </header>
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-0.5">
-          {tasks.map(card => 'children' in card ? <MainTaskCard key={card.key} parent={card} onOpen={onOpen} onSelect={onSelect} selected={selected} />
-            : <DeliveryCard key={card.key} card={card} selected={selected} onSelect={onSelect} />)}
+          {tasks.map(card => 'children' in card ? <MainTaskCard key={card.key} parent={card} onOpen={onOpen} onSelect={onSelect} selected={selected} selectedRef={selectedRef} />
+            : <DeliveryCard key={card.key} card={card} selected={selected} selectedRef={selectedRef} onSelect={onSelect} />)}
           {!tasks.length && <p className="rounded-lg border border-dashed border-border px-2 py-5 text-center text-xs text-muted-foreground">{query.trim() ? '无匹配任务' : '暂无任务'}</p>}
         </div>
       </section>;
