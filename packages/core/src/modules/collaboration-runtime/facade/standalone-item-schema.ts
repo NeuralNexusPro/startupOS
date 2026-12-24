@@ -34,6 +34,13 @@ export const detailsSchema = z.object({
 }).strict();
 export const receiptSchema = detailsSchema.extend({ schemaVersion: z.literal(1), evidenceHash: digest }).strict().readonly();
 
+export const observationSchema = z.union([
+  z.object({ state: z.enum(['running', 'unknown']) }).strict(),
+  z.object({ state: z.enum(['not_dispatched', 'exited']), proofDigest: digest }).strict(),
+  z.object({ state: z.literal('completed'), proofDigest: digest, evidenceHash: digest }).strict(),
+]);
+export type StandaloneItemObservation = Readonly<Required<z.infer<typeof observationSchema>>>;
+
 export type StandaloneItemLocator = Readonly<z.infer<typeof locatorSchema>>;
 /** Revision at claim time. Confirming the session or advancing siblings does not change this value. */
 export type StandaloneItemClaim = Readonly<z.infer<typeof claimSchema>>;

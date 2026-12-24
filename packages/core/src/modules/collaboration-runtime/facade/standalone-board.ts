@@ -6,6 +6,9 @@ import {
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { FileCollaborationMutationLock } from './contract-execution-lock';
+import { claimOf } from './standalone-item-ledger';
+import { cancellationRequest, reconciliationRequest, type StandaloneItemReconciliationRequest } from './standalone-item-recovery';
+import { locatorSchema } from './standalone-item-schema';
 import { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
 import { assertStandaloneExecutionSupported, type StandaloneRunLedger } from './standalone-work-item-plan';
 
@@ -63,4 +66,63 @@ export async function advanceStandaloneBoardRun(
       if (current.revision === ledger.revision) throw error;
     }
   }
+}
+
+/** External commands identify the attempt but never supply dispatch credentials, observations or files. */
+export const recoveryTarget = cancellationRequest.omit({ expectedRunRevision: true });
+const boardReconciliation = locatorSchema.extend(reconciliationRequest.pick({
+  operationId: true, expectedItemRevision: true,
+}).shape);
+
+export type StandaloneBoardRecoveryRequest = Readonly<Required<ReturnType<typeof recoveryTarget.parse>>>;
+export type StandaloneBoardReconciliationRequest = Readonly<Required<ReturnType<typeof boardReconciliation.parse>>>;
+
+export async function inspectBoardBatch(
+  store: CollaborationExecutionStore, { definitionId, runId }: { definitionId: string; runId: string },
+) {
+  const { ledger, binding } = await store.inspectStandaloneRunForExecution(definitionId, runId);
+  if (!binding.boardRequest || !ledger.workItems.some(item => item.execution?.mode === 'forEach')) {
+    throw new Error('仅支持看板发起的逐项协作');
+  }
+  return ledger;
+}
+
+export async function reconcileStandaloneBoardItem(
+  store: CollaborationExecutionStore, input: StandaloneBoardReconciliationRequest,
+) {
+  const request = boardReconciliation.parse(input) as StandaloneBoardReconciliationRequest;
+  const ledger = await inspectBoardBatch(store, request);
+  const row = ledger.workItems.find(item => item.id === request.workItemId)?.batch?.items
+    .find(item => item.itemId === request.itemId);
+  // Even a historical generation may have an idempotent receipt. The store alone can accept replay.
+  const entry = row?.workerAttempts?.find(attempt => attempt.attemptId === request.attemptId);
+  if (!row || !entry) throw new Error('待核对的原始尝试不存在');
+  return store.reconcileStandaloneItem({
+    claim: claimOf(ledger, row, entry), operationId: request.operationId, expectedItemRevision: request.expectedItemRevision,
+  });
+}
+
+/** Startup and post-stop sweep. Never revive a lease or grant dispatch rights from a persisted row. */
+export function recoveryCommands(
+  ledger: StandaloneRunLedger, input: StandaloneBoardRecoveryRequest, now: Date, stopping = false,
+) {
+  const { definitionId, runId, operationId } = input;
+  if (definitionId !== ledger.scope.definitionId || runId !== ledger.runId) throw new Error('核对范围不一致');
+  const prior = new Set(ledger.operations.map(op => op.operationId));
+  const commands: StandaloneItemReconciliationRequest[] = [];
+  for (const parent of ledger.workItems) {
+    for (const row of parent.batch?.items ?? []) {
+      const entry = row.workerAttempts?.at(-1);
+      if (!entry || !(row.status === 'unknown' || row.status === 'running'
+        && (ledger.stopRequestedAt || Date.parse(entry.leaseExpiresAt) <= now.getTime()))) continue;
+      const id = 'inspect-' + createHash('sha256').update(JSON.stringify([
+        stopping ? 'stop' : 'recover', definitionId, runId, operationId, entry.claimOperationId,
+        stopping ? ledger.stopRequestedAt : undefined,
+      ])).digest('hex');
+      if (!prior.has(id)) commands.push({
+        claim: claimOf(ledger, row, entry), expectedItemRevision: row.revision, operationId: id,
+      });
+    }
+  }
+  return commands;
 }

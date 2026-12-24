@@ -5,11 +5,11 @@
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
 | ACB10-T1 | 提供只读批次快照与增量更新 | [`expose-collaboration-batch-progress`](../../../../openspec/changes/expose-collaboration-batch-progress/proposal.md) | [实施中](../../../../openspec/changes/expose-collaboration-batch-progress/tasks.md) | AC1–3、AC6–7 |
-| ACB10-T2 | 生成阶段汇总并按原门控正式交接 | [`finalize-collaboration-batch-deliveries`](../../../../openspec/changes/finalize-collaboration-batch-deliveries/proposal.md) | [已批准，待实施](../../../../openspec/changes/finalize-collaboration-batch-deliveries/tasks.md) | AC3–8 |
+| ACB10-T2 | 生成阶段汇总并按原门控正式交接 | [`finalize-collaboration-batch-deliveries`](../../../../openspec/changes/finalize-collaboration-batch-deliveries/proposal.md) | [实施中](../../../../openspec/changes/finalize-collaboration-batch-deliveries/tasks.md) | AC3–8 |
 
 ## ACB10-T1 提供只读批次快照与增量更新
 
-1. 在 `packages/core/src/modules/collaboration-runtime/facade/task-board-projection.ts` 和 `index.ts` 提供带版本的受限查询。在 `packages/web/src/app/api/collaboration/task-board/route.ts` 仅映射输入、权限和响应。
+1. 在 `packages/core/src/modules/collaboration-runtime/facade/task-board-projection.ts` 和 `index.ts` 提供带版本的受限查询。在 `packages/web/src/app/api/collaboration/task-board/batch-progress/route.ts` 仅映射输入、权限和响应。
 2. 复用 `packages/web/src/services/agent-collaboration/board.ts`、`packages/web/src/services/conversation-workbench.ts` 与 `packages/web/src/components/workbench/WorkbenchSidebar.tsx` 的展示入口，核对 `packages/core/src/lib/features/agent/presentation/navigation.ts` 限制。提供模拟汇总页联调，私有页面留在 Agent 侧。
 
 ## ACB10-T2 生成阶段汇总并按原门控正式交接

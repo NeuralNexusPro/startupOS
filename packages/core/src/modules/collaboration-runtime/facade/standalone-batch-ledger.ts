@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
+import { verifyBatchStop } from './standalone-item-recovery';
 import { verifyStandaloneItemHistory } from './standalone-item-ledger';
 import {
   standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
@@ -204,9 +205,11 @@ function verifyDispatcher(
 
 /** Re-derive every dynamic field after the complete static plan and ACB.6 replay have passed. */
 export function verifyStandaloneBatches(ledger: StandaloneRunLedger, owner?: Owner): BatchDelivery[] {
+  verifyBatchStop(ledger, owner?.userId);
   const groups = new Map(ledger.workItems.map(item => [item.id, [] as StandaloneRunOperation[]]));
   const dispatchers = new Set(ledger.workItems.filter(i => i.execution?.mode === 'forEach').map(i => i.dependsOn[0]));
   for (const op of ledger.operations) {
+    if (op.kind === 'batch-stop') continue;
     check(op.batchOwner === undefined || op.batchOwner && op.kind === 'claim' && dispatchers.has(op.workItemId));
     check(op.batchReceipt === undefined || op.batchReceipt && op.kind === 'submit' && dispatchers.has(op.workItemId));
     check(op.batchDecision === undefined || op.batchDecision && op.kind === 'decision' && dispatchers.has(op.workItemId));

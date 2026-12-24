@@ -4,7 +4,7 @@ import {
 } from '../../../lib/features/agent-collaboration';
 
 import type { StandaloneBatchReceipt } from './standalone-batch-manifest';
-import type { StandaloneItemReceipt } from './standalone-item-schema';
+import type { StandaloneItemObservation, StandaloneItemReceipt } from './standalone-item-schema';
 
 export interface StandaloneWorkItemPlan {
   readonly id: string;
@@ -51,6 +51,13 @@ export type StandaloneItemIssue =
   | { readonly status: 'failed' | 'needs_input'; readonly stopped: true; readonly reason: string }
   | { readonly status: 'unknown'; readonly stopped: false; readonly reason: string };
 
+export interface StandaloneLeaseRenewal {
+  readonly operationId: string;
+  readonly previousExpiresAt: string;
+  readonly renewedAt: string;
+  readonly payloadHash: string;
+}
+
 /** The scheduler owns reservations and confirmations. Only a confirmed attempt can have a submission. */
 export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt, 'failureReason'> {
   readonly itemId: string;
@@ -59,6 +66,9 @@ export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt
   readonly toolName: string;
   readonly claimedAt: string;
   readonly leaseExpiresAt: string;
+  readonly renewals?: readonly StandaloneLeaseRenewal[];
+  /** Preserve the original loss-of-contact report when a reconciler later resolves it. */
+  readonly interruption?: Extract<StandaloneItemIssue, { status: 'unknown' }> & { readonly recordedAt: string };
   readonly issue?: StandaloneItemIssue & { readonly recordedAt: string };
   readonly submission?: {
     readonly recordedAt: string;
@@ -79,7 +89,7 @@ export interface StandaloneBatchItem {
   readonly digest: string;
   readonly revision: number;
   /** Submitted records the handoff. File availability is checked at the time of use. */
-  readonly status: 'pending' | 'running' | 'submitted' | StandaloneItemIssue['status'];
+  readonly status: 'pending' | 'running' | 'submitted' | 'canceled' | StandaloneItemIssue['status'];
   readonly workerAttempts?: readonly StandaloneBatchItemAttempt[];
 }
 
@@ -125,7 +135,13 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 export interface StandaloneRunOperation {
   readonly operationId: string;
   readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize'
-    | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue';
+    | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue' | 'item-reconcile' | 'batch-stop';
+  readonly stopUserId?: string;
+  readonly reconciliation?: {
+    readonly expectedItemRevision: number;
+    readonly reconcilerId: string;
+    readonly observation: StandaloneItemObservation;
+  };
   readonly itemId?: string;
   readonly batchOwner?: { readonly userId: string; readonly toolName: string };
   readonly batchReceipt?: StandaloneBatchReceipt;

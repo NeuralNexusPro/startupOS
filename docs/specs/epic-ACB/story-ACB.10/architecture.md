@@ -23,6 +23,14 @@
 
 `readStandaloneBatchCandidate` 要求匹配批次标识、子项、行版本、当前尝试和文件引用。只返回核验后的定位与元数据。其他行提交不会让当前选择失效。宿主使用 `readStandaloneItemFile` 核验文件，并在消费回调内再次确认候选和权限后才交付内容。`reviewState` 仅标识有无候选，不代表审批结论。
 
+### 工作台接入协议
+
+Web 宿主通过 `registerWebBatchProgress` 登记受信入口，桌面主进程调用 `StandaloneBatchProgressIpc.install`。登记关联主体、协作及版本、运行、父节点、观察节点、Agent 身份、页面标识、入口 SHA-256 与只读文件授权端口。关闭登记立即撤销未消费的票据。没有登记时工作台显示不可用，原任务详情仍可返回。
+
+Web 使用同源 JSON POST `/api/collaboration/task-board/batch-progress`，响应禁用缓存。桌面仅通过受信主框架的 `window.electron.collaboration.readStandaloneBatchProgress`。两个入口统一接受 `progress`、`grant`、`file` 三种命令。每份文件单独换票，有效期 60 秒，票据绑定来源和当前候选，只消费一次。完整快照与增量均含整批计数，`canceled` 行不提供候选。
+
+工作台只加载固定的 `/api/sandbox/apps/agents/{agentId}/viewer`。父窗口发出 `batch:ready` 后，页面原样回传本轮作用域，使用 `batch:subscribe` 订阅，接收 `batch:progress`。预览请求 `batch:read` 对应 `batch:file`。多选请求 `batch:save` 经宿主确认后按原顺序返回 `batch:result`。文件选择仅携带 `itemId`、`itemRevision`、`attemptId`、`ref`。切换文档或关闭窗口即停止订阅，不停止执行。
+
 ## 性能与安全
 
 页面只获取短期受控资源引用，读取时重新校验身份、批次、当前尝试和文件完整性。不得向 iframe 暴露全盘路径、通用写权限或任意导航。沿用已有文件保存能力，受限场景由 Agent 在授权范围内导出。

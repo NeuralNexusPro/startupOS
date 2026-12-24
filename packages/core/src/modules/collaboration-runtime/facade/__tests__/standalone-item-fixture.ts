@@ -36,7 +36,7 @@ beforeAll(async () => {
   await publish(definitionId, 4);
 });
 
-async function publish(definitionId: string, maxConcurrency: number) {
+async function publish(definitionId: string, maxConcurrency: number, parallelReview = false) {
   await saveAgentCollaboration({
     id: definitionId, name: '建模', goal: '建模', finalDeliverable: '模型', status: 'draft',
     deliveries: ['dispatch', 'model', 'report'].map((name, i, ids) => ({
@@ -44,6 +44,8 @@ async function publish(definitionId: string, maxConcurrency: number) {
       dependsOn: i ? [ids[i - 1]!] : [], requiresHitl: false, artifactPath: `output/${name}.json`,
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency } } : {}),
+      ...(parallelReview && name === 'report'
+        ? { dependsOn: ['dispatch'], requiresHitl: true, approverName: '审核员' } : {}),
       notificationConnectorIds: [],
     })),
   }, root);
@@ -66,9 +68,9 @@ async function* bytes(value: Buffer) {
   yield value.subarray(2);
 }
 
-async function fixture(count = 20, maxConcurrency = 4) {
-  const definitionId = maxConcurrency === 4 ? 'flow' : `flow-${randomUUID()}`;
-  if (maxConcurrency !== 4) await publish(definitionId, maxConcurrency);
+async function fixture(count = 20, maxConcurrency = 4, parallelReview = false) {
+  const definitionId = maxConcurrency === 4 && !parallelReview ? 'flow' : `flow-${randomUUID()}`;
+  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview);
   const inputRoot = path.join(root, randomUUID());
   const names = ['A/01.dwg', 'B/01.dwg', ...Array.from({ length: 18 }, (_, i) => `A/${i + 2}.dwg`)].slice(0, count);
   const inputs = names.map((_, i) => Buffer.alloc(i === 0 ? 300_001 : 20, 65 + i));
@@ -81,13 +83,14 @@ async function fixture(count = 20, maxConcurrency = 4) {
     { inputRef: 'notes', displayName: '说明.txt' }, { inputRef: 'copy', displayName: '副本.dwg' },
   ]);
   const contracts = new SolutionExecutionContractStore(root);
-  const restart = (deps: ConstructorParameters<typeof CollaborationExecutionStore>[2] = {}) => new CollaborationExecutionStore({
-    load: input => contracts.load(input), verifyIntegrity: async contract => contracts.verifyIntegrity(contract),
-  }, root, { standaloneBatchHost: {
-    userId, toolName, authorize: async scope => ({
-      scope, input: { kind: 'directory', ref: 'grant-1' }, batchId: 'drawings', listInputs,
-    }),
-  }, ...deps });
+  const restart = (deps: ConstructorParameters<typeof CollaborationExecutionStore>[2] = {}, shutdown?: AbortSignal) =>
+    new CollaborationExecutionStore({
+      load: input => contracts.load(input), verifyIntegrity: async contract => contracts.verifyIntegrity(contract),
+    }, root, { standaloneBatchHost: {
+      userId, toolName, authorize: async scope => ({
+        scope, input: { kind: 'directory', ref: 'grant-1' }, batchId: 'drawings', listInputs,
+      }),
+    }, ...deps }, shutdown);
   const store = restart();
   const { ledger } = await launchStandaloneBoardRun(store, {
     definitionId, requestId: randomUUID(), version: 1, message: `处理目录 ${inputRoot}`,
@@ -100,14 +103,20 @@ async function fixture(count = 20, maxConcurrency = 4) {
     entryId: task.assignedAgentId, entryType: 'agent' as const, agentBaseDir: path.join(root, 'agents', task.assignedAgentId),
   });
   const materialized = await advanceStandaloneBoardRun(store, { definitionId, runId }, root, {
-    resolveIdentity, worker: { execute: async () => { throw new Error('禁止普通派发'); } },
+    resolveIdentity, worker: { execute: async ({ item, artifactRoot }) => {
+      if (!parallelReview || item.deliveryId !== 'report') throw new Error('禁止普通派发');
+      await writeFile(path.join(artifactRoot, item.artifactPath!), '清单核对');
+      return { sessionId: 'review-session', evidenceText: '清单核对' };
+    } },
   });
   const parent = materialized.workItems[1]!;
   const rows = parent.batch!.items;
   expect(materialized.workItems[0]!.machineReceipt?.status).toBe('accepted');
   expect(parent.requiresHitl).toBe(false);
   expect(rows).toHaveLength(count);
-  expect(materialized.operations.map(op => op.kind)).toEqual(['claim', 'confirm', 'submit', 'materialize']);
+  expect(materialized.operations.map(op => op.kind)).toEqual([
+    'claim', 'confirm', 'submit', 'materialize', ...(parallelReview ? ['claim', 'submit'] : []),
+  ]);
 
   // Test-only scheduler boundary. Do not put invented attempts or successes in the run ledger.
   const active = new Map<string, StandaloneItemClaim & { sessionId?: string }>();

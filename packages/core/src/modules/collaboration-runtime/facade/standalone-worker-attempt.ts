@@ -143,7 +143,7 @@ function verifyItemAttempts(
 
 function verifyTransition(operation: StandaloneRunOperation, previous?: StandaloneRunOperation): void {
   if (previous?.kind === 'materialize' || previous?.itemId !== undefined) {
-    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue'].includes(operation.kind));
+    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue', 'item-reconcile'].includes(operation.kind));
     return;
   }
   check(operation.itemId === undefined);
@@ -178,8 +178,11 @@ export function verifyStandaloneWorkerAttempts(ledger: StandaloneRunLedger): voi
       && !operation.operationId.includes('..') && !ids.has(operation.operationId)
       && typeof operation.payloadHash === 'string' && operation.payloadHash.trim()
       && typeof operation.recordedAt === 'string' && Number.isFinite(Date.parse(operation.recordedAt)));
-    verifyTransition(operation, group.at(-1));
     ids.add(operation.operationId);
+    check(operation.kind === 'batch-stop' || operation.stopUserId === undefined);
+    check(operation.kind === 'item-reconcile' || operation.reconciliation === undefined);
+    if (operation.kind === 'batch-stop') continue;
+    verifyTransition(operation, group.at(-1));
     group.push(operation);
   }
   for (const item of ledger.workItems) {

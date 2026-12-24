@@ -9,13 +9,20 @@ import type { CollaborationExecutionStore } from './contract-execution';
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import {
   executeStandaloneItemWorker, originOSStandaloneWorker, type InspectStandaloneItemIssue,
-  type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+  type StandaloneItemWorkerResult, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
 } from './standalone-agent-worker';
-import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
+import {
+  standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemAttempt, type StandaloneItemClaim,
+} from './standalone-item-receipt';
 import type { StandaloneItemHost } from './standalone-item-tool';
+import {
+  completionProof, superviseLease, watchDispatch, type StandaloneItemSupervision,
+} from './standalone-execution-supervision';
 import { isBatchDispatcher } from './standalone-batch-ledger';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
-import type { StandaloneItemIssue, StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
+import type {
+  StandaloneBatchItemAttempt, StandaloneItemIssue, StandaloneWorkItemState, StandaloneRunLedger,
+} from './standalone-work-item-plan';
 
 export interface StandaloneRunExecutionPorts {
   readonly worker: StandaloneWorkerPort;
@@ -75,7 +82,8 @@ export function executeStandaloneWorkItem(
   executionsByStore.set(store, activeExecutions);
   const active = activeExecutions.get(key);
   if (active) return active;
-  const execution = runStandaloneWorkItem(store, { ...input }, root, ports, shutdown);
+  const dispatch = watchDispatch(root, input, shutdown);
+  const execution = runStandaloneWorkItem(store, { ...input }, root, ports, dispatch.signal).finally(dispatch.dispose);
   activeExecutions.set(key, execution);
   void execution.finally(() => {
     if (activeExecutions.get(key) === execution) activeExecutions.delete(key);
@@ -92,6 +100,7 @@ async function runStandaloneWorkItem(
 ): Promise<StandaloneRunLedger> {
   const { binding, ledger: before, batchWorker } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
   shutdown?.throwIfAborted();
+  if (before.stopRequestedAt) return before;
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
   if (item.execution?.mode === 'forEach') throw new Error('不能将逐项父任务交给普通 Worker');
@@ -135,6 +144,13 @@ async function runStandaloneWorkItem(
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
     }));
+    if (claimed.workItems.some(task => task.execution?.mode === 'forEach')) {
+      const latest = await store.inspectStandaloneRun(input.definitionId, input.runId);
+      const current = latest.workItems.find(task => task.id === item.id);
+      if (latest.stopRequestedAt || current?.status !== 'running' || current.claimOperationId !== input.operationId) {
+        return latest;
+      }
+    }
     shutdown?.throwIfAborted();
     dispatched = true;
     const result = await dispatchWorker(store, input, worker, {
@@ -230,7 +246,11 @@ export function startStandaloneItems(
   store: CollaborationExecutionStore,
   reservation: Pick<Awaited<ReturnType<CollaborationExecutionStore['claimStandaloneItems']>>, 'claims' | 'ports'>,
   root = getDataRoot(),
-  options: Pick<StandaloneItemExecutionPorts, 'resolveIdentity' | 'inspectIssue'> = {},
+  options: Pick<StandaloneItemExecutionPorts, 'resolveIdentity' | 'inspectIssue'>
+    & Pick<StandaloneItemSupervision, 'recordItemCompletion'> & {
+      readonly clock?: () => Date;
+      readonly onLeaseError?: (error: unknown) => void;
+    } = {},
 ): readonly StandaloneItemExecution[] {
   if (store.standaloneShutdown?.aborted) return [];
   const ports: StandaloneItemExecutionPorts = {
@@ -244,13 +264,26 @@ export function startStandaloneItems(
     const claim = Object.freeze({ ...input });
     if (started.has(claim.claimOperationId)) continue;
     started.add(claim.claimOperationId);
-    const completion = executeStandaloneBatchItem(store, claim, ports, root).then(
-      result => writeItem(() => store.submitStandaloneItemResult(claim, result)),
+    const dispatch = watchDispatch(root, claim, store.standaloneShutdown);
+    let stopLease: ReturnType<typeof superviseLease> | undefined;
+    let record: ((result: StandaloneItemWorkerResult) => Promise<void>) | undefined;
+    const completion = captureBatchItem(store, claim, ports, root, dispatch.signal, (attempt, entry) => {
+      stopLease = superviseLease(store, claim, entry, dispatch.signal, options.clock ?? (() => new Date()), options.onLeaseError);
+      const save = options.recordItemCompletion;
+      if (save) record = result => save(completionProof(attempt, entry.ownerId, result));
+    }).then(
+      async result => {
+        await record?.(result);
+        return writeItem(() => store.submitStandaloneItemResult(claim, result));
+      },
       (error: unknown) => {
         if (!(error instanceof StandaloneItemWorkerIssue)) throw error;
         return writeItem(() => store.recordStandaloneItemIssue(claim, error.issue));
       },
-    );
+    ).finally(() => {
+      dispatch.dispose();
+      return stopLease?.();
+    });
     executions.push({ claim, completion });
   }
   return executions;
@@ -265,16 +298,25 @@ export async function executeStandaloneBatchItem(
   store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution' | 'standaloneShutdown'>,
   input: StandaloneItemClaim, ports: StandaloneItemExecutionPorts, root = getDataRoot(),
 ) {
+  const dispatch = watchDispatch(root, input, store.standaloneShutdown);
+  try { return await captureBatchItem(store, input, ports, root, dispatch.signal); }
+  finally { dispatch.dispose(); }
+}
+
+async function captureBatchItem(
+  store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution'>,
+  input: StandaloneItemClaim, ports: StandaloneItemExecutionPorts, root: string, shutdown: AbortSignal,
+  supervise?: (attempt: StandaloneItemAttempt, entry: StandaloneBatchItemAttempt) => void,
+) {
   const claim = Object.freeze({ ...input });
   const sessionId = standaloneItemSessionId(claim);
   const { definitionId, runId, workItemId, itemId } = claim;
-  const shutdown = store.standaloneShutdown;
   const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
   shutdown?.throwIfAborted();
   const parent = ledger.workItems.find(item => item.id === workItemId);
   const row = parent?.batch?.items.find(item => item.itemId === itemId);
   const step = binding.plan.levels.flat().find(candidate => candidate.deliveryId === parent?.deliveryId);
-  if (!parent || !row || ledger.status !== 'running' || parent.status !== 'running'
+  if (!parent || !row || ledger.stopRequestedAt || ledger.status !== 'running' || parent.status !== 'running'
     || row.revision !== claim.itemRevision || step?.execution?.mode !== 'forEach'
     || step.agentId !== parent.assignedAgentId || step.agentType !== parent.agentType
     || !parent.dependsOn.every(id => ledger.workItems.some(item => item.id === id && item.status === 'completed'))) {
@@ -293,6 +335,13 @@ export async function executeStandaloneBatchItem(
     throw new Error('逐项认领无效或已启动');
   }
   dispatchedClaims.add(current);
+  const entry = row.workerAttempts?.at(-1);
+  if (supervise) {
+    if (entry?.claimOperationId !== claim.claimOperationId || entry.attemptId !== claim.attemptId) {
+      throw new Error('逐项认领与执行监督不一致');
+    }
+    supervise(attempt, entry);
+  }
   let identity: StandaloneWorkerIdentity;
   try {
     identity = await (ports.resolveIdentity ?? defaultPorts.resolveIdentity)(parent);
@@ -313,10 +362,20 @@ export async function executeStandaloneBatchItem(
       throw error;
     }
   }
+  // The Worker also uses "failed" for a rejected post-tool file check. Preserve the execution
+  // phase structurally so a lost file grant cannot be mistaken for a tool's own exit report.
+  let verifyingFiles = false;
+  const guardedHost: StandaloneItemHost = {
+    userId: host.userId, toolName: host.toolName, isIsolatedTool: execute => host.isIsolatedTool(execute),
+    authorize(scope, purpose, signal) {
+      if (purpose === 'submit') verifyingFiles = true;
+      return host.authorize(scope, purpose, signal);
+    },
+  };
   let outcome: Awaited<ReturnType<typeof executeStandaloneItemWorker>>;
   try {
     outcome = await executeStandaloneItemWorker({
-      root, identity, attempt, host, inspectIssue: ports.inspectIssue, shutdown,
+      root, identity, attempt, host: guardedHost, inspectIssue: ports.inspectIssue, shutdown,
       item: { assignedAgentId: step.agentId, agentType: step.agentType },
       confirmSession: actual => fenced(() => writeItem(() => ports.confirmSession(claim, actual))),
       assertCurrent: () => fenced(async () => {
@@ -330,6 +389,9 @@ export async function executeStandaloneBatchItem(
     if (shutdown?.aborted && error === shutdown.reason) throw error;
     throw new StandaloneItemWorkerIssue({ status: 'unknown', stopped: false, reason: '逐项 Worker 执行状态待核对' });
   }
-  if ('status' in outcome) throw new StandaloneItemWorkerIssue(outcome);
+  if ('status' in outcome) {
+    throw new StandaloneItemWorkerIssue(verifyingFiles
+      ? { status: 'unknown', stopped: false, reason: '逐项文件待核对' } : outcome);
+  }
   return outcome;
 }

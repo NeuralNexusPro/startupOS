@@ -78,13 +78,25 @@ export {
   CollaborationWorkItemHandoffError,
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
-export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
-export { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from './standalone-board-host';
+export {
+  launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun,
+  type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
+} from './standalone-board';
+export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';
+export type {
+  InspectStandaloneItemRecovery, StandaloneBatchCancellationRequest, StandaloneItemObservation,
+  StandaloneItemReconciliationRequest, StandaloneItemRecoveryTicket, StandaloneItemRenewalRequest,
+} from './standalone-item-recovery';
+export {
+  StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions, type StandaloneBoardCancellationRequest,
+} from './standalone-board-host';
 export {
   executeStandaloneBatchItem, executeStandaloneWorkItem, type StandaloneItemExecution, type StandaloneItemExecutionPorts,
   type StandaloneRunExecutionPorts,
 } from './standalone-run-executor';
-export type { StandaloneItemClaim, StandaloneItemLocator, StandaloneItemReceipt, StandaloneItemScope } from './standalone-item-receipt';
+export type {
+  StandaloneItemAttempt, StandaloneItemClaim, StandaloneItemLocator, StandaloneItemReceipt, StandaloneItemScope,
+} from './standalone-item-receipt';
 export type {
   StandaloneItemAccess, StandaloneItemGrant, StandaloneItemHost, StandaloneItemToolParameters,
 } from './standalone-item-tool';
