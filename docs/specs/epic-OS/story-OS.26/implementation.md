@@ -13,3 +13,5 @@
 2026-12-24 以 `git merge-base --is-ancestor` 确认 9 个 Task 分支的提交均在提案分支中。[任务证据](../../../../openspec/changes/enable-concurrent-assistant-sessions/tasks.md#执行证据)记录各包合入顺序和复验结果。
 
 远端 `dev` 为 `7797dd01`，尚缺截至提案开发基线 `de0a095d` 的 OS.25 导航和欢迎语等 7 个提交。直接提 PR 会把这些前置差异一起带入。并行的 `feature/agent-dialog-workbench` 已推进到 `2251b38c`，只读试合并显示客户端消息类型、恢复投影、对话内容组件和多模态输入测试共 4 个文件存在冲突。未合入该分支的其他工作。交付前须按目标分支实际状态复核前置提交，处理冲突后重新运行矩阵及跨端验收。提 PR 与合并需分别获得授权。
+
+关窗性能复验按 OS.26-T1 工作包 5.1 至 5.4 实施。memory-core 合并写入和增量输入，pi-agent 与 agent 功能层协调派生记忆维护。沿用原 JSON 和重试协议，不改变其他入口。

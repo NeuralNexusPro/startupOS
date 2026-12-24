@@ -137,3 +137,7 @@ pnpm --filter @originos/core exec vitest run electron/services/__tests__/agent-s
 pnpm --filter @originos/web exec vitest run src/app/api/agent/sessions/ src/services/__tests__/agent-task-runtime src/store/__tests__/appWindowStore src/services/__tests__/AppWindowManager
 pnpm --filter @originos/desktop exec vitest run stream-event-batcher assistant-stream-state agent-session-images
 ```
+
+## T14 关窗性能（AC11）
+
+使用临时数据根和模拟模型。准备约 70 MB 历史和约 3.7 MB 认知库，分别关闭新建、恢复、多个空闲、刚完成回复和仍在生成的会话。记录关闭请求至实际关闭的耗时、主线程停顿和同步读写次数。验收以无全量重读、无空闲重写、同批证据只提交一次及慢分析不阻塞为准。复跑 T09 至 T12 以验证原关闭协议。
