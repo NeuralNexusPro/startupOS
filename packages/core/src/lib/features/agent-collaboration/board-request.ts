@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+
 import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
@@ -8,6 +9,8 @@ import { listUserAgents, type UserAgent } from '../user-registry';
 import { getPublishedAgentCollaboration } from './definition';
 import { collaborationIdPattern } from './editor';
 import { buildAgentCollaborationExecutionPlan } from './execution-plan';
+
+import type { CollaborationExecutionCapabilities } from './types';
 
 export type BoardAgents = readonly Pick<UserAgent, 'id' | 'agentType'>[];
 export interface BoardLaunchRequest {
@@ -31,7 +34,7 @@ export function normalizeBoardRequest(input: BoardLaunchRequest): BoardLaunchReq
   if (!message || Array.from(message).length > 4000) throw new TypeError('任务要求须为 1–4000 个字符');
   if (!Number.isSafeInteger(input.version) || input.version < 1 || typeof input.definitionId !== 'string'
     || !collaborationIdPattern.test(input.definitionId)) throw new TypeError('已发布协作版本无效');
-  return { ...input, requestId: boardRequestId(input.requestId), message };
+  return { definitionId: input.definitionId, version: input.version, requestId: boardRequestId(input.requestId), message };
 }
 
 export function boardRequestId(value: string): string {
@@ -85,7 +88,9 @@ async function directories(directory: string) {
 }
 
 /** A draft revision never hides the last launchable published snapshot. */
-export async function listLaunchableAgentCollaborations(root = getDataRoot(), agents: BoardAgents = listUserAgents()) {
+export async function listLaunchableAgentCollaborations(
+  root = getDataRoot(), agents: BoardAgents = listUserAgents(), capabilities?: CollaborationExecutionCapabilities,
+) {
   const base = path.join(root, 'agent-collaborations');
   const entries = await directories(base);
   const result = [];
@@ -99,7 +104,7 @@ export async function listLaunchableAgentCollaborations(root = getDataRoot(), ag
         throw error;
       });
       if (!snapshot || snapshot.id !== id || snapshot.version !== version || !Number.isFinite(Date.parse(snapshot.updatedAt))) continue;
-      try { buildAgentCollaborationExecutionPlan(snapshot, agents); } catch { continue; }
+      try { buildAgentCollaborationExecutionPlan(snapshot, agents, capabilities); } catch { continue; }
       result.push({ id, version, name: snapshot.name, publishedAt: snapshot.updatedAt, deliveryCount: snapshot.deliveries.length });
       break;
     }

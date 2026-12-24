@@ -18,6 +18,8 @@ type DeliveryExecution =
 
 `validateDeliveryExecution` 与 `validateAgentCollaboration` 使用宿主注入的 `CollaborationExecutionCapabilities`。仅显式传入 `supportsForEach: true` 才能发布逐项节点。草稿可暂未连线，执行配置必须结构合法。批量功能随运行端支持情况开放。先部署能识别并拒绝不支持模式的读取端，再对齐写入端，最后开放编辑。
 
+`buildAgentCollaborationExecutionPlan` 复制已发布的执行配置。`prepareAgentCollaborationRun`、`prepareBoardRunBinding` 和可发起版本列表都按当前宿主能力筛选。看板重放可能初始化账本，因此同样需要检查。能力标志不写入计划。只读预览和历史读取允许识别逐项模式，重读绑定时按原发布版本和已冻结的 Agent 身份核对完整计划，不依赖当前注册表。对象键顺序不影响核对，节点与依赖的数组顺序必须一致。
+
 ## 性能与安全
 
 校验不读取文件或启动 Agent。发布时只处理节点与边，不按输入量预生成节点。服务器用正安全整数校验，排除隐式转换和无界并发分配。

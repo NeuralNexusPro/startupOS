@@ -36,18 +36,23 @@ export async function GET(request: Request): Promise<NextResponse> {
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '无法读取协作' }, { status: 500 }); }
 }
 
+function writeErrorResponse(error: unknown, fallback: string): NextResponse {
+  if (error instanceof AgentCollaborationValidationError) {
+    return NextResponse.json({ error: '交付契约校验未通过', issues: error.issues }, { status: 400 });
+  }
+  return NextResponse.json({ error: error instanceof Error ? error.message : fallback }, { status: 400 });
+}
+
 export async function PATCH(request: Request): Promise<NextResponse> {
   try {
     const body = await request.json() as { id?: string; action?: string };
     if (!body || typeof body.id !== 'string') {return NextResponse.json({ error: '协作 ID 无效' }, { status: 400 });}
+    // Publish the stored draft by ID. Only the host can supply execution capabilities.
     if (body.action === 'publish') {return NextResponse.json({ data: await publishAgentCollaboration(body.id) });}
     if (body.action === 'revise') {return NextResponse.json({ data: await reviseAgentCollaboration(body.id) });}
     return NextResponse.json({ error: '操作无效' }, { status: 400 });
   } catch (error) {
-    if (error instanceof AgentCollaborationValidationError) {
-      return NextResponse.json({ error: '交付契约校验未通过', issues: error.issues }, { status: 400 });
-    }
-    return NextResponse.json({ error: error instanceof Error ? error.message : '协作操作失败' }, { status: 400 });
+    return writeErrorResponse(error, '协作操作失败');
   }
 }
 
@@ -65,6 +70,6 @@ export async function POST(request: Request): Promise<NextResponse> {
     });
     return NextResponse.json({ data: saved }, { status: 201 });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : '无法保存协作' }, { status: 400 });
+    return writeErrorResponse(error, '无法保存协作');
   }
 }

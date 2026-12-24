@@ -4,7 +4,7 @@
 
 - [ ] 1.1 状态代理（获批且 ACB7-T1 就绪，与 1.2 可并行）。限改 Web 的 store/agentCollaborationBuilderStore.ts。处理切换、清除、撤销及节点隔离。验证并记录ACB.7-C1、C2、C5 的布局与配置往返。
 - [ ] 1.2 服务代理（获批且 ACB7-T1 就绪，与 1.1 可并行）。限改 Web 的 services/agent-collaboration/definitions.ts 和定义 API 响应适配。传递可信能力和结构化字段错误。验证并记录ACB.7-C3、C6 的拒绝路径和旧响应兼容。
-- [ ] 1.3 界面代理（依赖 1.1 和 1.2，串行）。限改 Web 的 components/os/agent-collaboration/flow。接入检查器输入、聚焦与回显。验证并记录ACB.7-C1 至 C6 的界面断言、两个尺寸和键盘走查。
+- [ ] 1.3 界面代理（依赖 1.1 和 1.2，串行）。限改 Web 的 components/os/agent-collaboration/flow 和同级 AgentCollaborationBuilder.tsx。将宿主能力传给本地校验和检查器，接入输入、聚焦与回显。验证并记录 ACB.7-C1 至 C6 的界面断言、两个尺寸、快捷键保存与错误聚焦。
 
 ## 2. 集成与交付
 

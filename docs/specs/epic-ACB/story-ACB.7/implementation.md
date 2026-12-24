@@ -16,6 +16,7 @@
 
 1. 在 `packages/web/src/components/os/agent-collaboration/flow/Inspector.tsx` 与 `packages/web/src/store/agentCollaborationBuilderStore.ts` 实现切换、输入、出错定位和字段清理。
 2. 核查 `packages/web/src/services/agent-collaboration/definitions.ts` 与 `packages/web/src/app/api/agent-collaborations/route.ts` 的透传和错误映射。联调前保持批量发布受运行端能力约束。
+3. 在 `AgentCollaborationBuilder.tsx` 中将同一宿主能力传给本地校验和检查器。确认 `flow/index.tsx` 处理嵌套字段定位时能区分模式与上限，键盘保存和切换协作前保存均不能忽略未提交的非法输入。
 
 ## 迁移、兼容与回滚
 

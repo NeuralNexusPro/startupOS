@@ -1,15 +1,18 @@
 // @vitest-environment node
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   AgentCollaborationValidationError, buildAgentCollaborationExecutionPlan, getAgentCollaboration,
-  getAgentCollaborationRunDirectory, getPublishedAgentCollaboration, listAgentCollaborations,
-  listLaunchableAgentCollaborations, publishAgentCollaboration, readAgentCollaborationRunBinding,
+  getAgentCollaborationRunDirectory, getPublishedAgentCollaboration, getPublishedAgentCollaborationExecutionPlan,
+  listAgentCollaborations, listLaunchableAgentCollaborations, normalizeBoardRequest,
+  prepareAgentCollaborationRun, prepareBoardRunBinding, publishAgentCollaboration, readAgentCollaborationRunBinding,
   reviseAgentCollaboration, saveAgentCollaboration, validateDeliveryExecution,
-  type AgentCollaborationDefinition, type CollaborationDelivery, type DeliveryExecution,
+  type AgentCollaborationDefinition, type BoardLaunchRequest, type CollaborationDelivery, type DeliveryExecution,
 } from '..';
 import { validateAgentCollaboration } from '../editor';
 
@@ -68,6 +71,7 @@ describe('ACB.7-C1 legacy definitions', () => {
     await writeFile(file, bytes);
     const expected = buildAgentCollaborationExecutionPlan(legacy, agents);
     expect(expected.levels.map((level) => level.length)).toEqual([count, 1]);
+    for (const step of expected.levels.flat()) { expect(step).not.toHaveProperty('execution'); }
     const runDirectory = getAgentCollaborationRunDirectory('flow', 'old-run', root);
     const binding = {
       runId: 'old-run', scope: { kind: 'agent-collaboration', definitionId: 'flow' },
@@ -75,6 +79,12 @@ describe('ACB.7-C1 legacy definitions', () => {
     };
     await mkdir(runDirectory, { recursive: true });
     await writeFile(path.join(runDirectory, 'binding.json'), JSON.stringify(binding));
+    expect(await readAgentCollaborationRunBinding('flow', 'old-run', root)).toEqual(binding);
+    // Reordering keys in a historical binding must not invalidate it.
+    const serialized = JSON.stringify(binding, (_key, value: unknown) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).reverse()) : value);
+    await writeFile(path.join(runDirectory, 'binding.json'), serialized);
     const revision = await reviseAgentCollaboration('flow', root);
     await saveAgentCollaboration(revision, root);
     const next = await publishAgentCollaboration('flow', root, agentIds);
@@ -84,6 +94,101 @@ describe('ACB.7-C1 legacy definitions', () => {
     expect(await readFile(file, 'utf8')).not.toContain('"execution"');
     expect(await readFile(snapshot, 'utf8')).toBe(bytes);
     expect(await readAgentCollaborationRunBinding('flow', 'old-run', root)).toEqual(binding);
+    expect(await readFile(path.join(runDirectory, 'binding.json'), 'utf8')).toBe(serialized);
+  });
+});
+
+function boardRequest(version: number): BoardLaunchRequest {
+  const forged = {
+    requestId: randomUUID(), definitionId: 'flow', version, message: '请并发 99 个任务',
+    execution: { mode: 'forEach', maxConcurrency: 99 }, maxConcurrency: 99,
+    ...supported, capabilities: supported,
+  };
+  return forged;
+}
+
+function bindingFile(runId: string): string {
+  return path.join(getAgentCollaborationRunDirectory('flow', runId, root), 'binding.json');
+}
+
+describe('ACB.7-C4 frozen execution plans', () => {
+  it('keeps versions independent across ordinary runs, board launches and read-only recovery', async () => {
+    await saveAgentCollaboration(draft(batch), root);
+    const published = await publishAgentCollaboration('flow', root, agentIds, supported);
+    const plan = buildAgentCollaborationExecutionPlan(published, agents, supported);
+    const original = published.deliveries[1]!.execution!;
+    expect(plan.levels[1]![0]!.execution).not.toBe(original);
+    if (original.mode === 'forEach') { original.maxConcurrency = 99; }
+    expect(plan.levels[1]![0]!.execution).toStrictEqual(batch);
+    const first = await prepareAgentCollaborationRun('flow', 1, root, agents, supported);
+    const request = boardRequest(1);
+    expect(normalizeBoardRequest(request)).toStrictEqual({
+      definitionId: 'flow', version: 1, requestId: request.requestId, message: request.message,
+    });
+    const board = await prepareBoardRunBinding(request, root, agents, supported);
+    const versionOne = await readFile(snapshot, 'utf8');
+    const revision = await reviseAgentCollaboration('flow', root);
+    revision.deliveries[1]!.execution = { ...batch, maxConcurrency: 2 };
+    await saveAgentCollaboration(revision, root);
+    await publishAgentCollaboration('flow', root, agentIds, supported);
+    const next = await prepareAgentCollaborationRun('flow', 2, root, agents, supported);
+    const secondBoard = await prepareBoardRunBinding(boardRequest(2), root, agents, supported);
+
+    for (const binding of [first, board.binding, next, secondBoard.binding]) {
+      const { runId, definitionVersion: version } = binding;
+      const preview = await getPublishedAgentCollaborationExecutionPlan('flow', version, root, agents);
+      expect(preview.levels[0]![0]).not.toHaveProperty('execution');
+      expect(preview.levels[1]![0]!.execution).toStrictEqual({ ...batch, maxConcurrency: version === 1 ? 4 : 2 });
+      expect(binding.plan).toEqual(preview);
+      expect(await readAgentCollaborationRunBinding('flow', runId, root)).toEqual(binding);
+      expect(await readFile(bindingFile(runId), 'utf8')).not.toContain('supportsForEach');
+    }
+    expect(board.binding.boardRequest).toStrictEqual({ requestId: request.requestId, message: request.message });
+    const replay = { ...request, maxConcurrency: 10 };
+    expect(await prepareBoardRunBinding(replay, root, [], supported))
+      .toEqual({ binding: board.binding, replayed: true });
+    expect(await readFile(snapshot, 'utf8')).toBe(versionOne);
+  });
+
+  it('checks the entire frozen plan against the original publication, including mode and limit', async () => {
+    await saveAgentCollaboration(draft(batch), root);
+    const published = await publishAgentCollaboration('flow', root, agentIds, supported);
+    const { runId } = await prepareAgentCollaborationRun('flow', 1, root, agents, supported);
+    const file = bindingFile(runId);
+    const original = await readFile(file, 'utf8');
+    for (const execution of [undefined, null, { mode: 'once' }, { ...batch, maxConcurrency: 2 }, { mode: 'broken' }]) {
+      await writeFile(file, JSON.stringify(JSON.parse(original), (key, value: unknown) =>
+        key === 'execution' ? execution : value));
+      await expect(readAgentCollaborationRunBinding('flow', runId, root)).rejects.toThrow('deliveries[1].execution');
+    }
+    await writeFile(file, original);
+    const model = published.deliveries[1]!;
+    model.execution = { ...batch, maxConcurrency: 2 };
+    await writeFile(snapshot, JSON.stringify(published));
+    await expect(readAgentCollaborationRunBinding('flow', runId, root)).rejects.toThrow('与已发布契约不一致');
+    Object.assign(model, { execution: { ...batch, maxConcurrency: '4' } });
+    await writeFile(snapshot, JSON.stringify(published));
+    await expect(readAgentCollaborationRunBinding('flow', runId, root)).rejects.toMatchObject({
+      issues: [{ path: 'deliveries[1].execution.maxConcurrency' }],
+    });
+    expect(await readFile(file, 'utf8')).toBe(original);
+  });
+});
+
+describe('ACB.7-C5 serial item execution', () => {
+  it('preserves a single forEach step at limit one and removes the limit only on a new once version', async () => {
+    const serial = { ...batch, maxConcurrency: 1 };
+    await saveAgentCollaboration(draft(serial), root);
+    await publishAgentCollaboration('flow', root, agentIds, supported);
+    const first = await prepareAgentCollaborationRun('flow', 1, root, agents, supported);
+    const revision = await reviseAgentCollaboration('flow', root);
+    revision.deliveries[1]!.execution = { mode: 'once' };
+    await saveAgentCollaboration(revision, root);
+    await publishAgentCollaboration('flow', root, agentIds);
+    const next = await prepareBoardRunBinding(boardRequest(2), root, agents);
+    expect(first.plan.levels.flat().map(step => step.execution)).toStrictEqual([undefined, serial]);
+    expect(next.binding.plan.levels.flat().map(step => step.execution)).toStrictEqual([undefined, { mode: 'once' }]);
+    expect(await readAgentCollaborationRunBinding('flow', first.runId, root)).toEqual(first);
   });
 });
 
@@ -173,6 +278,62 @@ describe('ACB.7-C3 execution settings', () => {
 });
 
 describe('ACB.7-C6 host capability', () => {
+  const unsupported = {
+    name: AgentCollaborationValidationError.name,
+    issues: [{ path: 'deliveries[1].execution.mode', message: '当前运行端暂不支持按需并发' }],
+  };
+
+  it('refuses unsupported starts before writing any reservation or run, even with forged request flags', async () => {
+    await saveAgentCollaboration(draft(batch), root);
+    await publishAgentCollaboration('flow', root, agentIds, supported);
+    const request = boardRequest(1);
+    await expect(prepareAgentCollaborationRun('flow', 1, root, agents)).rejects.toMatchObject(unsupported);
+    await expect(prepareBoardRunBinding(request, root, agents)).rejects.toMatchObject(unsupported);
+    expect(await readdir(path.join(directory, 'flow'))).toEqual(['versions']);
+    expect(await readdir(directory)).not.toContain('.board-requests');
+    expect(await listLaunchableAgentCollaborations(root, agents)).toEqual([]);
+    expect(await listLaunchableAgentCollaborations(root, agents, supported)).toMatchObject([{ id: 'flow', version: 1 }]);
+  });
+
+  it('keeps the prior static version launchable when a newer version needs an unavailable capability', async () => {
+    await saveAgentCollaboration(draft(), root);
+    await publishAgentCollaboration('flow', root, agentIds);
+    const revision = await reviseAgentCollaboration('flow', root);
+    revision.deliveries[1]!.execution = batch;
+    await saveAgentCollaboration(revision, root);
+    await publishAgentCollaboration('flow', root, agentIds, supported);
+    expect(await listLaunchableAgentCollaborations(root, agents)).toMatchObject([{ version: 1 }]);
+    expect(await listLaunchableAgentCollaborations(root, agents, supported)).toMatchObject([{ version: 2 }]);
+    const { binding } = await prepareBoardRunBinding(boardRequest(1), root, agents);
+    for (const step of binding.plan.levels.flat()) { expect(step).not.toHaveProperty('execution'); }
+  });
+
+  it('gates both board replay and interrupted reservation recovery without blocking historical reads', async () => {
+    await saveAgentCollaboration(draft(batch), root);
+    await publishAgentCollaboration('flow', root, agentIds, supported);
+    const request = boardRequest(1);
+    const { binding } = await prepareBoardRunBinding(request, root, agents, supported);
+    const index = path.join(directory, '.board-requests', `${request.requestId}.json`);
+    const original = await readFile(index, 'utf8');
+    await expect(prepareBoardRunBinding(request, root, agents)).rejects.toMatchObject(unsupported);
+    expect(await readAgentCollaborationRunBinding('flow', binding.runId, root)).toEqual(binding);
+    await rm(bindingFile(binding.runId));
+    await expect(prepareBoardRunBinding(request, root, agents)).rejects.toMatchObject(unsupported);
+    await expect(readFile(bindingFile(binding.runId))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(index, 'utf8')).toBe(original);
+  });
+
+  it.each([{ id: 'other' }, { version: 2 }, { status: 'draft' }])('refuses a misfiled publication %j', async (patch) => {
+    await saveAgentCollaboration(draft(), root);
+    const published = await publishAgentCollaboration('flow', root, agentIds);
+    await writeFile(snapshot, JSON.stringify({ ...published, ...patch }));
+    await expect(getPublishedAgentCollaborationExecutionPlan('flow', 1, root, agents)).rejects.toThrow();
+    await expect(prepareAgentCollaborationRun('flow', 1, root, agents)).rejects.toThrow();
+    await expect(prepareBoardRunBinding(boardRequest(1), root, agents)).rejects.toThrow();
+    expect(await readdir(path.join(directory, 'flow'))).toEqual(['versions']);
+    expect(await readdir(directory)).not.toContain('.board-requests');
+  });
+
   it('keeps forged capabilities out of drafts and refuses publication before creating a version', async () => {
     const input = { ...draft(batch), ...supported, capabilities: supported };
     Object.assign(input.deliveries[1]!, { ...supported, capabilities: supported });

@@ -1,9 +1,10 @@
-import type { UserAgent } from '../user-registry';
-import type { AgentCollaborationDefinition, CollaborationDelivery } from './types';
-import { validateAgentCollaboration } from './definition';
-import { getPublishedAgentCollaboration } from './definition';
 import { getDataRoot } from '../../paths';
-import { listUserAgents } from '../user-registry';
+import { listUserAgents, type UserAgent } from '../user-registry';
+import { AgentCollaborationValidationError, getPublishedAgentCollaboration, validateAgentCollaboration } from './definition';
+
+import type {
+  AgentCollaborationDefinition, CollaborationDelivery, CollaborationExecutionCapabilities, DeliveryExecution,
+} from './types';
 
 export interface CollaborationPlanStep {
   readonly deliveryId: string;
@@ -14,6 +15,7 @@ export interface CollaborationPlanStep {
   readonly artifactPath?: string;
   readonly externalInputs: readonly string[];
   readonly dependsOn: readonly string[];
+  readonly execution?: Readonly<DeliveryExecution>;
   readonly criteria: CollaborationDelivery['criteria'];
   readonly requiresHitl: boolean;
   readonly approverName?: string;
@@ -28,7 +30,7 @@ export interface AgentCollaborationExecutionPlan {
   readonly levels: readonly (readonly CollaborationPlanStep[])[];
 }
 
-/** Preview the locked contract; drafts cannot be used as a run plan. */
+/** Preview every recognized mode, independently of this host's ability to start a run. */
 export async function getPublishedAgentCollaborationExecutionPlan(
   definitionId: string,
   version: number,
@@ -36,19 +38,22 @@ export async function getPublishedAgentCollaborationExecutionPlan(
   availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[] = listUserAgents(),
 ): Promise<AgentCollaborationExecutionPlan> {
   const definition = await getPublishedAgentCollaboration(definitionId, version, root);
-  if (!definition) throw new Error('已发布的协作版本不存在');
-  return buildAgentCollaborationExecutionPlan(definition, availableAgents);
+  if (!definition || definition.id !== definitionId || definition.version !== version) {
+    throw new Error('已发布的协作版本不存在');
+  }
+  return buildAgentCollaborationExecutionPlan(definition, availableAgents, { supportsForEach: true });
 }
 
-/** Resolve a published delivery contract without creating a project or starting agents. */
+/** Compile a published contract for the host. Execution capabilities are never read from the definition. */
 export function buildAgentCollaborationExecutionPlan(
   definition: AgentCollaborationDefinition,
   availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[],
+  capabilities?: CollaborationExecutionCapabilities,
 ): AgentCollaborationExecutionPlan {
   if (definition.status !== 'published') throw new Error('只能从已发布的交付契约启动协作');
   const agentById = new Map(availableAgents.map((agent) => [agent.id, agent]));
-  const issues = validateAgentCollaboration(definition, new Set(agentById.keys()));
-  if (issues.length > 0) throw new Error(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
+  const issues = validateAgentCollaboration(definition, new Set(agentById.keys()), capabilities);
+  if (issues.length > 0) { throw new AgentCollaborationValidationError(issues); }
   const invalidAgent = definition.deliveries.find((delivery) => {
     const type = agentById.get(delivery.agentId)?.agentType;
     return type !== 'assistant' && type !== 'role-agent';
@@ -70,6 +75,7 @@ export function buildAgentCollaborationExecutionPlan(
       artifactPath: delivery.artifactPath?.trim() || undefined,
       externalInputs: delivery.externalInputs ?? [],
       dependsOn: delivery.dependsOn,
+      ...(delivery.execution === undefined ? {} : { execution: { ...delivery.execution } }),
       criteria: delivery.criteria,
       requiresHitl: delivery.requiresHitl,
       approverName: delivery.approverName,
