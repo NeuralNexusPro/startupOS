@@ -5,7 +5,9 @@ import { SolutionExecutionContractStore, type SolutionExecutionContractPort } fr
 import { getDataRoot } from '@originos/core/lib/paths';
 import {
   CollaborationExecutionStore, StandaloneBoardHost, advanceStandaloneBoardRun, findStandaloneBoardRun,
-  launchStandaloneBoardRun, type StandaloneBoardHostOptions, type StandaloneRunLedger,
+  launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
+  type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
+  type StandaloneRunLedger,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 function contracts(root: string): SolutionExecutionContractPort {
@@ -13,40 +15,134 @@ function contracts(root: string): SolutionExecutionContractPort {
   return { load: input => store.load(input), verifyIntegrity: async contract => store.verifyIntegrity(contract) };
 }
 
+export type BoardBatchCommand = ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
+  | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
+
+export interface BoardBatchResult {
+  readonly ledger: StandaloneRunLedger;
+  readonly item?: Pick<StandaloneBatchItem, 'revision' | 'status'>;
+}
+
+type Target = Pick<StandaloneBoardRecoveryRequest, 'definitionId' | 'runId'>;
+
+function resumeTarget(ledger: StandaloneRunLedger): Target | undefined {
+  if (ledger.stopRequestedAt || ledger.status === 'completed') { return; }
+  return { definitionId: ledger.scope.definitionId, runId: ledger.runId };
+}
+
+interface Registration {
+  readonly host: StandaloneBoardHost;
+  readonly current: () => boolean;
+  readonly commands: Map<string, Promise<BoardBatchResult>>;
+  ready: boolean;
+  readonly resume: (target: Target) => Promise<void>;
+}
+
 // Keep the registration visible across server bundles in this Node process. Neither a
 // request nor a read-only store can create a host or supply execution permissions.
-const key = Symbol.for('originos.web.standaloneBoard.v1');
+const key = Symbol.for('originos.web.standaloneBoard.v2');
 const processState = globalThis as typeof globalThis & {
-  [key]?: { hosts: Map<string, StandaloneBoardHost>; launching: Map<string, number> };
+  [key]?: { hosts: Map<string, Registration>; launching: Map<string, number> };
 };
 const { hosts, launching } = processState[key] ??= {
-  hosts: new Map<string, StandaloneBoardHost>(), launching: new Map<string, number>(),
+  hosts: new Map<string, Registration>(), launching: new Map<string, number>(),
 };
 const scopeKey = (root: string, id: string): string => JSON.stringify([root, id]);
 
-/** Called once by a trusted long-lived owner, never by a route. The owner supplies
- * its shared StandaloneItemCapacity and reports changes via capacity.setLimit().
- * No production owner opts into supportsForEach until lease recovery is available.
- */
-export function registerWebBoardHost(options: Omit<StandaloneBoardHostOptions, 'root'>): {
-  close(): void; drain(): Promise<void>;
+type WebBoardHostOptions = Omit<StandaloneBoardHostOptions, 'root'> & {
+  /** Complete authorized startup set for this resource pool. Omit only for a clean start. */
+  readonly startup?: readonly StandaloneBoardRecoveryRequest[];
+};
+
+/** Service lifetime only. The owner supplies the shared pool, private journal and stop ports.
+ * No HTTP command can enroll a run for startup recovery or install a tool. */
+export function registerWebBoardHost(options: WebBoardHostOptions): {
+  ready: Promise<void>; close(): void; drain(): Promise<void>;
 } {
   const root = path.resolve(getDataRoot());
-  const { standaloneBatchHost, standaloneItemHost } = options.dependencies;
-  if (standaloneBatchHost.userId !== 'default' || standaloneItemHost.userId !== standaloneBatchHost.userId) {
+  const { standaloneBatchHost: batch, standaloneItemHost: item } = options.dependencies;
+  if (batch.userId !== 'default' || item.userId !== batch.userId) {
     throw new Error('本地协作宿主授权不一致');
   }
-  const scope = scopeKey(root, standaloneBatchHost.userId);
+  const scope = scopeKey(root, batch.userId);
   if (hosts.has(scope)) { throw new Error('当前数据根已登记协作宿主'); }
-  const host = new StandaloneBoardHost(contracts(root), { ...options, root });
-  hosts.set(scope, host);
-  return {
-    close(): void {
-      if (hosts.get(scope) !== host) { return; }
-      hosts.delete(scope);
-      host.close();
+  const { startup = [], ...ports } = options;
+  const targets = startup.map(target => ({ ...target }));
+  const batchTool = batch.toolName;
+  const itemTool = item.toolName;
+  const authorized = (): boolean => path.resolve(getDataRoot()) === root && options.capabilities?.supportsForEach === true
+    && batch.userId === 'default' && item.userId === 'default' && batch.toolName === batchTool && item.toolName === itemTool;
+  let recoveryFailed = false;
+  const host = new StandaloneBoardHost(contracts(root), {
+    ...ports, root,
+    dependencies: {
+      ...ports.dependencies,
+      // Recheck even on autonomous refills. Closing still allows an authorized in-flight result to commit.
+      standaloneBatchHost: {
+        userId: batch.userId, toolName: batchTool,
+        authorize: async (target, signal): Promise<StandaloneBatchGrant | null> => {
+          const grant = authorized() ? await batch.authorize(target, signal) : null;
+          return authorized() ? grant : null;
+        },
+      },
     },
-    drain: () => host.drain(),
+    onError(target, error): void | Promise<void> {
+      // Core retains the slot and reports an invalid proof without rejecting the sweep.
+      if (!registration.ready) { recoveryFailed = true; }
+      return options.onError(target, error);
+    },
+  });
+  const registration: Registration = {
+    host, commands: new Map(), ready: !targets.length,
+    current: () => hosts.get(scope) === registration && authorized(),
+    async resume(target): Promise<void> {
+      if (!registration.current()) { return; }
+      // Advance rereads the binding and stop fence. A wake failure cannot undo a committed reconciliation.
+      try { await host.advance(target); }
+      catch (error) {
+        try { await options.onError(target, error); } catch { /* Keep the durable result. */ }
+      }
+    },
+  };
+  hosts.set(scope, registration);
+  function close(): void {
+    if (hosts.get(scope) !== registration) { return; }
+    hosts.delete(scope);
+    host.close();
+  }
+  function checkRegistration(): void {
+    if (!registration.current()) { throw new Error('恢复宿主授权已失效'); }
+  }
+  async function recover(): Promise<void> {
+    // Charge every live generation before a journal lookup can release capacity to another waiter.
+    if (ports.capacity) {
+      for (const { definitionId, runId } of targets) {
+        checkRegistration();
+        const { ledger } = await host.store.inspectStandaloneRunForExecution(definitionId, runId);
+        checkRegistration();
+        ports.capacity.reconcile(root, ledger, true);
+      }
+    }
+    const recovered: Target[] = [];
+    for (const target of targets) {
+      checkRegistration();
+      const next = resumeTarget(await host.recover(target));
+      if (next) { recovered.push(next); }
+    }
+    checkRegistration();
+    if (recoveryFailed) { throw new Error('协作启动核对未完成'); }
+    registration.ready = true;
+    for (const target of recovered) { await registration.resume(target); }
+  }
+  const ready = targets.length ? recover() : Promise.resolve();
+  const settled = ready.catch(close);
+  return {
+    ready, close,
+    async drain(): Promise<void> {
+      await settled;
+      await Promise.allSettled(registration.commands.values());
+      await host.drain();
+    },
   };
 }
 
@@ -55,7 +151,40 @@ export function boardStore(root = getDataRoot()): CollaborationExecutionStore {
 }
 
 function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
-  return userId ? hosts.get(scopeKey(root, userId)) : undefined;
+  const registration = userId && hosts.get(scopeKey(root, userId));
+  return registration && registration.ready && registration.current() ? registration.host : undefined;
+}
+
+/** Never downgrade a batch control to ordinary execution. Cancellation can fence a sweep in progress. */
+export async function controlBoardBatch(command: BoardBatchCommand, userId: string): Promise<BoardBatchResult | null> {
+  const registration = hosts.get(scopeKey(path.resolve(getDataRoot()), userId));
+  if (!registration?.current() || (!registration.ready && command.action !== 'cancel')) { return null; }
+  // Coalesce only identical in-flight requests. The ledger adjudicates every conflict and durable replay.
+  const id = JSON.stringify(command);
+  const pending = registration.commands.get(id);
+  if (pending) { return pending; }
+  const result = applyBatchCommand(registration, command);
+  registration.commands.set(id, result);
+  try { return await result; }
+  finally { registration.commands.delete(id); }
+}
+
+async function applyBatchCommand(registration: Registration, command: BoardBatchCommand): Promise<BoardBatchResult> {
+  const { host } = registration;
+  if (command.action === 'cancel') {
+    const { action: _action, ...input } = command;
+    return { ledger: await host.cancel(input) };
+  }
+  const { action: _action, ...input } = command;
+  const { ledger, observation, replayed } = await host.reconcile(input);
+  const next = resumeTarget(ledger);
+  if (next && !replayed && observation.state !== 'unknown' && observation.state !== 'running') {
+    await registration.resume(next);
+  }
+  const item = ledger.workItems.find(entry => entry.id === input.workItemId)?.batch?.items
+    .find(row => row.itemId === input.itemId);
+  // Historical replay may return a ledger that already contains a successor attempt.
+  return { ledger, item: item?.workerAttempts?.at(-1)?.attemptId === input.attemptId ? item : undefined };
 }
 
 // The dispatcher's human decision must verify the original host grant. Approval

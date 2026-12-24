@@ -13,6 +13,7 @@ const web = resolve(__dirname, '../../../..');
 const origin = 'http://127.0.0.1:31555';
 const query = { definitionId: 'flow', runId: 'r1', workItemId: 'parent', observerWorkItemId: 'observer' };
 const itemId = 'item-' + 'a'.repeat(64);
+const canceled = { itemId: 'item-' + 'b'.repeat(64), ordinal: 2, status: 'canceled' };
 const batchKey = 'b'.repeat(64);
 const files = ['a', 'b', 'c', 'd'].map(id => ({
   displayName: id + '.bin', ref: 'file-' + id.repeat(64), bytes: 4, digest: id.repeat(64),
@@ -20,13 +21,19 @@ const files = ['a', 'b', 'c', 'd'].map(id => ({
 const snapshot = {
   status: 'available', mode: 'full', ...query, agentId: 'test', batchKey, pageId: 'test-page', revision: 4,
   counts: { total: 2, pending: 0, running: 0, submitted: 1, needs_input: 0, failed: 0, unknown: 0, canceled: 1 },
+  stage: { roundId: 'e'.repeat(64), stopped: true, issues: [canceled] },
   items: [
     { itemId, attemptId: 'attempt', ordinal: 1, revision: 2, displayName: 'sample', status: 'submitted',
       reviewState: 'candidate', artifactRefs: files.map(file => file.ref), artifacts: files },
-    { itemId: 'item-' + 'b'.repeat(64), attemptId: 'stopped', ordinal: 2, revision: 2, displayName: 'stopped', status: 'canceled',
+    { ...canceled, attemptId: 'stopped', revision: 2, displayName: 'stopped',
       reviewState: 'not_ready', artifactRefs: [], artifacts: [] },
   ],
 };
+const initial = {
+  ...snapshot, revision: 3, stage: undefined, counts: { ...snapshot.counts, running: 1, canceled: 0 },
+  items: [snapshot.items[0], { ...snapshot.items[1], revision: 1, status: 'running' }],
+};
+const delta = { ...snapshot, mode: 'delta', baseRevision: 3, items: [snapshot.items[1]] };
 
 const fixture = `<!DOCTYPE html><title>Observer</title>
   <button id="read">Read</button><button id="save">Save</button>
@@ -42,10 +49,12 @@ const fixture = `<!DOCTYPE html><title>Observer</title>
         scope = msg.scope;
         send('batch:subscribe');
       }
-      if (msg.type === 'batch:progress' && msg.progress.mode === 'full') {
+      if (msg.type === 'batch:progress') {
+        statusText.dataset[msg.progress.mode] = JSON.stringify(msg.progress);
+        if (msg.progress.mode === 'delta') return send('batch:subscribe');
         const { itemId, revision, attemptId, artifactRefs } = msg.progress.items[0];
         files = artifactRefs.map(ref => ({ itemId, itemRevision: revision, attemptId, ref }));
-        statusText.textContent = 'Subscribed';
+        statusText.textContent = 'Subscribed ' + msg.progress.revision;
       }
       if (msg.type === 'batch:file') preview.textContent = msg.bytes.join(',');
       if (msg.type === 'batch:result') results.textContent = msg.results.join(',');
@@ -54,7 +63,7 @@ const fixture = `<!DOCTYPE html><title>Observer</title>
     save.onclick = () => send('batch:save', { requestId: 'many', files });
   </script>`;
 
-test('ACB.10-C6 Chrome saves only confirmed current candidates with the original sandbox', { timeout: 30000 }, async t => {
+test('ACB.10-C3/C4/C6 Chrome receives stage on delta and resubscription, saves only confirmed candidates', { timeout: 30000 }, async t => {
   const { outputFiles } = await build({
     bundle: true, write: false, jsx: 'automatic', platform: 'browser', tsconfig: resolve(web, 'tsconfig.json'),
     define: { 'process.env.NODE_ENV': '"production"' },
@@ -87,7 +96,11 @@ test('ACB.10-C6 Chrome saves only confirmed current candidates with the original
     }
     const command = request.postDataJSON();
     commands.push(command);
-    if (command.action === 'progress') return route.fulfill({ json: snapshot });
+    if (command.action === 'progress') {
+      if (!command.query.cursor) return route.fulfill({ json: initial });
+      if (command.query.cursor.revision === 3) return route.fulfill({ json: delta });
+      return route.fulfill({ json: { ...delta, baseRevision: 4, items: [] } });
+    }
     if (command.action === 'grant') {
       const index = files.findIndex(file => file.ref === command.query.ref);
       const ticket = 'private-' + commands.length;
@@ -102,9 +115,13 @@ test('ACB.10-C6 Chrome saves only confirmed current candidates with the original
   await page.goto(origin);
   await page.addScriptTag({ content: outputFiles[0].text });
   const frame = page.frameLocator('iframe');
-  await frame.getByText('Subscribed').waitFor().catch(async error => { t.diagnostic(JSON.stringify({ errors, commands, body: await page.locator('body').innerText() })); throw error; });
+  await frame.getByText('Subscribed 4').waitFor().catch(async error => { t.diagnostic(JSON.stringify({ errors, commands, body: await page.locator('body').innerText() })); throw error; });
+  const status = frame.locator('#statusText');
+  assert.deepEqual(JSON.parse(await status.getAttribute('data-delta')), delta);
+  assert.deepEqual(JSON.parse(await status.getAttribute('data-full')), snapshot);
   assert.equal(await page.locator('iframe').getAttribute('sandbox'), 'allow-scripts allow-same-origin');
   assert.deepEqual(commands[0], { action: 'progress', query });
+  assert.deepEqual(commands[1], { action: 'progress', query: { ...query, cursor: { batchKey, revision: 3 } } });
   await frame.locator('#read').click();
   await frame.getByText('0,128,0,255').waitFor();
   await frame.locator('#save').click();

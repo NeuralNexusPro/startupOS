@@ -29,6 +29,27 @@ const canceled: BatchSnapshot = {
   items: items.map(item => item.itemId === file.itemId
     ? { ...item, revision: file.itemRevision, attemptId: file.attemptId, status: 'canceled' } : item),
 };
+const missing = { itemId: items[18]!.itemId, ordinal: 19, status: 'needs_input' } as const;
+const failed = { itemId: items[19]!.itemId, ordinal: 20, status: 'failed' } as const;
+const stage = { roundId: 'd'.repeat(64), stopped: false, issues: [missing, failed] };
+const settled: BatchSnapshot = {
+  ...initial, revision: 64, stage,
+  counts: { ...initial.counts, pending: 0, submitted: 18, needs_input: 1, failed: 1 },
+  items: items.map(item => {
+    const issue = stage.issues.find(entry => entry.itemId === item.itemId);
+    if (issue) { return { ...item, revision: 5, status: issue.status }; }
+    const digest = item.itemId.slice(5);
+    const artifact = { ref: `file-${digest}`, digest, displayName: `${item.ordinal}.bin`, bytes: 3 };
+    return { ...item, revision: 5, attemptId: `try-${item.ordinal}`, status: 'submitted', reviewState: 'candidate',
+      artifactRefs: [artifact.ref], artifacts: [artifact] };
+  }),
+};
+const running = { ...items[19]!, status: 'running', revision: 4, attemptId: 'try-20' } as const;
+const beforeLast: BatchSnapshot = {
+  ...initial, revision: 63, items: [...settled.items.slice(0, -1), running],
+  counts: { ...settled.counts, failed: 0, running: 1 },
+};
+const lastDelta = { ...settled, mode: 'delta', baseRevision: 63, items: [settled.items[19]] };
 const read = vi.fn<[unknown], Promise<unknown>>();
 const http = vi.fn<[string, RequestInit], Promise<Response>>();
 const tick = async (ms = 3000): Promise<void> => vi.advanceTimersByTimeAsync(ms).then(() => undefined);
@@ -53,6 +74,133 @@ afterEach(() => {
 });
 
 describe('ACB.10 批次只读适配', () => {
+  it('C3/C4 最后一行增量携带整批 18/1/1 统计，空增量和断线重连保留同一轮', async () => {
+    const empty = { ...lastDelta, revision: 65, baseRevision: 64, items: [] };
+    read.mockResolvedValueOnce(beforeLast).mockResolvedValueOnce(lastDelta).mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce({ ...empty, baseRevision: 65 }).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...settled, revision: 65 });
+    await start();
+    await tick();
+    expect(states[1]).toMatchObject({ status: 'available', snapshot: settled, change: lastDelta });
+    await tick();
+    const latest = { ...settled, revision: 65 };
+    expect(states[2]).toMatchObject({ status: 'available', snapshot: latest, change: empty });
+    await tick(9000);
+    expect(states.map(state => state.status)).toEqual(['available', 'available', 'available', 'disconnected', 'available']);
+    expect(states.at(-1)).toMatchObject({ status: 'available', snapshot: latest, change: latest });
+    expect(read.mock.calls.at(-1)).toEqual([{ action: 'progress', query }]);
+    for (const [command] of read.mock.calls) { expect(command).toMatchObject({ action: 'progress' }); }
+  });
+
+  it('C3/C4 重试清除旧轮次，迟到的旧统计不会覆盖新尝试，结束后接收新轮次', async () => {
+    const retry = { ...running, revision: 6, attemptId: 'retry' };
+    const next = { ...stage, roundId: 'e'.repeat(64) };
+    read.mockResolvedValueOnce(settled)
+      .mockResolvedValueOnce({ ...beforeLast, mode: 'delta', revision: 65, baseRevision: 64, items: [retry] })
+      .mockResolvedValueOnce(lastDelta)
+      .mockResolvedValueOnce({ ...lastDelta, revision: 66, baseRevision: 65, stage: next,
+        items: [{ ...retry, revision: 7, status: 'failed' }] });
+    await start();
+    expect(states[0]?.snapshot?.stage).toEqual(stage);
+    await tick(6000);
+    expect(states).toHaveLength(2);
+    expect(states[1]?.snapshot).not.toHaveProperty('stage');
+    expect(states[1]).not.toHaveProperty('change.stage');
+    expect(states[1]?.snapshot?.items[19]).toEqual(retry);
+    await tick();
+    expect(states[2]?.snapshot?.stage).toEqual(next);
+  });
+
+  it('C3/C4 兼容缺省统计的旧宿主，同版空增量可补齐统计，重连和后续空增量不得继承旧值', async () => {
+    const legacy = { ...initial, revision: 64, items: settled.items, counts: settled.counts };
+    const heartbeat = { ...lastDelta, baseRevision: 64, items: [] };
+    read.mockResolvedValueOnce(legacy).mockResolvedValueOnce(heartbeat)
+      .mockResolvedValueOnce(legacy).mockResolvedValueOnce({ ...heartbeat, revision: 65 })
+      .mockResolvedValueOnce({ ...legacy, mode: 'delta', baseRevision: 65, revision: 66, items: [] });
+    await start();
+    expect(states[0]?.snapshot).toEqual(legacy);
+    await tick();
+    expect(states.at(-1)?.snapshot?.stage).toEqual(stage);
+    window.dispatchEvent(new Event('online'));
+    await tick(0);
+    expect(states.at(-1)?.snapshot).toStrictEqual(legacy);
+    await tick();
+    expect(states.at(-1)?.snapshot?.stage).toEqual(stage);
+    await tick();
+    expect(states.at(-1)?.snapshot).toStrictEqual({ ...legacy, revision: 66 });
+  });
+
+  it.each([
+    null, { ...stage, roundId: 'z'.repeat(64) }, { ...stage, roundId: 'a'.repeat(63) }, { ...stage, stopped: 1 },
+    { ...stage, issues: null }, { ...stage, issues: [missing] }, { ...stage, issues: [missing, missing, failed] },
+    { ...stage, issues: [failed, missing] }, { ...stage, issues: [missing, missing] },
+    { ...stage, issues: [{ ...missing, status: 'unknown' }, failed] },
+    { ...stage, issues: [{ ...missing, itemId: failed.itemId }, failed] },
+    { ...stage, issues: [{ ...missing, ordinal: 18 }, failed] },
+    { ...stage, issues: [{ ...missing, status: 'failed' }, failed] },
+    { ...stage, source: 'private-source' }, { ...stage, issues: [missing, { ...failed, reason: 'private-reason' }] },
+  ])('C4 拒绝非法、越界或与全量行矛盾的阶段统计 %#', async invalid => {
+    read.mockResolvedValueOnce({ ...settled, stage: invalid });
+    await start();
+    expect(states).toEqual([{ status: 'unavailable' }]);
+  });
+
+  it.each(['pending', 'running', 'unknown'])('C4 仍有 %s 项时即使停止也不接受阶段统计', async status => {
+    read.mockResolvedValueOnce({ ...beforeLast, counts: { ...beforeLast.counts, running: 0, [status]: 1 },
+      items: [...beforeLast.items.slice(0, -1), { ...running, status }],
+      stage: { ...stage, stopped: true, issues: [missing] } });
+    await start();
+    expect(states).toEqual([{ status: 'unavailable' }]);
+  });
+
+  it('C3/C4 同一增量重复替换末行时不向页面转发中间尝试', async () => {
+    read.mockResolvedValueOnce(beforeLast)
+      .mockResolvedValueOnce({ ...lastDelta, items: [{ ...running, revision: 5 }, { ...settled.items[19], revision: 6 }] })
+      .mockResolvedValueOnce(settled);
+    await start();
+    await tick();
+    expect(states.map(state => state.status)).toEqual(['available', 'disconnected', 'available']);
+    expect(states[2]).toMatchObject({ snapshot: settled, change: settled });
+  });
+
+  it.each([{ roundId: 'f'.repeat(64) }, { stopped: true }])('C3/C4 全部提交后同版空增量不能篡改本轮统计 %o', async patch => {
+    const complete = { ...settled, items: settled.items.slice(0, 18), stage: { ...stage, issues: [] },
+      counts: { ...settled.counts, total: 18, needs_input: 0, failed: 0 } };
+    read.mockResolvedValueOnce(complete)
+      .mockResolvedValueOnce({ ...complete, mode: 'delta', baseRevision: 64, items: [], stage: { ...complete.stage, ...patch } })
+      .mockResolvedValueOnce(complete);
+    await start();
+    await tick();
+    expect(states.map(state => state.status)).toEqual(['available', 'disconnected', 'available']);
+    expect(states[2]?.snapshot).toEqual(complete);
+  });
+
+  it('C4 增量漏报未变化的问题行时重取全量，空增量矛盾且重建失败则安全退出', async () => {
+    const incomplete = { ...stage, issues: [failed] };
+    read.mockResolvedValueOnce(beforeLast).mockResolvedValueOnce({ ...lastDelta, stage: incomplete })
+      .mockResolvedValueOnce(settled).mockResolvedValueOnce({ ...lastDelta, baseRevision: 64, items: [], stage: incomplete })
+      .mockResolvedValueOnce({ ...settled, stage: incomplete });
+    await start();
+    await tick(6000);
+    expect(states.map(state => state.status)).toEqual(['available', 'disconnected', 'available', 'disconnected', 'unavailable']);
+    expect(states[2]?.snapshot?.stage).toEqual(stage);
+    expect(read.mock.calls[2]).toEqual([{ action: 'progress', query }]);
+    expect(read.mock.calls[4]).toEqual([{ action: 'progress', query }]);
+  });
+
+  it('C4 取消必须标为已停止，停止标记也可在没有取消项时出现', async () => {
+    const issue = { ...failed, status: 'canceled' };
+    read.mockResolvedValueOnce({ ...settled, stage: { ...stage, stopped: true } })
+      .mockResolvedValueOnce({ ...settled, revision: 65, counts: { ...settled.counts, failed: 0, canceled: 1 },
+        items: [...settled.items.slice(0, -1), { ...items[19], revision: 6, status: 'canceled' }],
+        stage: { ...stage, issues: [missing, issue] } })
+      .mockResolvedValueOnce({ status: 'unavailable' });
+    await start();
+    expect(states[0]?.snapshot?.stage?.stopped).toBe(true);
+    await tick();
+    expect(states.map(state => state.status)).toEqual(['available', 'disconnected', 'unavailable']);
+  });
+
   it('C1/C2 只调用单参数专用 IPC，排序 20 项，增量只替换第 2 行，读取时逐次换票', async () => {
     read.mockResolvedValueOnce({ ...initial, items: [...items].reverse(), privateData: 'hidden' }).mockResolvedValueOnce(delta(5));
     await start();

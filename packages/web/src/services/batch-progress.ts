@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import type {
   StandaloneBatchArtifact, StandaloneBatchCandidateQuery, StandaloneBatchProgress,
-  StandaloneBatchProgressItem, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
+  StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 type Target = Omit<StandaloneBatchProgressQuery, 'cursor'>;
@@ -46,12 +46,18 @@ const row = z.object({
   reviewState: z.enum(['not_ready', 'candidate']), artifactRefs: z.array(ref), artifacts: z.array(artifact),
 }).refine(item => item.status !== 'canceled'
   || (item.reviewState === 'not_ready' && item.artifactRefs.length === 0 && item.artifacts.length === 0));
+const stage = z.object({
+  roundId: digest, stopped: z.boolean(),
+  issues: z.array(z.object({
+    itemId, ordinal: number.positive(), status: z.enum(['needs_input', 'failed', 'canceled']),
+  }).strict()),
+}).strict();
 // Strip unrecognized fields at the host boundary, including nested metadata.
 const header = z.object({
   status: z.literal('available'), definitionId: key, runId: key, workItemId: key, observerWorkItemId: key,
   agentId: key, pageId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/).refine(id => !/acb-[a-f0-9]{32}/i.test(id)),
   batchKey: digest,
-  revision: number, items: z.array(row),
+  revision: number, items: z.array(row), stage: stage.optional(),
   counts: z.object({
     total: number, pending: number, running: number, submitted: number,
     needs_input: number, failed: number, unknown: number, canceled: number,
@@ -107,13 +113,29 @@ function matches({ query, agentId }: BatchSelection, page: Page): boolean {
     && query.workItemId === page.workItemId && query.observerWorkItemId === page.observerWorkItemId;
 }
 
-function consistent(items: readonly StandaloneBatchProgressItem[], counts: Page['counts']): boolean {
+function consistent({ items, counts }: BatchSnapshot): boolean {
   if (new Set(items.map(item => item.itemId)).size !== items.length) { return false; }
   const { total, ...remaining } = counts;
   for (const [index, item] of items.entries()) {
     if (item.ordinal !== index + 1 || --remaining[item.status] < 0) { return false; }
   }
   return total === items.length && Object.values(remaining).every(value => value === 0);
+}
+
+/** Check against the full, ordered snapshot even when the response contains no rows. */
+function consistentStage({ items, counts, stage }: BatchSnapshot): boolean {
+  if (!stage) { return true; }
+  if (!counts.total || counts.pending || counts.running || counts.unknown || (counts.canceled && !stage.stopped)) {
+    return false;
+  }
+  if (stage.issues.length !== counts.total - counts.submitted) { return false; }
+  let lastOrdinal = 0;
+  for (const { itemId, ordinal, status } of stage.issues) {
+    const item = items[ordinal - 1];
+    if (ordinal <= lastOrdinal || item?.itemId !== itemId || item.status !== status) { return false; }
+    lastOrdinal = ordinal;
+  }
+  return true;
 }
 
 function replaceRows(previous: BatchSnapshot | undefined, page: BatchSnapshot): BatchSnapshot | undefined {
@@ -123,28 +145,49 @@ function replaceRows(previous: BatchSnapshot | undefined, page: BatchSnapshot): 
     for (const [index, item] of items.entries()) {
       const old = previous.items[index];
       if (!old || old.itemId !== item.itemId || old.ordinal !== item.ordinal || old.revision > item.revision) { return; }
-      if (old.revision === item.revision) { items[index] = old; }
+      if (old.revision === item.revision) {
+        if (old.status !== item.status || old.attemptId !== item.attemptId) { return; }
+        items[index] = old;
+      } else if (page.revision === previous.revision) { return; }
     }
   }
-  return consistent(items, page.counts) ? { ...page, items } : undefined;
+  return { ...page, items };
+}
+
+function applyDelta(previous: BatchSnapshot, page: Extract<Page, { mode: 'delta' }>): BatchSnapshot | undefined {
+  const { baseRevision, ...latest } = page;
+  if (page.revision === previous.revision && baseRevision < previous.revision) { return previous; }
+  const heartbeat = page.revision === baseRevision && page.items.length === 0;
+  if (baseRevision !== previous.revision || (!heartbeat && page.revision !== baseRevision + 1)) { return; }
+  const items = [...previous.items];
+  for (const item of page.items) {
+    const index = item.ordinal - 1;
+    const old = previous.items[index];
+    if (!old || old.itemId !== item.itemId || items[index] !== old) { return; }
+    if (item.revision <= old.revision) { return previous; }
+    items[index] = item;
+  }
+  // Only rows are incremental. The latest header replaces counts and clears an omitted stage on retry.
+  return { ...latest, mode: 'full', items };
+}
+
+/** The same ledger revision can gain or lose stage support on reconnect, but cannot change rounds. */
+function refreshStage(previous: BatchSnapshot, next: BatchSnapshot): BatchSnapshot | undefined {
+  const before = previous.stage;
+  const after = next.stage;
+  if (!before || !after) { return before === after ? previous : next; }
+  return before.roundId === after.roundId && before.stopped === after.stopped ? previous : undefined;
 }
 
 /** One contiguous public delta, or a replacement read. Never derive totals by counting messages. */
 function merge(previous: BatchSnapshot | undefined, page: Page): BatchSnapshot | undefined {
   const same = previous?.batchKey === page.batchKey ? previous : undefined;
   if (same && page.pageId !== same.pageId) { return; }
-  if (same && page.revision <= same.revision) { return same; }
-  if (page.mode === 'full') { return replaceRows(same, page); }
-  if (!same || page.baseRevision !== same.revision || page.revision !== same.revision + 1) { return; }
-  const items = [...same.items];
-  for (const item of page.items) {
-    const old = items[item.ordinal - 1];
-    if (!old || old.itemId !== item.itemId) { return; }
-    if (item.revision <= old.revision) { return same; }
-    items[item.ordinal - 1] = item;
-  }
-  if (!consistent(items, page.counts)) { return; }
-  return { ...same, revision: page.revision, counts: page.counts, items };
+  if (same && page.revision < same.revision) { return same; }
+  const next = page.mode === 'full' ? replaceRows(same, page) : same && applyDelta(same, page);
+  if (!next || next === same) { return next; }
+  if (!consistent(next) || !consistentStage(next)) { return; }
+  return same?.revision === next.revision ? refreshStage(same, next) : next;
 }
 
 async function readProgress(

@@ -5,10 +5,12 @@ import { NextResponse } from 'next/server';
 import { AgentCollaborationValidationError, BoardRequestConflictError, boardRequestId, normalizeBoardRequest, prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
 import { executeStandaloneWorkItem } from '@originos/core/modules/collaboration-runtime/facade';
 
-import { advanceBoardRun, boardReviewStore, boardStore, launchBoardRun, lookupBoardRun } from '@/services/agent-collaboration/board-host';
+import {
+  advanceBoardRun, boardReviewStore, boardStore, controlBoardBatch, launchBoardRun, lookupBoardRun, type BoardBatchCommand,
+} from '@/services/agent-collaboration/board-host';
 
-import { launchRequest, prepareRequest, runCommand, runQuery } from './request';
-import { runError, runResponse } from './response';
+import { batchCommand, launchRequest, prepareRequest, runCommand, runQuery } from './request';
+import { batchResponse, runError, runResponse } from './response';
 import { localWorkerUser } from '../../collaboration/task-board/worker-access';
 
 export const dynamic = 'force-dynamic';
@@ -56,10 +58,26 @@ function launchFailureStatus(error: unknown): number {
   return 500;
 }
 
+async function postBatchCommand(request: Request, command: BoardBatchCommand): Promise<NextResponse> {
+  if (new URL(request.url).search) { return NextResponse.json({ error: '批量操作参数无效' }, { status: 400 }); }
+  const userId = localWorkerUser(request);
+  if (!userId) { return NextResponse.json({ error: '无权操作该批次' }, { status: 403 }); }
+  try {
+    const result = await controlBoardBatch(command, userId);
+    return result ? batchResponse(result)
+      : NextResponse.json({ error: '批量协作宿主暂不可用' }, { status: 503 });
+  } catch {
+    // A journal or grant provider may throw private proof, session and file data.
+    return NextResponse.json({ error: '批量操作未确认，请刷新后核对当前状态' }, { status: 409 });
+  }
+}
+
 export async function POST(request: Request): Promise<NextResponse> {
   let raw: unknown;
   try { raw = await request.json(); }
   catch { return NextResponse.json({ error: '协作运行请求格式无效' }, { status: 400 }); }
+  const batch = batchCommand.safeParse(raw);
+  if (batch.success) { return postBatchCommand(request, batch.data); }
   const launch = launchRequest.safeParse(raw);
   if (launch.success) {
     const { requestId, definitionId, version, message } = launch.data;
