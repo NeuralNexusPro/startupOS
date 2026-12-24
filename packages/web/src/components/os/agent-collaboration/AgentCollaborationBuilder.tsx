@@ -32,7 +32,9 @@ const fields = { name: '协作名称', goal: '协作目标', finalDeliverable: '
 const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2 focus-visible:outline-ring';
 const hasInlineIssue = ({ path }: Issue): boolean => /^deliveries\[\d+\]\.(execution\.(mode|maxConcurrency)|dependsOn)$/.test(path);
 
-const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & { definition: Definition }): React.JSX.Element => {
+const Runs = ({ definition, onOpenTaskBoard, supportsForEach }: Pick<Props, 'onOpenTaskBoard'> & {
+  definition: Definition; supportsForEach: boolean;
+}): React.JSX.Element => {
   const [plan, setPlan] = useState<AgentCollaborationExecutionPlan>();
   const [error, setError] = useState('');
   useEffect(() => {
@@ -48,7 +50,8 @@ const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & 
     {plan && <details className="mb-4 text-sm"><summary className="cursor-pointer font-medium">执行顺序 · {plan.levels.length} 个阶段</summary>
       <ol className="mt-2 list-inside list-decimal space-y-1 text-muted-foreground">{plan.levels.map((level, i) => <li key={i}>{level.map(step => step.title).join('、')}</li>)}</ol>
     </details>}
-    <AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={board} />
+    <AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={board}
+      onLaunchBatch={supportsForEach ? (): void => onOpenTaskBoard() : undefined} />
   </>;
 }
 
@@ -256,7 +259,8 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
                 {task && <span className="mr-2 font-medium">{definition.deliveries[Number(task)]?.title || `任务 ${Number(task) + 1}`} ·</span>}{message}
               </button>;
             })}
-            {panel === 'runs' && published && <Runs definition={definition} onOpenTaskBoard={onOpenTaskBoard}/>}
+            {panel === 'runs' && published && <Runs definition={definition} onOpenTaskBoard={onOpenTaskBoard}
+              supportsForEach={executionCapabilities.supportsForEach} />}
           </div>
         </aside>
       </div>}

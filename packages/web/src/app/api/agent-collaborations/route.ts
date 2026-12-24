@@ -2,24 +2,24 @@ import { NextResponse } from 'next/server';
 
 import {
   AgentCollaborationValidationError, getPublishedAgentCollaboration, getPublishedAgentCollaborationExecutionPlan,
-  listAgentCollaborations, listLaunchableAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration,
-  saveAgentCollaboration, type AgentCollaborationDefinition, type CollaborationExecutionCapabilities,
+  listAgentCollaborations, reviseAgentCollaboration,
+  saveAgentCollaboration, type AgentCollaborationDefinition,
 } from '@originos/core/lib/features/agent-collaboration';
+
+import { boardDefinitionHost } from '@/services/agent-collaboration/board-host';
+
+import { localWorkerUser } from '../collaboration/task-board/worker-access';
 
 export const dynamic = 'force-dynamic';
 
-// ACB.11 接通运行端后，在此使用与发起和恢复相同的宿主能力。请求和草稿均无权提供能力。
-const hostCapabilities: CollaborationExecutionCapabilities = Object.freeze({ supportsForEach: false });
-
-async function readHostView(view: 'capabilities' | 'launchable', params: URLSearchParams): Promise<NextResponse> {
+async function readHostView(request: Request, view: 'capabilities' | 'launchable', params: URLSearchParams): Promise<NextResponse> {
   if (params.size !== 1) {
     const error = view === 'capabilities' ? '协作执行能力查询参数无效' : '可发起协作查询参数无效';
     return NextResponse.json({ error }, { status: 400 });
   }
-  if (view === 'capabilities') {
-    return NextResponse.json({ data: hostCapabilities }, { headers: { 'Cache-Control': 'no-store' } });
-  }
-  return NextResponse.json({ data: await listLaunchableAgentCollaborations(undefined, undefined, hostCapabilities) });
+  const host = boardDefinitionHost(localWorkerUser(request));
+  const data = view === 'capabilities' ? host.capabilities : await host.launchable();
+  return NextResponse.json({ data }, { headers: { 'Cache-Control': 'private, no-store' } });
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
@@ -30,7 +30,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: '协作查询方式无效' }, { status: 400 });
     }
     if (view === 'capabilities' || view === 'launchable') {
-      return await readHostView(view, searchParams);
+      return await readHostView(request, view, searchParams);
     }
     if (view === 'published' || view === 'plan') {
       const id = searchParams.get('id') ?? '';
@@ -63,7 +63,8 @@ export async function PATCH(request: Request): Promise<NextResponse> {
     const body = await request.json() as { id?: string; action?: string };
     if (!body || typeof body.id !== 'string') {return NextResponse.json({ error: '协作 ID 无效' }, { status: 400 });}
     if (body.action === 'publish') {
-      return NextResponse.json({ data: await publishAgentCollaboration(body.id, undefined, undefined, hostCapabilities) });
+      const host = boardDefinitionHost(localWorkerUser(request));
+      return NextResponse.json({ data: await host.publish(body.id) });
     }
     if (body.action === 'revise') {return NextResponse.json({ data: await reviseAgentCollaboration(body.id) });}
     return NextResponse.json({ error: '操作无效' }, { status: 400 });

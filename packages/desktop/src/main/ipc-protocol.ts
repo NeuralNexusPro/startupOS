@@ -1,4 +1,6 @@
-import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+import type {
+  AgentCollaborationDefinition, BoardLaunchRequest, CollaborationValidationIssue, listLaunchableAgentCollaborations,
+} from '@originos/core/lib/features/agent-collaboration';
 import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneSummaryRetryRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
@@ -17,6 +19,11 @@ export type StandaloneBatchProgressReply =
   | { status: 'available'; bytes: Uint8Array };
 
 export type StandaloneBatchCommand =
+  | { action: 'capabilities' }
+  | { action: 'launchable' }
+  | { action: 'publish'; id: string }
+  | { action: 'decide'; definitionId: string; runId: string; workItemId: string; operationId: string;
+      decision: 'approve' | 'reject' | 'revise'; note?: string; expectedRunRevision: number; expectedWorkItemRevision: number }
   | ({ action: 'launch' } & BoardLaunchRequest)
   | { action: 'advance'; definitionId: string; runId: string }
   | StandaloneItemResumeRequest
@@ -26,6 +33,10 @@ export type StandaloneBatchCommand =
   | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
 
 export type StandaloneBatchResult =
+  | { status: 'capabilities'; supportsForEach: boolean }
+  | { status: 'launchable'; data: Awaited<ReturnType<typeof listLaunchableAgentCollaborations>> }
+  | { status: 'published'; data: AgentCollaborationDefinition }
+  | { status: 'invalid'; issues: readonly CollaborationValidationIssue[] }
   | StandaloneItemResumeReceipt
   | StandaloneItemHistoryResult
   | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }

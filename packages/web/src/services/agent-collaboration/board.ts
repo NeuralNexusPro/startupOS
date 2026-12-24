@@ -1,5 +1,6 @@
 import { boardRunsUrl as runs, dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
 import { batchParent, itemHistory, submitItem } from './board-items';
+import { definitions } from './definitions';
 
 import type { WorkerSessionSelection } from './worker-session';
 import type { BoardLaunchRequest, listLaunchableAgentCollaborations } from '@originos/core/lib/features/agent-collaboration';
@@ -116,6 +117,16 @@ function ordinaryCommand(input: BoardCommand): Promise<StandaloneRunLedger> {
   return command('PATCH', { action: 'execute', definitionId, runId, workItemId, operationId });
 }
 
+function verifyChange(input: BoardCommand, ledger: StandaloneRunLedger): void {
+  if (input.action !== 'retrySummary' && input.action !== 'decide') { return; }
+  const item = ledger.workItems.find(entry => entry?.id === input.workItemId);
+  if (!item || !(ledger.revision > input.expectedRunRevision && item.revision > input.expectedWorkItemRevision)) {
+    throw uncertain();
+  }
+  if (input.action === 'decide' && (item.approvalReceipt?.operationId !== input.operationId
+    || item.approvalReceipt.decision !== input.decision)) { throw uncertain(); }
+}
+
 async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
   const reply = await dispatchBatch(input);
   if (reply.status === 'ordinary') { return ordinaryCommand(input); }
@@ -132,12 +143,7 @@ async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
   }
   if (reply.runId !== input.runId) { throw uncertain(); }
   const ledger = await inspect({ definitionId: input.definitionId, runId: input.runId }, reply);
-  if (input.action === 'retrySummary') {
-    const item = ledger.workItems.find(entry => entry?.id === input.workItemId);
-    if (!item || !(ledger.revision > input.expectedRunRevision && item.revision > input.expectedWorkItemRevision)) {
-      throw uncertain();
-    }
-  }
+  verifyChange(input, ledger);
   return ledger;
 }
 
@@ -147,9 +153,7 @@ export const boardApi = {
     const search = new URLSearchParams(query).toString();
     return read(`/api/collaboration/task-board${search ? `?${search}` : ''}`);
   },
-  async targets(): Promise<LaunchTarget[]> {
-    return (await read<{ data: LaunchTarget[] }>('/api/agent-collaborations?view=launchable')).data;
-  },
+  targets: definitions.launchable,
   async launch({ definitionId, version, requestId, message }: LaunchRequest): Promise<StandaloneRunLedger> {
     if (sending.has(requestId) || pendingAcceptance(requestId)) { throw uncertain(); }
     sending.add(requestId);
@@ -167,7 +171,10 @@ export const boardApi = {
     if (!item || !task.runId) { throw new Error('无法定位交付任务'); }
     const target = { definitionId: item.definitionId, runId: task.runId, workItemId: task.id, operationId: crypto.randomUUID() };
     const snapshot = { expectedRunRevision: item.runRevision, expectedWorkItemRevision: item.workItemRevision };
-    if (decision) { return command('PATCH', { ...target, action: 'decide', decision, note, ...snapshot }); }
+    if (decision) {
+      const input = { ...target, action: 'decide', decision, note, ...snapshot } as const;
+      return item.requestId ? dispatch(input) : command('PATCH', input);
+    }
     if (!item.requestId) { return command('PATCH', { ...target, action: 'execute' }); }
     return dispatch({ ...target, action: 'retrySummary', ...snapshot });
   },

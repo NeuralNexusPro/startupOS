@@ -84,7 +84,7 @@ async function install(count: number, limit: number, lost?: number, overrides: P
   const onError = vi.fn();
   const signals: AbortSignal[] = [];
   const options: DesktopBatchOptions = { root, capabilities, capacity, onError,
-    authorizeRun: () => true, ...overrides, dependencies: tools.dependencies,
+    authorizeRun: () => true, isolatedItemTool: tools.isolatedItemTool, ...overrides, dependencies: tools.dependencies,
     onItemStarted: (_: unknown, shutdown: AbortSignal) => { signals.push(shutdown); } };
   const grant = await desktop.service.standaloneBatches.install(options);
   cleanup.push(async () => { tools.finishAll(); await grant.drain(); });
@@ -357,6 +357,73 @@ describe('ACB.9 桌面主进程后台批次', () => {
   }, 30000);
 });
 
+async function saveDraft(id: string, source = 'flow') {
+  const original = await feature.getPublishedAgentCollaboration(source, 1, root);
+  if (!original) throw new Error('缺少测试定义');
+  return feature.saveAgentCollaboration({ ...original, id, status: 'draft' }, root);
+}
+
+async function availability(supported: boolean) {
+  expect(await desktop.dispatch({ action: 'capabilities' })).toEqual({ status: 'capabilities', supportsForEach: supported });
+  const reply = await desktop.dispatch({ action: 'launchable' });
+  if (reply.status !== 'launchable') throw new Error('未返回可发起版本');
+  const ids = reply.data.map(item => item.id);
+  expect(ids).toContain('ordinary');
+  expect(ids.includes('flow')).toBe(supported);
+  return reply.data;
+}
+
+it('ACB.11-C7 / ACB.7-C6 主进程验证调用方、隔离、恢复、撤权和数据根，关闭时保留普通协作', async () => {
+  const { dispatch, service, home, invoke } = desktop;
+  const id = 'secure';
+  const publish = { action: 'publish', id };
+  const query = { action: 'capabilities' };
+  const unsupported = { status: 'invalid', issues: [{ path: 'deliveries[1].execution.mode', message: expect.any(String) }] };
+  await saveDraft(id);
+  await availability(false);
+  expect(await dispatch(publish)).toEqual(unsupported);
+  for (const command of [query, publish, { action: 'launchable' }]) {
+    expect(await dispatch({ ...command, supportsForEach: true })).toEqual({ status: 'rejected', code: 400 });
+    expect(await dispatch({ ...command, capabilities, root })).toEqual({ status: 'rejected', code: 400 });
+    expect(await dispatch(command, new TestWindow())).toEqual(denied);
+    expect(await invoke({ ...home.event(), senderFrame: { ...home.event().senderFrame } }, command)).toEqual(denied);
+  }
+  await saveDraft('single', 'ordinary');
+  expect(await dispatch({ action: 'publish', id: 'single' })).toMatchObject({ status: 'published', data: { id: 'single' } });
+  expect(await dispatch(launch('single'))).toEqual({ status: 'ordinary' });
+  let authorized = true;
+  const f = await install(1, 1, undefined, { authorizeRun: () => authorized });
+  await availability(true);
+  authorized = false;
+  await availability(false);
+  expect(await dispatch(publish)).toEqual(unsupported);
+  expect(await dispatch(launch())).toEqual(denied);
+  authorized = true;
+  const safety = vi.spyOn(storage, 'isAsyncEncryptionAvailable').mockResolvedValue(false);
+  await availability(false);
+  expect(await dispatch(launch())).toEqual(disabled);
+  expect(await dispatch(publish)).toEqual(unsupported);
+  safety.mockResolvedValue(true);
+  const switched = dispatch(publish);
+  vi.stubEnv('DATA_ROOT', path.join(root, 'other'));
+  expect(await switched).toEqual(denied);
+  vi.stubEnv('DATA_ROOT', root);
+  const pending = dispatch(publish);
+  await home.loadURL(rendererUrl);
+  expect(await pending).toEqual(denied);
+  f.grant.close();
+  await availability(false);
+  expect(await dispatch(publish)).toEqual(unsupported);
+  for (const isolatedItemTool of [undefined, () => undefined]) {
+    await expect(service.standaloneBatches.install({ ...f.options, isolatedItemTool })).rejects.toThrow();
+  }
+  safety.mockResolvedValue(false);
+  await expect(service.standaloneBatches.install(f.options)).rejects.toThrow('安全存储');
+  await availability(false);
+  expect(await feature.getPublishedAgentCollaboration(id, 1, root)).toBeNull();
+  expect(f.launches).not.toHaveBeenCalled();
+});
+
 async function submitRequest(definitionId = 'flow') {
   const result = await desktop.dispatch(launch(definitionId));
   if (result.status !== 'accepted') throw new Error('批次未受理');
@@ -407,8 +474,16 @@ describe('ACB.11 桌面单项补料、重试与历史', () => {
     const f = await install(count, 4);
     const index = count === 1 ? 0 : 2;
     f.nextIssue.set(index + 1, 'needs_input');
-    if (count > 1) f.nextIssue.set(7, 'failed');
-    const run = await submitRequest();
+    if (count > 1) {
+      f.nextIssue.set(7, 'failed');
+      await saveDraft('joint');
+      await availability(true);
+      expect(await desktop.dispatch({ action: 'publish', id: 'joint' })).toMatchObject({
+        status: 'published', data: { id: 'joint', status: 'published', version: 1 },
+      });
+      expect(await availability(true)).toContainEqual(expect.objectContaining({ id: 'joint', version: 1 }));
+    }
+    const run = await submitRequest(count > 1 ? 'joint' : 'flow');
     if (count > 1) await vi.waitFor(() => expect(f.active.size).toBe(4));
     f.finishAll();
     await f.grant.drain();
@@ -429,7 +504,7 @@ describe('ACB.11 桌面单项补料、重试与历史', () => {
     return { f, run, before, supply, file, authorizeSupplement, options };
   }
 
-  it('C1/C2 重建宿主后同号补料与双窗口重试各执行一次，原十八项、原图和历史不变', async () => {
+  it('C1/C2/C7 三节点发布发起，重建宿主后同号补料与双窗口重试各一次，原十八项不变、一次汇总、零审批', async () => {
     const { f, run, before, supply, options, authorizeSupplement, file } = await waiting(20);
     const grant = await restart(options);
     await grant.drain();
@@ -439,10 +514,15 @@ describe('ACB.11 桌面单项补料、重试与历史', () => {
     const win = await desktop.board();
     const prior = rows(before);
     expect(prior.filter(row => row.status === 'submitted')).toHaveLength(18);
+    const safety = vi.spyOn(storage, 'isAsyncEncryptionAvailable').mockResolvedValue(false);
+    expect(await dispatch(supply)).toEqual(disabled);
+    expect(await dispatch(retry, win)).toEqual(disabled);
+    expect(await run.read()).toEqual(before);
     expect(await dispatch(history(before, 2))).toMatchObject({
       status: 'available', resumeAction: 'supplementItem', attempts: [{ reason: '缺少尺寸' }],
     });
     expect(await dispatch(history(before, 6), win)).toMatchObject({ status: 'available', resumeAction: 'retryItem' });
+    safety.mockRestore();
     const receipts = await Promise.all([dispatch(supply, win), dispatch(supply)]);
     const { definitionId, runId, workItemId, itemId } = supply;
     const queued = { definitionId, runId, workItemId, itemId, status: 'queued',
@@ -487,7 +567,22 @@ describe('ACB.11 桌面单项补料、重试与历史', () => {
     expect(await dispatch({ ...reconcile(done, 6), action: 'retryItem' })).toEqual(conflict);
     await grant.drain();
     expect(await run.disk()).toEqual(saved);
+    expect(f.starts).toHaveLength(22);
     expect(f.starts.slice(20)).toEqual([3, 7]);
+    expect(f.launches.mock.calls.filter(([, agent]) => agent === 'reporter')).toHaveLength(1);
+    expect(done.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'completed']);
+    expect(done.operations.filter(op => op.kind === 'collection')).toHaveLength(1);
+    expect(done.operations.filter(op => op.kind === 'decision')).toHaveLength(0);
+    const board = await facade.readSupervisorTaskBoard(root, undefined, { definitionId, runId });
+    expect(board.standaloneRuns![0]!.tasks.filter(task => task.acceptance)).toHaveLength(0);
+    const store = await executionStore(options.dependencies);
+    for (const row of rows(done)) {
+      const { attemptId, submission } = row.workerAttempts!.at(-1)!;
+      const bytes = await store.readStandaloneItemFile({
+        definitionId, runId, itemId: row.itemId, workItemId, attemptId,
+      }, submission!.receipt.outputs[0]!.ref, async data => Buffer.concat(await Array.fromAsync(data)));
+      expect(bytes.toString()).toBe(row.inputRef + (row.ordinal === 3 ? extra.toString() : ''));
+    }
     expect(new Set(rows(done).flatMap(row => row.workerAttempts!.map(a => a.expectedSessionId))).size).toBe(22);
     expect(f.peak()).toBe(4);
     expect(f.scans()).toBe(1);
@@ -860,7 +955,12 @@ describe('ACB.10 桌面正式汇总', () => {
     await expect(store.decideStandaloneDelivery({ ...decision, payloadHash: 'stale' })).rejects.toThrow('证据');
     expect(await run.read()).toEqual(waiting);
     expect(f.launches.mock.calls.some(([, agent]) => agent === 'reporter')).toBe(false);
-    await store.decideStandaloneDelivery(decision);
+    const { approverName, payloadHash, ...snapshot } = decision;
+    const approve = { ...snapshot, action: 'decide' };
+    expect(await desktop.dispatch({ ...approve, approverName, payloadHash })).toEqual({ status: 'rejected', code: 400 });
+    expect(await desktop.dispatch({ ...approve, expectedWorkItemRevision: parent.revision - 1 })).toEqual(conflict);
+    expect(await desktop.dispatch(approve)).toEqual(run.result);
+    expect(f.launches.mock.calls.some(([, agent]) => agent === 'reporter')).toBe(false);
     const proceed = advance(waiting.runId, 'review');
     expect(await Promise.all([desktop.dispatch(proceed), desktop.dispatch(proceed)])).toEqual([run.result, run.result]);
     await f.grant.drain();
@@ -1066,6 +1166,7 @@ describe('ACB.11 启动与命令隔离', () => {
     desktop = await start(options);
     try {
       await vi.waitFor(() => expect(recovering).toHaveBeenCalledTimes(2));
+      await availability(false);
       await expect(desktop.service.standaloneBatches.install(options)).rejects.toThrow();
       const fresh = launch();
       expect(await desktop.dispatch(fresh)).toEqual(disabled);

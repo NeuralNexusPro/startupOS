@@ -23,9 +23,10 @@ import { Agent, type AgentEvent, type AgentTool, type AgentToolResult } from '@o
 import { Type } from '@sinclair/typebox';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { boardStore, registerWebBoardHost } from '@/services/agent-collaboration/board-host';
+import { boardStore, registerWebBoardHost, type WebBoardHostOptions } from '@/services/agent-collaboration/board-host';
 
 import { GET as detail } from '../../../collaboration/task-board/route';
+import { GET as getDefinition, PATCH as versionDefinition } from '../../route';
 import { GET, PATCH, POST } from '../route';
 
 import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
@@ -48,6 +49,21 @@ const send = (body: { action: string } & Record<string, unknown>, headers: Recor
     .includes(body.action) ? 'POST' : 'PATCH';
   return (method === 'POST' ? POST : PATCH)(new Request(url, { method, headers, body: JSON.stringify(body) }));
 };
+const definitionUrl = url.slice(0, -'/runs'.length);
+const view = (name: string, headers: Record<string, string> = { origin }): Promise<Response> =>
+  getDefinition(new Request(`${definitionUrl}?view=${name}`, { headers }));
+const publish = (headers: Record<string, string> = { origin }): Promise<Response> =>
+  versionDefinition(new Request(definitionUrl, {
+    method: 'PATCH', headers, body: JSON.stringify({ id: definitionId, action: 'publish' }),
+  }));
+async function expectAvailability(supported: boolean, version?: number): Promise<void> {
+  const response = await view('capabilities');
+  expect(response.headers.get('cache-control')).toContain('no-store');
+  expect(await response.json()).toEqual({ data: { supportsForEach: supported } });
+  const list = await view('launchable');
+  expect(list.headers.get('cache-control')).toContain('no-store');
+  expect(await list.json()).toMatchObject({ data: version ? [{ id: definitionId, version }] : [] });
+}
 const lookup = (): Promise<Response> => get({ requestId: request.requestId });
 const rows = (ledger: StandaloneRunLedger): readonly StandaloneBatchItem[] => ledger.workItems[1]!.batch!.items;
 let root: string;
@@ -84,7 +100,7 @@ async function writeSummary(request: StandaloneWorkerRequest): Promise<Standalon
 // Manifest and item workers use a real Pi loop and tool capture. The formal worker
 // confirms its own attempt and writes the frozen report file for machine acceptance.
 function controlledHost(limit: number, count = inputs.length, withIssues = false): {
-  starts: number[]; active: Set<number>; peak: () => number; options: StandaloneBoardHostOptions;
+  starts: number[]; active: Set<number>; peak: () => number; options: WebBoardHostOptions;
   errors: StandaloneBoardHostOptions['onError']; listInputs: () => Promise<typeof inputs>; capacity: StandaloneItemCapacity;
   summarize: typeof writeSummary;
   supplements: string[];
@@ -145,8 +161,10 @@ function controlledHost(limit: number, count = inputs.length, withIssues = false
     return session;
   });
   const summarize = vi.fn(writeSummary);
-  const options: StandaloneBoardHostOptions = {
-    capabilities, capacity, onError: errors,
+  const journal = new Map<string, StandaloneItemCompletionProof>();
+  const options: WebBoardHostOptions = {
+    capabilities, capacity, onError: errors, isolatedItemTool: execute,
+    async recordItemCompletion(proof) { journal.set(proof.attempt.claimOperationId, structuredClone(proof)); },
     ports: {
       resolveIdentity: async item => ({
         entryId: item.assignedAgentId, entryType: 'agent', agentBaseDir: path.join(root, 'agents', item.assignedAgentId),
@@ -154,6 +172,8 @@ function controlledHost(limit: number, count = inputs.length, withIssues = false
       worker: { execute: summarize },
     },
     dependencies: {
+      inspectStandaloneItemRecovery: async ({ attempt, ownerId }) =>
+        journal.get(attempt.claimOperationId) ?? { state: 'unknown', attempt, ownerId },
       standaloneBatchHost: {
         userId, toolName, authorize: async scope => ({
           scope, batchId: 'PRIVATE_BATCH', input: { kind: 'directory', ref: 'PRIVATE_GRANT' }, listInputs,
@@ -406,6 +426,55 @@ describe('ACB.9-C5 Web 长驻服务', () => {
     host.capacity.setLimit(4);
     await service.drain();
     expect(host.starts).toEqual([]);
+  });
+
+  it('ACB.11-C7 / ACB.7-C6 无恢复、隔离或当前授权时拒绝批量发布和发起，普通版本仍可用', async () => {
+    const { options, starts } = controlledHost(4);
+    const draft = await reviseAgentCollaboration(definitionId);
+    const { dependencies } = options;
+    const incomplete = [
+      { ...options, capacity: undefined },
+      { ...options, recordItemCompletion: undefined },
+      { ...options, dependencies: { ...dependencies, inspectStandaloneItemRecovery: undefined } },
+      { ...options, isolatedItemTool: undefined },
+      { ...options, isolatedItemTool: (): void => undefined },
+      { ...options, dependencies: { ...dependencies, standaloneItemHost: {
+        ...dependencies.standaloneItemHost, isIsolatedTool: (): boolean => false,
+      } } },
+    ];
+    const before = await snapshot();
+    for (const config of incomplete) {
+      service = registerWebBoardHost(config);
+      await service.ready;
+      await expectAvailability(false);
+      expect((await publish()).status).toBe(400);
+      expect((await send(launch)).status).toBe(400);
+      service.close();
+    }
+    const enabled = { supportsForEach: true };
+    service = registerWebBoardHost({ ...options, capabilities: enabled });
+    await expectAvailability(true, 1);
+    const untrusted: Record<string, string>[] = [{ origin: 'https://other.example' }, { origin, 'x-user-id': userId }];
+    for (const headers of untrusted) {
+      expect(await (await view('capabilities', headers)).json()).toEqual({ data: { supportsForEach: false } });
+      expect(await (await view('launchable', headers)).json()).toEqual({ data: [] });
+      expect((await publish(headers)).status).toBe(400);
+      expect((await send(launch, headers)).status).toBe(400);
+    }
+    const pendingList = view('launchable');
+    const pendingPublish = publish();
+    enabled.supportsForEach = false;
+    expect((await pendingList).ok).toBe(false);
+    expect((await pendingPublish).status).toBe(400);
+    await expectAvailability(false);
+    expect((await publish()).status).toBe(400);
+    expect((await send(launch)).status).toBe(400);
+    expect(starts).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+    await saveAgentCollaboration({ ...draft, deliveries: draft.deliveries.map(({ execution: _, ...entry }) => entry) });
+    expect((await publish()).status).toBe(200);
+    await expectAvailability(false, 2);
+    await receipt(await send({ ...launch, version: 2 }), 201, 2);
   });
 
   it('登记绑定数据根和本机授权，未启用能力时不写入，旧句柄不能停用后继宿主', async () => {
@@ -754,6 +823,7 @@ describe('ACB.11-C4 启动恢复与安全续排', () => {
     try {
       await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce());
       expect(capacity.available).toBe(0);
+      await expectAvailability(false);
       const before = await snapshot();
       expect((await send({ ...launch, requestId: randomUUID() })).status).toBe(400);
       expect((await send({ action: 'advance', definitionId, runId: other.runId })).status).toBe(400);
@@ -765,6 +835,7 @@ describe('ACB.11-C4 启动恢复与安全续排', () => {
     } finally { proceed.resolve(); }
     await service.ready;
     await service.drain();
+    await expectAvailability(true, 1);
     expect(advance).toHaveBeenCalledTimes(2);
     expect(rows(await current(ledger.runId))[0]!.status).toBe('unknown');
     expect(rows(await current(other.runId))[0]!.status).toBe('pending');
@@ -1136,12 +1207,12 @@ describe('ACB.11 Web 单项命令与历史', () => {
     expect(rows(await current(runId))[2]!.status).toBe('submitted');
   });
 
-  it('C1/C2 真实 HTTP 重放补料、同版竞争、重启查历史，保留其他项及原始输入', async () => {
+  it('C1/C2/C7 能力核验、发布和发起三节点，重启后 HTTP 补料重试，峰值四、建模二十二次、一次汇总、零审批', async () => {
     const host = controlledHost(4, 20, true);
     const attachment = 'diameter=38';
     await writeFile(path.join(root, 'input', 'PRIVATE_FILE'), attachment);
     const authorize = vi.fn();
-    const options: StandaloneBoardHostOptions = {
+    const options: WebBoardHostOptions = {
       ...host.options,
       dependencies: {
         ...host.options.dependencies,
@@ -1158,12 +1229,21 @@ describe('ACB.11 Web 单项命令与历史', () => {
         },
       },
     };
+    await reviseAgentCollaboration(definitionId);
+    await expectAvailability(false);
     service = registerWebBoardHost(options);
+    await service.ready;
+    await expectAvailability(true, 1);
+    expect(await (await publish()).json()).toMatchObject({ data: { id: definitionId, version: 2, status: 'published' } });
+    await expectAvailability(true, 2);
+    const { runId } = await receipt(await send({ ...launch, version: 2 }), 201, 2);
+    await vi.waitFor(() => expect(host.active.size).toBe(4), { timeout: 5000 });
     gates.forEach(gate => gate.resolve());
-    const { runId } = await receipt(await send(launch), 201);
     await service.drain();
     service.close();
+    await expectAvailability(false);
     const before = await current(runId);
+    expect(host.summarize).not.toHaveBeenCalled();
     expect(rows(before).filter(row => row.status === 'submitted')).toHaveLength(18);
     const third = itemTarget(before, 2);
     const seventh = itemTarget(before, 6);
@@ -1180,7 +1260,12 @@ describe('ACB.11 Web 单项命令与历史', () => {
         attempts: [{ attemptId: third.command.attemptId, confirmed: true, reason: '缺少尺寸' }],
       });
       expect(await snapshot()).toEqual(bytes);
-      service = registerWebBoardHost(options);
+      service = registerWebBoardHost({
+        ...options, capacity: new StandaloneItemCapacity(4), startup: [{ definitionId, runId, operationId: randomUUID() }],
+      });
+      await service.ready;
+      await service.drain();
+      await expectAvailability(true, 2);
       await itemReply(await post({ ...supplement, reference: 'unauthorized' }), 403);
       await itemReply(await post({ ...retry, attemptId: third.command.attemptId }), 409);
       await itemReply(await post({ ...retry, expectedItemRevision: 0 }), 409);
@@ -1211,6 +1296,19 @@ describe('ACB.11 Web 单项命令与历史', () => {
       expect(host.summarize).toHaveBeenCalledOnce();
       const done = await current(runId);
       expect(done.status).toBe('completed');
+      expect(host.peak()).toBe(4);
+      expect(host.listInputs).toHaveBeenCalledOnce();
+      expect(new Set(rows(done).flatMap(row => row.workerAttempts!.map(entry => entry.expectedSessionId))).size).toBe(22);
+      expect(done.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'completed']);
+      expect(done.workItems[2]!.workerAttempts).toHaveLength(1);
+      expect(done.operations.filter(op => op.kind === 'collection')).toHaveLength(1);
+      expect(done.operations.filter(op => op.kind === 'decision')).toHaveLength(0);
+      const board: SupervisorTaskBoardProjection = await (await detail(new Request(
+        `${origin}/api/collaboration/task-board?${new URLSearchParams({ definitionId, runId })}`, { headers: { origin } },
+      ))).json();
+      expect(board.standaloneRuns![0]!.tasks.filter(task => task.acceptance)).toHaveLength(0);
+      expect(rows(done).map(row => row.workerAttempts!.at(-1)!.submission!.receipt.outputs[0]!.digest))
+        .toEqual(inputs.map(entry => entry.digest));
       expect(rows(done).filter(row => ![3, 7].includes(row.ordinal)))
         .toEqual(rows(before).filter(row => ![3, 7].includes(row.ordinal)));
       const finalBytes = await snapshot();

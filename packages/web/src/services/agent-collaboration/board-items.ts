@@ -1,8 +1,7 @@
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
-import { isElectron } from '@originos/core/lib/integrations/electron/env';
 import { z } from 'zod';
 
-import { acceptance, batchFailure, boardRunsUrl } from './batch-bridge';
+import { acceptance, batchFailure, boardRunsUrl, desktopHost } from './batch-bridge';
 
 import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneItemHistoryQuery,
@@ -106,8 +105,6 @@ async function exchange(input: Command, desktop: boolean): Promise<unknown> {
   if (response.status !== 200) { return uncertain; }
   return z.object({ data: z.unknown() }).strict().parse(await response.json()).data;
 }
-
-const desktopHost = (): boolean => isElectron() || (typeof navigator !== 'undefined' && /\bElectron\//i.test(navigator.userAgent));
 
 export async function itemHistory(query: ItemQuery): Promise<StandaloneItemHistoryResult | Failure> {
   const input = { ...query, action: 'itemHistory' as const };

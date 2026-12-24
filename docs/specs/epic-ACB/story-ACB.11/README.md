@@ -1,6 +1,6 @@
 # ACB.11 单项补料重试与中断恢复
 
-**状态** In Progress　 **优先级** P0　 **Owner** 协作运行时组
+**状态** Review　 **优先级** P0　 **Owner** 协作运行时组
 
 [构建 Agent 协作](../README.md) · [批量执行路线](../batch-execution.md) · 依赖 [ACB.6](../story-ACB.6/README.md)、[ACB.9](../story-ACB.9/README.md)、[ACB.10](../story-ACB.10/README.md)
 
@@ -17,6 +17,10 @@
 [需求和验收标准](requirements.md) · [交互](interaction.md) · [架构](architecture.md) · [实施任务](implementation.md) · [测试矩阵](testing.md)
 
 ## 变更历史
+
+- 2026-12-25　功能分支 `e5bae880` 完成[本地联合验收](testing.md#local-acceptance)，C1–C7 全部通过。重启后仅新增两次建模，保留其余 18 项。私有工具和实际模型质量另行验证。
+
+- 2026-12-25　Web 与桌面接入宿主能力判定。ACB11-T2 四个工作包均已集成，待联合验收。
 
 - 2026-12-25　看板接入单项操作和只读历史。Chrome 双窗口同时补料和重试均只受理一次，Electron 重启后通过 IPC 完成原批次。
 

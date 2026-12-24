@@ -98,6 +98,18 @@ describe('preload', () => {
     expect(await collaboration.dispatchStandaloneBatch(command)).toEqual({ status: 'uncertain' });
   });
 
+  it('ACB.11-C7 uses only the dedicated command bridge for capabilities, publish and launchable definitions', async () => {
+    const api = await loadPreloadApi();
+    const { dispatchStandaloneBatch } = api['collaboration'] as { dispatchStandaloneBatch(command: unknown): Promise<unknown> };
+    const channel = IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH;
+    for (const command of [{ action: 'capabilities' }, { action: 'launchable' }, { action: 'publish', id: 'flow' }]) {
+      invoke.mockRejectedValueOnce(new Error('lost'));
+      expect(await dispatchStandaloneBatch(command)).toEqual({ status: 'uncertain' });
+      expect(invoke).toHaveBeenLastCalledWith(channel, command);
+    }
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
   it('ACB.11-C5 keeps item history and resumption on the batch bridge without retrying a lost reply', async () => {
     const api = await loadPreloadApi();
     const { dispatchStandaloneBatch } = api['collaboration'] as {

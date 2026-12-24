@@ -19,10 +19,17 @@ function missing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+export async function canProtectCompletions(storage: DesktopProofStorage): Promise<boolean> {
+  try {
+    return typeof storage.encryptStringAsync === 'function' && typeof storage.decryptStringAsync === 'function'
+      && await storage.isAsyncEncryptionAvailable() === true && (process.platform !== 'linux'
+        || !['basic_text', 'unknown'].includes(storage.getSelectedStorageBackend()));
+  } catch { return false; }
+}
+
 /** Only the main process can seal a captured proof. The data root itself is accessible to file IPC. */
 export async function openCompletionJournal(root: string, storage: DesktopProofStorage) {
-  if (!await storage.isAsyncEncryptionAvailable() || (process.platform === 'linux'
-    && ['basic_text', 'unknown'].includes(storage.getSelectedStorageBackend()))) {
+  if (!await canProtectCompletions(storage)) {
     throw new Error('桌面批量回执安全存储不可用');
   }
   const folder = path.join(root, '.collaboration-completions');
@@ -38,6 +45,7 @@ export async function openCompletionJournal(root: string, storage: DesktopProofS
 
   return {
     async record(proof: StandaloneItemCompletionProof) {
+      if (!await canProtectCompletions(storage)) throw new Error('桌面批量回执安全存储不可用');
       const id = key(proof);
       const sealed = await storage.encryptStringAsync(JSON.stringify({ id, proof }));
       const file = path.join(folder, id);

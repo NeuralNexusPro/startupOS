@@ -10,8 +10,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.11 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.11/testing.md)中本任务的 AC3–6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate recover-standalone-batch-attempts --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.11 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.11/testing.md)中本任务的 AC3–6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate recover-standalone-batch-attempts --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -21,3 +21,5 @@
 - 1.3　任务 `f0a8314a` 合入 `d565d247`。Core 317 项、Web 148 项通过。另用本机 HTTP 回环请求验证断开连接、取消与重放、两次宿主重建、三次只读查询和单项核对。只有可信退出证明释放占用，两个已提交文件的摘要均一致。见 [ACB.11 测试记录](../../../docs/specs/epic-ACB/story-ACB.11/testing.md)。
 - 1.4　任务 `2b02e8e4` 合入 `7f3cdaa0`。桌面主进程 250 项通过。真实 Electron 重启和取消验证通过，回执提交前后中断均只续排一次，损坏回执不释放占用。安全存储和外部工具使用测试端口。详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.11/testing.md)。
 - 2.1　依次集成 `d9906b21`、`a0539c2f`、`d565d247`、`7f3cdaa0`。解决主进程初始化和 IPC 类型冲突，保留已有进度服务。矩阵 Core 317 项、Web 148 项，扩展回归 Core 511 项、Web 566 项、桌面 250 项通过。已更新 Story、两处变更记录和架构规约 2.6.34。
+- 2.2　已完成目标“通过 ACB.11 中定义的测试 case”。在功能分支 `e5bae880` 复测 C3–6，模拟 37.5 分钟时 4 个原尝试各续租 15 次。重启后合法回执只接纳一次，未确认退出时保持占用。两端取消后无新派发。专项 Core 357、Web 164 项，扩展回归 1,417 项通过。详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.11/testing.md)。
+- 2.3　本提案及同批 12 项严格校验均通过。Web lint 无错误，保留 3,525 条警告。架构扫描覆盖 1,166 个生产文件，未发现违规。检查器自测和 Core 导出白名单通过。类型诊断与基线相同。按本批授权保留分支，未发起发布。

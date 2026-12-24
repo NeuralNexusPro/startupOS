@@ -29,7 +29,7 @@
 
 看板经 preload 的 `dispatchStandaloneBatch` 发送发起或推进命令，通用 IPC 不开放此通道。主进程复核看板主框架、参数、数据根及发布计划或已有运行绑定。接收后的响应只含定位信息，前台再只读查账。普通运行返回 `ordinary`。拒绝返回错误码。写入结果不确定时返回 `uncertain`，保留原请求号用于核对。
 
-仅可信主进程可通过 `collaborationService.standaloneBatches.install` 登记当前数据根的工具授权、容量与宿主。窗口关闭不释放登记。应用确认退出时调用服务的 `dispose()`。生产装配待 ACB.11 的租约与恢复能力接通。
+仅可信主进程可通过 `collaborationService.standaloneBatches.install` 登记当前数据根的工具授权、容量与宿主。窗口关闭不释放登记。应用确认退出时调用服务的 `dispose()`。租约与恢复已由 [ACB.11](../story-ACB.11/architecture.md#宿主能力与入口) 接通。应用默认不登记业务授权，宿主须显式注入可用的安全存储、工具与运行授权。
 
 ### 认领和提交边界
 

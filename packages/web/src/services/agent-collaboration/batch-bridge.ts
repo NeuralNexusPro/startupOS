@@ -1,4 +1,5 @@
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
+import { isElectron } from '@originos/core/lib/integrations/electron/env';
 import { z } from 'zod';
 
 import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
@@ -7,6 +8,8 @@ import type { StandaloneSummaryRetryRequest } from '@originos/core/modules/colla
 export const boardRunsUrl = '/api/agent-collaborations/runs';
 export type BoardCommand = ({ action: 'launch' } & BoardLaunchRequest)
   | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
+  | { action: 'decide'; definitionId: string; runId: string; workItemId: string; operationId: string;
+      decision: 'approve' | 'reject' | 'revise'; note?: string; expectedRunRevision: number; expectedWorkItemRevision: number }
   | { action: 'advance'; definitionId: string; runId: string };
 
 const identifier = z.string().regex(collaborationIdPattern);
@@ -28,21 +31,29 @@ const result = z.discriminatedUnion('status', [
   ...batchFailure.options,
 ]);
 type Result = z.infer<typeof result>;
+type DefinitionCommand = { action: 'capabilities' | 'launchable' } | { action: 'publish'; id: string };
+
 interface BatchBridge {
-  dispatchStandaloneBatch?(command: BoardCommand): Promise<Result>;
+  dispatchStandaloneBatch?(command: BoardCommand | DefinitionCommand): Promise<unknown>;
+}
+
+export const desktopHost = (): boolean => isElectron() || (typeof navigator !== 'undefined' && /\bElectron\//i.test(navigator.userAgent));
+
+export async function dispatchDesktop(command: BoardCommand | DefinitionCommand): Promise<unknown> {
+  try {
+    const bridge = (window as Window & { electron?: { collaboration?: BatchBridge } }).electron?.collaboration;
+    if (!bridge?.dispatchStandaloneBatch) { return { status: 'rejected', code: 503 }; }
+    return await bridge.dispatchStandaloneBatch(command);
+  } catch { return { status: 'uncertain' }; }
 }
 
 /** Both hosts must explicitly identify an ordinary run before retry can fall back to execute. */
 export async function dispatchBatch(command: BoardCommand): Promise<Result> {
   try {
-    const desktop = typeof window === 'undefined' ? undefined
-      : (window as Window & { electron?: { collaboration?: BatchBridge } }).electron;
-    const bridge = desktop?.collaboration;
     let value: unknown;
-    if (bridge?.dispatchStandaloneBatch !== undefined) {
-      value = await bridge.dispatchStandaloneBatch(command);
+    if (desktopHost()) {
+      value = await dispatchDesktop(command);
     } else if (command.action === 'retrySummary') {
-      if (desktop) { return { status: 'rejected', code: 503 }; }
       const response = await fetch(boardRunsUrl, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(command),
         redirect: 'error', signal: AbortSignal.timeout(300000),

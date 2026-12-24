@@ -28,7 +28,7 @@ type DeliveryExecution =
 
 ### 编辑状态
 
-`definitions.capabilities(signal)` 读取 `GET /api/agent-collaborations?view=capabilities`。能力响应与发布、可发起列表使用同一个宿主设置，失败或缺少支持声明时默认关闭。保存定义不携带能力标志。
+`definitions.capabilities(signal)` 在 Web 通过 `GET /api/agent-collaborations?view=capabilities` 查询，桌面通过 `dispatchStandaloneBatch` 向主进程查询。能力响应、发布和可发起列表均由[当前受信宿主](../story-ACB.11/architecture.md#宿主能力与入口)核验。失败或缺少支持声明时默认关闭。保存定义不携带能力标志。
 
 `concurrencyInputs` 按节点 ID 保存输入原文，允许在编辑中短暂清空。仅合法值写回交付定义。保存与发布复核原文，禁止用先前合法值替代当前非法输入。撤销和重做同时恢复定义与输入，不持久化缓冲或修改布局。
 

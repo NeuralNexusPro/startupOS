@@ -47,6 +47,14 @@ Web 运行接口的 `GET ?view=itemHistory` 只读取指定子项的尝试摘要
 
 看板任务详情通过 `board-items.ts` 选择当前宿主的通信方式。受理回执须匹配原目标，子项版本须恰好加一。冲突时重新查询，确认丢失时提示核对。等待接口应答的 30 秒上限不限制任务运行时长。历史会话保持原尝试定位，切换子项后忽略旧响应。
 
+### 宿主能力与入口
+
+编辑器只有在当前执行端支持 `forEach` 时才启用批量配置。发布和发起时分别在受信侧复核。批量任务从任务看板发起，发布、列出可发起定义和查询能力本身均不启动 Worker。
+
+- **Web**　长驻服务按当前数据根登记 `registerWebBoardHost`。除清单与文件授权、共享容量池外，须提供 `recordItemCompletion`、`dependencies.inspectStandaloneItemRecovery` 和注册表中的实际隔离工具函数 `isolatedItemTool`。重启时传入授权范围内完整的 `startup` 清单。占用恢复并核对完成后，`boardDefinitionHost` 才对同源本机主体开放批量能力。历史读取不登记宿主。
+- **桌面**　主进程向 `StandaloneBatchIpc.install` 注入工具、容量与授权，使用可用的系统安全存储保护回执。渲染进程通过既有专用 IPC 查询 `capabilities`、`launchable` 并执行 `publish`。发起前检查 `authorizeRun({ action: 'capabilities' })`，已定位运行仍要单独验证。已启用的人工审批使用原节点的版本和证据，主进程从运行中取得审批人。渲染端不提供授权依据。
+- **降级与停用**　应用默认不登记业务工具。能力缺失、未就绪、授权失效或工具函数身份不符时，批量发布和新发起不可用，普通流程仍可使用。只读查看、核对与停止沿用各自的访问范围。已发布快照不因宿主切换而改写。
+
 ### 单项受理和历史
 
 `readStandaloneItemHistory` 只读查询当前问题、可用操作和历次尝试。查询需要运行作用域及宿主确认的用户，不返回真实会话标识、补料正文或附件引用。查看会话仍通过已授权的 Worker 会话接口。

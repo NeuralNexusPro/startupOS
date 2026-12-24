@@ -1,6 +1,6 @@
 # ACB.11 测试矩阵
 
-**状态** 已验证自动续租、进程中断、原回执核对及取消后的占位。Web 与桌面取消、单项核对和宿主重启已通过本地验证。Core 双宿主已验证单项补料与重试。桌面 IPC 已通过跨进程单项命令验证。Web 与看板交互、系统密钥链及真实外部工具仍需验证。目标是覆盖[全部验收标准](requirements.md)并保留现有路径的回归证据。
+**状态** [本地联合验收通过](#local-acceptance)。C1–C7 覆盖[全部验收标准](requirements.md)。建模与安全存储使用受控实现，真实外部工具和系统密钥库尚未验证。
 
 ## 测试数据
 
@@ -20,7 +20,7 @@
 
 ## 自动化命令
 
-在仓库根目录执行。实施时将本表用例补入对应测试目录，核对用例名和断言，目录内已有测试通过不能代替新增用例。
+在仓库根目录执行以下命令。桌面 IPC 和三包扩展回归见[联合验收记录](#local-acceptance)。
 
 ```bash
 pnpm --filter @originos/core exec vitest run src/modules/collaboration-runtime/facade/__tests__/standalone src/modules/collaboration-runtime/facade/__tests__/task-board-projection src/lib/features/agent-collaboration
@@ -33,7 +33,7 @@ pnpm --filter @originos/web test src/components/os/task-board src/app/api/agent-
 
 ## 结果记录
 
-实施完成后创建目标“通过 ACB.11 中定义的测试 case”，逐项记录提交、环境、命令、结果、未覆盖项和证据。
+下文按实施顺序保留故障复现、修复与复测结果。最终结论见[本地联合验收](#local-acceptance)。
 
 ### 2026-12-25 · ACB11-T1 开始前的过期行为
 
@@ -189,3 +189,52 @@ pnpm --filter @originos/web test src/components/os/task-board src/components/os/
 - C5　跨源操作、未授权附件返回 403，伪造用户或替换原输入返回 400，旧尝试和旧版本返回 409，均未改写账本。三组界面试验均保留原 18 项，合计每组建模 22 次、峰值 4、正式汇总 1 次、审批 0 次，40 份结果逐一核验。
 
 以上验证针对已登记的受控宿主。能力发布与联合验收由工作包 1.4 完成。
+
+#### 界面上的断连、取消和历史核验
+
+在功能分支 `be6ceb16` 上补测，沿用上述临时回环服务器和受控工具。
+
+- Chrome 与 Electron 各从第 3 项和第 7 项打开第一次、第二次、再回到第一次执行的会话。逐次确认标题对应当前选择，已加载公开记录区，不存在可写输入框，未展示附件引用或补料内容。关闭会话后焦点均返回原行。
+- Chrome 分别在服务器受理操作后、发送响应头前断开连接，以及传输部分响应后断开连接。两轮均由用户操作一次补料和一次重试。看板均提示结果未确认，通过只读刷新核对。两轮脚本均只记录到两次 `fetch` 调用，服务端分别收到 9 次和 2 次 POST。每轮均只有两个不同的操作号及两份原始请求体，最终各执行 22 次建模、1 次汇总，文件摘要全部通过。首次试验的投递次数与连接复用有关，不作为固定断言。
+- Chrome 窄屏以容量 2 启动 20 项，第二项先完成，缩容阻止补位。第一次点击取消只显示影响范围，确认后才发送请求。模拟拒绝停止和第 1 项迟到提交，两次重新登记宿主后均保留原占用。界面显示 1 项尚未确认退出，不能重试。可信端确认退出后，点击核对，显示整批已取消。仅启动前两项，第 2 项的两份文件仍可核验。
+
+### 2026-12-25 · ACB11-T2 工作包 1.4 与提案集成
+
+联调任务 `c9fdbc67` 合入 `67e97074`。同一环境执行本页两条自动化命令，Core 357 项、Web 164 项通过。扩展回归通过 Core 551 项、Web 599 项、桌面 267 项。三包类型诊断与原基线逐行一致。另跑临时恢复用例 25 项和界面、单项操作、跨进程竞争用例 14 项，全部通过。
+
+- Web 联合用例在 `packages/web/src/app/api/agent-collaborations/runs/__tests__/board-host.test.ts`，桌面在 `packages/desktop/src/main/services/__tests__/collaboration-standalone-batch-ipc.test.ts`。三节点仅机器检查。第 3 项缺料，第 7 项失败，重启后补料及重试各生效一次。两端各启动 22 次建模，峰值 4，汇总 1 次，审批 0 次。
+- 单独核对 Web 定义接口。缺少回执记录时，普通发布返回 200，批量发布返回 400。完整登记后批量发布返回 200。撤销能力、移除工具隔离或关闭宿主后，清单只保留普通定义。
+- 用 Electron 42.7.0 真实主进程、preload、客户端定义与看板服务核对。工具身份不符时登记失败。撤权或模拟安全存储不可用时，批量能力关闭，普通定义仍可发起。独立启动及重启时复测授权恢复，22 个会话和 40 份文件核对通过。
+- 另用 Electron 看板确认整批取消，连同后续三次重启共四个独立进程。前三个进程中仍有 1 项未确认退出，剩余容量为 0。最后一个进程核实退出后容量恢复为 1。未补位，原第 2 项产物保留。
+
+建模、业务授权和系统安全存储均为受控测试实现。未加载用户私有业务工具，未验证实际几何质量、系统密钥库或发行安装包。
+
+<a id="local-acceptance"></a>
+
+### 2026-12-25 · 本地联合验收
+
+目标“通过 ACB.11 中定义的测试 case”已完成。验收版本为 `feature/agent-collaboration-batch` 的 `e5bae880`，macOS arm64、Node.js 24.22.2、pnpm 9.15.9、Chrome 159.0.8154.113、Electron 42.7.0。使用独立临时数据根、受控 Agent、实际文件账本及会话。测试通过本机 HTTP 路由和 Electron 主进程、preload 与 IPC 驱动看板。
+
+| 用例 | 结果与证据 |
+|---|---|
+| C1 补料 | 第 3 项使用原输入、补充说明和授权附件重新排队，成功数由 18 变为 19。其余 19 项不变，汇总尚未启动。 |
+| C2 竞争 | 同号请求返回原回执。异号同版重试第 7 项，仅一方受理，另一方返回 409。首次尝试的迟到回执不能覆盖新结果。双端均能按第一次、第二次、第一次的顺序回看只读会话。 |
+| C3 续租 | 用可推进时钟越过 35 分钟。另一次推进至 37.5 分钟时，4 个持有者各续租 15 次，未重派。非持有者、已过期及已停止的尝试均不能续期。 |
+| C4 中断 | 覆盖认领后、执行完成但账本尚未写入、已持久化但通知丢失。反复恢复只接纳一次合法回执，无法证明退出或回执损坏时继续保留原占用。 |
+| C5 授权 | 跨源、非受信窗口、替换输入、旧版本与旧尝试均未产生新会话。补料排队后撤销附件授权，重启保留原问题，重新授权并提交后才启动。 |
+| C6 取消 | 在第 2 项完成后取消，未补入第 3 项。拒绝停止时保留占用，迟到提交不生效。Electron 经过三次进程重启，核实原工具退出后才释放名额。第 2 项的两份文件仍可核验。 |
+| C7 三节点 | Web 与桌面各跑 20 项。原 18 项保持不变，重启后仅新增两次建模。各端累计建模 22 次、峰值并发 4、正式汇总 1 次、审批待办 0 条。核验 22 个会话和 40 份文件，无额外清单扫描。另测已启用的人工审批仍须按节点处理。 |
+
+执行本页专项命令，Core 26 个文件 357 项、Web 13 个文件 164 项通过。扩展回归 Core 551 项、Web 599 项、桌面 267 项，共 1,417 项通过。专项用例与扩展回归有重叠，分别计数。
+
+```bash
+pnpm --filter @originos/core exec vitest run src/modules/collaboration-runtime/facade/__tests__/standalone src/modules/collaboration-runtime/facade/__tests__/task-board-projection src/lib/features/agent/__tests__/session-presentation src/lib/features/agent-collaboration src/modules/collaboration-runtime/facade/__tests__/standalone-work-item-plan src/modules/collaboration-runtime/facade/__tests__/standalone-board src/modules/collaboration-runtime/facade/__tests__/contract-execution src/lib/features/agent-collaboration/__tests__/delivery-gate src/lib/features/agent/__tests__/session- src/lib/features/agent/__tests__/assistant-window-storage src/lib/features/agent/server/__tests__/assistant-window-runtime src/lib/features/services/launcher/__tests__/agent-launcher src/lib/integrations/pi-agent/__tests__/session-restore
+pnpm --filter @originos/web test src/components/os/task-board src/components/os/agent-dialog src/components/workbench src/app/api/collaboration/task-board src/components/os/agent-collaboration src/app/api/agent-collaborations src/services/agent-collaboration agentCollaborationBuilderStore
+pnpm --filter @originos/desktop test src/main
+```
+
+另用临时 Vitest 和独立进程脚本执行 42 项验证，包括恢复与中断 25 项、单项操作及界面 14 项、能力开关 3 项。Web 未提供回执记录端口时不开放批量发布。桌面缺少隔离工具、撤权或安全存储不可用时只列出普通定义。测试脚本使用本地临时目录，未作为业务依赖提交。
+
+本批 12 份提案逐项执行 `openspec validate <change-id> --strict` 均通过。Web lint 为 0 错误、3,525 条警告。架构扫描覆盖 1,166 个生产文件，无诊断。检查器自测与 Core 导出白名单通过。三包分别运行 `tsc --noEmit`，Core 9 条、Web 2 条、桌面 0 条，与基线逐行一致。看板投影文件存在混合换行，默认 `git diff --check` 将新增 CRLF 行识别为尾空白，使用 `git -c core.whitespace=cr-at-eol diff --check dev...HEAD` 通过。
+
+**未覆盖范围**　未使用私有 CAD 工具、真实图纸、系统密钥库或发行安装包。实际部署时先按本页实机步骤验证两份已知图，再验收 20 份混合输入与强制终止。应核对几何质量、产物归属、原进程是否真的停止和恢复后的启动次数。本批只完成本地验收，保留提案和任务分支。

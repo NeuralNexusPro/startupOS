@@ -1,10 +1,13 @@
 import path from 'node:path';
 
-import { readAgentCollaborationRunBinding, readBoardRequestIndex, type BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+import {
+  listLaunchableAgentCollaborations, publishAgentCollaboration, readAgentCollaborationRunBinding, readBoardRequestIndex,
+  type BoardLaunchRequest, type CollaborationExecutionCapabilities,
+} from '@originos/core/lib/features/agent-collaboration';
 import { SolutionExecutionContractStore, type SolutionExecutionContractPort } from '@originos/core/lib/features/solution';
 import { getDataRoot } from '@originos/core/lib/paths';
 import {
-  CollaborationExecutionStore, StandaloneBoardHost, advanceStandaloneBoardRun, findStandaloneBoardRun,
+  CollaborationExecutionStore, StandaloneBoardHost, StandaloneItemCapacity, advanceStandaloneBoardRun, findStandaloneBoardRun,
   launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
   type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
   readStandaloneItemHistory, StandaloneItemResumeAccessError, type StandaloneItemHistoryQuery, type StandaloneItemHistoryResult,
@@ -53,7 +56,9 @@ const { hosts, launching } = processState[key] ??= {
 };
 const scopeKey = (root: string, id: string): string => JSON.stringify([root, id]);
 
-type WebBoardHostOptions = Omit<StandaloneBoardHostOptions, 'root'> & {
+export type WebBoardHostOptions = Omit<StandaloneBoardHostOptions, 'root'> & {
+  /** Actual tool implementation from the trusted registry. Never supplied by a request. */
+  readonly isolatedItemTool?: unknown;
   /** Complete authorized startup set for this resource pool. Omit only for a clean start. */
   readonly startup?: readonly StandaloneBoardRecoveryRequest[];
 };
@@ -74,8 +79,25 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
   const targets = startup.map(target => ({ ...target }));
   const batchTool = batch.toolName;
   const itemTool = item.toolName;
-  const authorized = (): boolean => path.resolve(getDataRoot()) === root && options.capabilities?.supportsForEach === true
-    && batch.userId === 'default' && item.userId === 'default' && batch.toolName === batchTool && item.toolName === itemTool;
+  const { isolatedItemTool, recordItemCompletion, capacity } = options;
+  const { inspectStandaloneItemRecovery } = options.dependencies;
+  // Core freezes its execution ports at construction. A later flag change cannot install missing ports.
+  const configured = options.capabilities?.supportsForEach === true && capacity instanceof StandaloneItemCapacity
+    && !!batchTool?.trim() && !!itemTool?.trim()
+    && typeof options.onError === 'function' && typeof recordItemCompletion === 'function'
+    && typeof inspectStandaloneItemRecovery === 'function' && typeof isolatedItemTool === 'function'
+    && (options.ports === undefined || (typeof options.ports.worker?.execute === 'function'
+      && typeof options.ports.resolveIdentity === 'function'));
+  const authorized = (): boolean => {
+    try {
+      return configured && path.resolve(getDataRoot()) === root && options.capabilities?.supportsForEach === true
+        && batch.userId === 'default' && item.userId === 'default' && batch.toolName === batchTool && item.toolName === itemTool
+        && typeof batch.authorize === 'function' && typeof item.authorize === 'function'
+        && options.recordItemCompletion === recordItemCompletion
+        && options.dependencies.inspectStandaloneItemRecovery === inspectStandaloneItemRecovery
+        && options.isolatedItemTool === isolatedItemTool && item.isIsolatedTool(isolatedItemTool) === true;
+    } catch { return false; }
+  };
   let recoveryFailed = false;
   const host = new StandaloneBoardHost(contracts(root), {
     ...ports, root,
@@ -91,7 +113,7 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
       },
       standaloneItemHost: {
         userId: item.userId, toolName: itemTool,
-        isIsolatedTool: (execute): boolean => authorized() && item.isIsolatedTool(execute),
+        isIsolatedTool: (execute): boolean => execute === isolatedItemTool && authorized(),
         async authorize(scope, purpose, signal): Promise<StandaloneItemGrant | null> {
           const grant = authorized() ? await item.authorize(scope, purpose, signal) : null;
           return authorized() ? grant : null;
@@ -147,8 +169,9 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
     }
     checkRegistration();
     if (recoveryFailed) { throw new Error('协作启动核对未完成'); }
-    registration.ready = true;
     for (const target of recovered) { await registration.resume(target); }
+    checkRegistration();
+    registration.ready = true;
   }
   const ready = targets.length ? recover() : Promise.resolve();
   const settled = ready.catch(close);
@@ -169,6 +192,30 @@ export function boardStore(root = getDataRoot()): CollaborationExecutionStore {
 function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
   const registration = userId && hosts.get(scopeKey(root, userId));
   return registration && registration.ready && registration.current() ? registration.host : undefined;
+}
+
+// Keep the same registration and root through Core's asynchronous draft/snapshot reads.
+export function boardDefinitionHost(userId: string | null): {
+  capabilities: CollaborationExecutionCapabilities;
+  launchable(): ReturnType<typeof listLaunchableAgentCollaborations>;
+  publish(id: string): ReturnType<typeof publishAgentCollaboration>;
+} {
+  const root = path.resolve(getDataRoot());
+  const host = registeredHost(root, userId);
+  const capabilities = {
+    get supportsForEach(): boolean { return !!host && host === registeredHost(root, userId); },
+  };
+  return {
+    capabilities,
+    async launchable(): ReturnType<typeof listLaunchableAgentCollaborations> {
+      const data = await listLaunchableAgentCollaborations(root, undefined, capabilities);
+      if (root !== path.resolve(getDataRoot()) || (host && !capabilities.supportsForEach)) {
+        throw new Error('协作执行宿主已变更，请刷新清单');
+      }
+      return data;
+    },
+    publish: id => publishAgentCollaboration(id, root, undefined, capabilities),
+  };
 }
 
 // A client may select a run. Only its verified binding can supply the access scope.

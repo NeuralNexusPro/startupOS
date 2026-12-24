@@ -125,7 +125,7 @@ export async function controlledTools(root: string, count: number, lost?: number
     },
   };
   return {
-    dependencies, getAgent, getOrCreateAgent, starts, active, nextIssue, inputRoot, scans: () => scans, peak: () => peak,
+    dependencies, isolatedItemTool: execute, getAgent, getOrCreateAgent, starts, active, nextIssue, inputRoot, scans: () => scans, peak: () => peak,
     omitNextReport: () => { omitReport = true; },
     finish: (i: number) => gates[i - 1]!.resolve(),
     finishAll: () => gates.forEach(gate => gate.resolve()),

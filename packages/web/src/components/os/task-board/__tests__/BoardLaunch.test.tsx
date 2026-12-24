@@ -518,12 +518,22 @@ describe('ACB.9 后台批次', () => {
     workItems: [{ execution: { mode: 'forEach', maxConcurrency: 4 } }] } };
   const accepted = { status: 'accepted', ...ref, definitionVersion: 1 };
   const host = window as Window & { electron?: unknown };
+  type Command = { action: string };
+  const bridge = (dispatch: (command: Command) => Promise<typeof accepted>): {
+    collaboration: { dispatchStandaloneBatch(command: Command): Promise<unknown> };
+  } => ({
+    collaboration: {
+      dispatchStandaloneBatch: (command: Command): Promise<unknown> => command.action === 'launchable'
+        ? Promise.resolve({ status: 'launchable', data: published.map(item => ({ ...item, publishedAt: task.createdAt })) })
+        : dispatch(command),
+    },
+  });
   afterEach(() => { delete host.electron; vi.useRealTimers(); });
 
   it.each(['Web', '桌面'])('ACB.10-C7 %s 重试只提交打开详情时的版本，受理后只读刷新', async mode => {
     const failed = { ...task, id: 'run1:report', status: 'revision', acceptance: undefined, dependsOn: ['run1:model'] };
     const dispatch = vi.fn(async () => accepted);
-    if (mode === '桌面') {host.electron = { collaboration: { dispatchStandaloneBatch: dispatch } };}
+    if (mode === '桌面') {host.electron = bridge(dispatch);}
     let updated = false;
     const api = mockBoard(empty, (url, init) => {
       if (init?.method === 'POST') {return reply(accepted);}
@@ -583,7 +593,7 @@ describe('ACB.9 后台批次', () => {
 
   it('桌面已受理后，核对时遇到 404 仍保留原请求，重开核对不发送第二条命令', async () => {
     const dispatch = vi.fn(async () => accepted);
-    host.electron = { collaboration: { dispatchStandaloneBatch: dispatch } };
+    host.electron = bridge(dispatch);
     let readable = false;
     mockBoard(empty, url => url.includes('?requestId=') ? reply(batch, readable ? 200 : 404) : undefined);
     const first = render(<SupervisorTaskBoardWindow />);

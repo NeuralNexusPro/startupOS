@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { boardApi, BoardRequestError, type BoardTask, type LaunchRequest } from '../board';
+import { definitions } from '../definitions';
 
 const host = window as Window & { electron?: unknown };
 const dispatch = vi.fn();
@@ -38,6 +39,66 @@ afterEach(() => {
 });
 
 describe('看板后台命令的专用桌面桥', () => {
+  it('C7 编辑器查询、发布和看板发起使用同一专用桥，Next 只读回查原运行', async () => {
+    const signal = new AbortController().signal;
+    const input = request();
+    const target = { id: input.definitionId, version: input.version, name: '建模', deliveryCount: 3, publishedAt: '2026-12-25' };
+    const published = { ...target, status: 'published', deliveries: data.workItems };
+    dispatch.mockResolvedValueOnce({ status: 'capabilities', supportsForEach: true })
+      .mockResolvedValueOnce({ status: 'published', data: published })
+      .mockResolvedValueOnce({ status: 'launchable', data: [target] })
+      .mockResolvedValueOnce(accepted);
+    web.mockResolvedValueOnce(response());
+    expect(await definitions.capabilities(signal)).toEqual({ supportsForEach: true });
+    expect(await definitions.version(target.id, 'publish')).toEqual(published);
+    expect(await boardApi.targets()).toEqual([target]);
+    expect(await boardApi.launch(input)).toEqual(data);
+    expect(dispatch.mock.calls).toEqual([
+      [{ action: 'capabilities' }], [{ action: 'publish', id: target.id }], [{ action: 'launchable' }],
+      [{ action: 'launch', ...input }],
+    ]);
+    expect(web.mock.calls).toEqual([[`${runs}?requestId=${input.requestId}`, { cache: 'no-store' }]]);
+  });
+
+  it('C6 桌面不采信缺失或异常能力，不跨通道发布，不丢失字段错误', async () => {
+    const signal = new AbortController().signal;
+    const issues = [{ path: 'deliveries[1].execution.mode', message: '当前运行端暂不支持按需并发' }];
+    dispatch.mockResolvedValueOnce({ status: 'invalid', issues });
+    await expect(definitions.version('drawing', 'publish')).rejects.toMatchObject({ issues });
+    for (const reply of [
+      undefined, { status: 'uncertain' }, { status: 'ordinary' }, { supportsForEach: true },
+      { status: 'capabilities', supportsForEach: 'true' }, { status: 'rejected', code: 403 },
+    ]) {
+      dispatch.mockResolvedValue(reply);
+      await expect(definitions.capabilities(signal)).resolves.toEqual({ supportsForEach: false });
+      await expect(definitions.version('drawing', 'publish')).rejects.toThrow('未确认');
+      await expect(boardApi.targets()).rejects.toThrow();
+    }
+    dispatch.mockRejectedValueOnce(new Error('PRIVATE'));
+    await expect(definitions.version('drawing', 'publish')).rejects.toThrow('未确认');
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('已有人工验收交给桌面核对，只有明确的普通流程才走原 PATCH', async () => {
+    const approvalReceipt = { operationId: '', decision: 'approve' };
+    const reviewed = { ...data, revision: 11, workItems: [...data.workItems, { id: report.id, revision: 4, approvalReceipt }] };
+    dispatch.mockResolvedValueOnce(accepted).mockResolvedValueOnce({ status: 'ordinary' });
+    web.mockImplementationOnce(async () => {
+      approvalReceipt.operationId = dispatch.mock.calls[0]![0].operationId;
+      return response(reviewed);
+    }).mockResolvedValueOnce(response({ ...data, workItems: [] }));
+    expect(await boardApi.deliver(report, 'approve')).toEqual(reviewed);
+    await boardApi.deliver(report, 'approve');
+    const decision = { ...retry, action: 'decide', decision: 'approve' };
+    expect(dispatch.mock.calls).toEqual([[decision], [decision]]);
+    expect(web.mock.calls[0]).toEqual([`${runs}?definitionId=drawing&runId=run-1`, { cache: 'no-store' }]);
+    expect(JSON.parse(String(web.mock.calls[1]![1].body))).toEqual(decision);
+    dispatch.mockResolvedValueOnce(accepted);
+    web.mockResolvedValueOnce(response(reviewed));
+    await expect(boardApi.deliver(report, 'approve')).rejects.toMatchObject({ status: 503 });
+    expect(web).toHaveBeenCalledTimes(3);
+  });
+
   it('只发送约定字段，按请求和运行分别只读核对，不转发原始账本', async () => {
     dispatch.mockResolvedValue(accepted);
     web.mockImplementation(async () => response());
@@ -179,8 +240,14 @@ describe('看板后台命令的专用桌面桥', () => {
     expect(web.mock.calls.every(([, init]) => !init.method)).toBe(true);
   });
 
-  it.each(['absent', 'ordinary'])('普通单次命令保留 HTTP 发起和推进，环境 %s', async mode => {
-    if (mode === 'absent') { host.electron = { collaboration: {}, ipcRenderer: { invoke } }; }
+  it('桌面缺少专用桥时无法确认运行类型，不发起或推进', async () => {
+    host.electron = { collaboration: {}, ipcRenderer: { invoke } };
+    await expect(boardApi.launch(request())).rejects.toMatchObject({ status: 503 });
+    await expect(boardApi.advance(ref)).rejects.toMatchObject({ status: 503 });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('主进程确认普通单次后保留 HTTP 发起和推进', async () => {
     dispatch.mockResolvedValue({ status: 'ordinary' });
     const ordinary = { ...data, workItems: [] };
     web.mockImplementation(async () => response(ordinary));
@@ -190,7 +257,7 @@ describe('看板后台命令的专用桌面桥', () => {
     expect(web.mock.calls.map(([url, init]) => [url, init.method, JSON.parse(String(init.body))])).toEqual([
       [runs, 'POST', { action: 'launch', ...input }], [runs, 'PATCH', { action: 'advance', ...ref }],
     ]);
-    expect(dispatch).toHaveBeenCalledTimes(mode === 'absent' ? 0 : 2);
+    expect(dispatch).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -1,6 +1,6 @@
 # Epic ACB：构建 Agent 协作
 
-**状态：** In Progress（独立协作可从看板发起和验收，ACB.6–10 已通过本地联合验收，ACB.11 正在实施）
+**状态：** In Progress（独立协作可从看板发起和验收，ACB.6–11 已通过本地联合验收）
 **优先级：** High  
 **基线：** `origin/dev` `7b893d4`（2026-12-09）  
 **负责人：** 待分配
@@ -48,7 +48,7 @@
 | [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | Review · 一份有效清单生成可追溯的子项 | ACB.7 |
 | [ACB.9](story-ACB.9/README.md) | 限流调度、滚动补位与单项异常隔离 | Review · 后台按空位补入，异常仅影响当前项 | ACB.7、ACB.8 |
 | [ACB.10](story-ACB.10/README.md) | 逐项更新汇总工作台与整批交付 | Review · 先看全部条目，按项更新，通过验收后正式交付 | ACB.6、ACB.8、ACB.9 |
-| [ACB.11](story-ACB.11/README.md) | 单项补料重试与中断恢复 | In Progress · 续租、重启核对、定向补料和重试 | ACB.6、ACB.9、ACB.10 |
+| [ACB.11](story-ACB.11/README.md) | 单项补料重试与中断恢复 | Review · 续租、重启核对、定向补料和重试 | ACB.6、ACB.9、ACB.10 |
 
 ## 批量执行规划 · 2026-12-24
 
