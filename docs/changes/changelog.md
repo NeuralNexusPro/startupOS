@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-24 — fix：缩短普通助手窗口关闭时的等待（OS.26）
+
+**类型**：fix
+**影响模块**：packages/core/src/modules/memory-core、packages/core/src/lib/integrations/pi-agent、packages/desktop/scripts、AGENTS.md
+**摘要**：原先每个会话关闭时都会重读助手历史，并为每条证据重复写入整个记忆库及版本快照。现在只整理新增回合，合并同批写入，停止执行和保存完成后即可关窗。派生记忆在窗口释放后继续整理，取消、保存失败和重试沿用原流程。
+**版本**：[v0.6.4](releases/v0.6.4/changelog.md)
+
 ## 2026-12-24 — feat：普通助手支持多会话并发与关闭确认（OS.26）
 
 **类型**：feat
