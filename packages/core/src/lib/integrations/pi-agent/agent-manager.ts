@@ -12,6 +12,8 @@ import { getAgentToolsForScope } from './tools/index';
 import { createRuntimeModel } from './server-config';
 import { setToolContext, removeToolContext, getToolContextManager, type ToolExecutionContext } from './tools/context';
 import { bindToolsToSession } from './tools/bind-session';
+import { AssistantMaintenanceQueue } from './cognitive/assistant-maintenance';
+import type { CognitiveManager } from './cognitive/manager';
 import { detectCorrections } from './cognitive/pattern/correction-detector';
 import { getChannelMessageSource } from './channel-message-source';
 import type { RuntimeLLMConfig } from './llm-config';
@@ -27,9 +29,7 @@ import {
 import { loadFrozenSessionContext } from './session-prompt-context';
 import { loadAssetTools } from './tools/asset-runtime';
 
-type CognitiveSessionEndManager = {
-  on_session_end: (messages: unknown[]) => Promise<void>;
-};
+type CognitiveSessionEndManager = Pick<CognitiveManager, 'on_session_end' | 'bindAssistantWindow' | 'takeAssistantMaintenance'>;
 
 export type AgentMemoryOwnership = Omit<MemoryOwnershipContext, 'workingDirectory' | 'sessionId'>;
 
@@ -68,7 +68,7 @@ interface AgentEntry {
 export interface AgentManagerDependencies {
   initializeTools(): void;
   integrateMemory(agent: OriginOSAgent, sessionId: string, options: InProcessAgentOptions & { agentBaseDir: string }): Promise<{
-    cognitiveManager: import('./cognitive/manager').CognitiveManager;
+    cognitiveManager: CognitiveManager;
     memoryProvider: { system_prompt_block(): Promise<string> };
   }>;
 }
@@ -95,7 +95,13 @@ export interface RestoredAgentRuntime {
   historyMessageCount: number;
 }
 
+interface AssistantCognition {
+  memoryOwnership: AgentMemoryOwnership & { ownerDirectory: string };
+  observationContext: ObservationContext;
+}
+
 export interface AssistantRuntimeReservation {
+  readonly cognition: AssistantCognition;
   initialize<T>(operation: () => Promise<T>): Promise<T>;
   release(): void;
 }
@@ -138,6 +144,7 @@ export class AgentManager {
   private runtimeRestorePromises = new Map<string, Promise<RestoredAgentRuntime>>();
   private taskRuntimes = new Map<string, AgentTaskRuntimeCoordinator>();
   // These belong to the process-wide manager, including when Next loads separate route bundles.
+  private readonly maintenance = new AssistantMaintenanceQueue();
   private readonly reservations = new Map<string, AssistantRuntimeReservation>();
   private readonly initializing = new AsyncLocalStorage<{ id: string; owner: AssistantRuntimeReservation; active: boolean }>();
   private readonly pendingInitializations = new Map<string, number>();
@@ -157,12 +164,13 @@ export class AgentManager {
   }
 
   /** Claim before any file read. A legacy caller already creating or restoring an agent wins the race. */
-  reserveAssistantRuntime(id: string): AssistantRuntimeReservation | null {
+  reserveAssistantRuntime(id: string, cognition: AssistantCognition): AssistantRuntimeReservation | null {
     const key = runtimeKey(id);
     if (this.reservations.has(key) || this.pendingInitializations.has(key)
       || [...this.agents.keys(), ...this.taskRuntimes.keys()].some(other => runtimeKey(other) === key)) return null;
 
     const reservation: AssistantRuntimeReservation = {
+      cognition,
       initialize: async operation => {
         if (this.reservations.get(key) !== reservation) throw new Error('WINDOW_CONFLICT');
         const scope = { id, owner: reservation, active: true };
@@ -339,6 +347,9 @@ export class AgentManager {
       session.sessionId,
       session.projectContext.projectId,
       {
+        // A managed restore has no launcher. Use only the verified host reservation,
+        // never an owner or data root from a persisted message or the renderer.
+        ...this.reservations.get(runtimeKey(session.sessionId))?.cognition,
         systemPrompt: session.systemPrompt || undefined,
         sessionContext,
         agentType: session.agentType,
@@ -411,6 +422,7 @@ export class AgentManager {
       || !entry || entry.agent !== agent || entry.assistantWindow || agent.isBusy()) {
       throw new Error('WINDOW_CONFLICT');
     }
+    entry.cognitiveManager?.bindAssistantWindow(owner.cognition.memoryOwnership.ownerDirectory);
     entry.assistantWindow = true;
     entry.isWindowBound = true;
   }
@@ -564,7 +576,7 @@ export class AgentManager {
    */
   private subscribeInProcessCognitive(
     agent: OriginOSAgent,
-    cognitiveManager: { on_turn_end: (data: any) => Promise<void> },
+    cognitiveManager: Pick<CognitiveManager, 'on_turn_end'>,
     sessionId: string
   ): void {
     let turnCounter = 0;
@@ -576,25 +588,28 @@ export class AgentManager {
       if (typeof content === 'string') return content;
       if (Array.isArray(content)) {
         return content
-          .filter((b: any) => b.type === 'text' && b.text)
-          .map((b: any) => b.text)
+          .filter((block): block is { text: string } => block?.type === 'text' && typeof block.text === 'string' && !!block.text)
+          .map(block => block.text)
           .join(' ');
       }
       return '';
     };
 
-    const extractToolCalls = (event: any) =>
-      (event.toolResults ?? []).map((tr: any) => ({
+    const extractToolCalls = (event: Extract<AgentEvent, { type: 'turn_end' }>) =>
+      (event.toolResults ?? []).map(tr => ({
         name: tr.toolName ?? 'unknown',
         params: {},
         result: extractText(tr.content),
         success: !tr.isError,
       }));
 
-    agent.subscribe((event: any) => {
+    agent.subscribe(event => {
+      if (event.type !== 'message_end' && event.type !== 'turn_end') return;
+      const message = event.message;
+      const content = message && 'content' in message ? message.content : undefined;
       if (event.type === 'message_end') {
-        const role = event.message?.role;
-        const text = extractText(event.message?.content) || '';
+        const role = message?.role;
+        const text = extractText(content);
         if (role === 'user' && text) {
           lastUserMessage = text;
           lastSource = getChannelMessageSource();
@@ -605,7 +620,7 @@ export class AgentManager {
       }
 
       if (event.type === 'turn_end') {
-        const assistantMsg = lastAssistantMessage || extractText((event.message as any)?.content) || '';
+        const assistantMsg = lastAssistantMessage || extractText(content);
         const userMsg = lastUserMessage;
         const corrections: unknown[] = detectCorrections(userMsg);
         const now = Date.now();
@@ -624,7 +639,7 @@ export class AgentManager {
           },
           timestamp: Number.isFinite(observedAt) ? observedAt : now,
           source,
-        }).catch(err => console.error('[AgentManager] Cognitive sync_turn error:', err));
+        }).catch(() => console.warn('[AgentManager] COGNITIVE_SYNC_FAILED'));
         lastUserMessage = '';
         lastAssistantMessage = '';
         lastSource = undefined;
@@ -689,12 +704,21 @@ export class AgentManager {
   }
 
   /** A normal assistant close may still be cancelled if any peer fails to flush.
-   * Only the caller that owns the whole close operation may commit removeAgent. */
+   * Only the caller that owns the whole close operation may commit the release. */
   async prepareAssistantRelease(sessionId: string, agent: OriginOSAgent): Promise<boolean> {
     const entry = this.agents.get(sessionId);
     if (!entry?.assistantWindow || entry.agent !== agent || agent.isBusy()) return false;
     await this.flushCognitiveSessionEnd(entry);
     return this.agents.get(sessionId) === entry;
+  }
+
+  /** Called synchronously after every binding and the native window set passed revalidation. */
+  commitAssistantRelease(sessionId: string, agent: OriginOSAgent): boolean {
+    const entry = this.agents.get(sessionId);
+    if (!entry?.assistantWindow || entry.agent !== agent || !this.removeAgent(sessionId)) return false;
+    const batch = entry.cognitiveManager?.takeAssistantMaintenance();
+    if (batch) this.maintenance.enqueue(batch);
+    return true;
   }
 
   /**
@@ -738,6 +762,7 @@ export class AgentManager {
 			taskRuntime.destroy();
 		}
 		this.taskRuntimes.clear();
+		await this.maintenance.drain();
 	}
 
   private setCognitiveManager(agent: OriginOSAgent, cognitiveManager: CognitiveSessionEndManager): void {
@@ -754,11 +779,16 @@ export class AgentManager {
       return;
     }
 
+    if (entry.assistantWindow) {
+      // The preparation hook is still required and retryable, including for idle windows.
+      // The provider already owns the accepted turns. Avoid cloning restored history.
+      await cognitiveManager.on_session_end([]);
+      return;
+    }
     try {
       const state = await entry.agent.getSessionState();
       await cognitiveManager.on_session_end(state.messages ?? []);
     } catch (error) {
-      if (entry.assistantWindow) throw error;
       console.error(`[AgentManager] Cognitive session_end error for ${entry.sessionId}:`, error);
     }
   }

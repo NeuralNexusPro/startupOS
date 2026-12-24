@@ -40,19 +40,32 @@ export class RecallMemory {
     toolCalls?: Array<{ name: string; params?: unknown; result: string; success: boolean }>;
     timestamp?: number;
     source?: CommunicationSource;
-  }): void {
+  }): RecallEntry {
     const timestamp = data.timestamp ?? Date.now();
     const entry: RecallEntry = {
       turnNumber: data.turnNumber,
       summary: data.userMessage.slice(0, 200),
       userMessage: data.userMessage,
       assistantMessage: data.assistantMessage ?? '',
-      toolCalls: data.toolCalls ?? [],
+      toolCalls: data.toolCalls?.map((call) => ({ ...call })) ?? [],
       timestamp,
-      source: data.source ?? { sessionId: this.sessionId, observedAt: new Date(timestamp).toISOString() },
+      source: data.source
+        ? { ...data.source, sessionId: data.source.sessionId || this.sessionId }
+        : { sessionId: this.sessionId, observedAt: new Date(timestamp).toISOString() },
     };
-    this.entries.push(entry);
     this.historyStore.append(entry);
+    this.entries.push(entry);
+    return entry;
+  }
+
+  retainRecent(limit: number): void {
+    if (this.entries.length > limit) this.entries = this.entries.slice(this.entries.length - limit);
+  }
+
+  /** Context ends before the first pending append, even if newer turns arrive during analysis. */
+  recentBefore(first: RecallEntry, limit: number): RecallEntry[] {
+    const end = this.entries.lastIndexOf(first);
+    return end > 0 && limit > 0 ? this.entries.slice(Math.max(0, end - limit), end) : [];
   }
 
   /** 语义搜索对话历史（ONNX 可用时用余弦相似度，否则用 TF-IDF 向量余弦） */
@@ -70,7 +83,7 @@ export class RecallMemory {
           summary: entry.summary,
           text: entry.userMessage,
           timestamp: entry.timestamp,
-          source: entry.source,
+          source: entry.source && { ...entry.source },
         };
       })
     );
@@ -111,7 +124,7 @@ export class RecallMemory {
       summary: entry.summary,
       text: entry.userMessage,
       timestamp: entry.timestamp,
-      source: entry.source,
+      source: entry.source && { ...entry.source },
     };
   }
 }

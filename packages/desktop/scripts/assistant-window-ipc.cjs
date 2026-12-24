@@ -323,16 +323,23 @@ async function quit(host, model, modal, owner, sibling) {
   assert.equal(await closing, true, 'global stop/save or cleanup failed');
 }
 
-run(__filename, async () => {
-  const { app } = electron;
-  const profile = path.join(process.cwd(), 'profile');
-  app.setPath('userData', profile);
-  app.setPath('sessionData', profile);
-  app.setAppLogsPath(path.join(profile, 'logs'));
-  await app.whenReady();
-  assert.equal(app.getPath('userData'), profile);
-  const model = await provider();
-  const modal = dialogs();
-  const host = await desktop(model);
-  await exercise(host, model, modal);
-}, electron);
+function runDesktop(file, suite, setup = provider) {
+  run(file, async () => {
+    const { app } = electron;
+    const profile = path.join(process.cwd(), 'profile');
+    app.setPath('userData', profile);
+    app.setPath('sessionData', profile);
+    app.setAppLogsPath(path.join(profile, 'logs'));
+    await app.whenReady();
+    assert.equal(app.getPath('userData'), profile);
+    const model = await setup();
+    const modal = dialogs();
+    const host = await desktop(model);
+    await suite(host, model, modal);
+  }, electron);
+}
+
+// Electron's default app imports the entry module, so require.main can refer to its loader.
+const isEntry = file => require.main?.filename === file || process.argv.includes(file);
+if (isEntry(__filename)) runDesktop(__filename, exercise);
+module.exports = { isEntry, runDesktop, closeAndRead, mainDir };

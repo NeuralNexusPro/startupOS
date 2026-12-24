@@ -50,6 +50,7 @@ export class ArchivalMemory {
   private entriesFile: string;
   private indexFile: string;
   private indexReady = false;
+  private entriesVersion?: string;
   private indexBuildPromise: Promise<void> | null = null;
 
   constructor(agentDir: string) {
@@ -59,24 +60,39 @@ export class ArchivalMemory {
     this.hnswIndex = new HNSWIndex({ m: 16, efConstruction: 200 });
     this.ensureStoreDir();
     this.loadFromDisk();
+    this.entriesVersion = this.readVersion();
+  }
+
+  private readVersion(): string | undefined {
+    const stat = fs.statSync(this.entriesFile, { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
+  }
+
+  /** An embedding may finish after a reopened window has already changed the archive. */
+  private refreshIfChanged(): boolean {
+    const version = this.readVersion();
+    if (this.entriesVersion === version) return false;
+    this.entries = [];
+    this.hnswIndex = new HNSWIndex({ m: 16, efConstruction: 200 });
+    this.indexReady = false;
+    this.loadFromDisk();
+    this.entriesVersion = version;
+    return true;
   }
 
   /** 写入一条新记忆 */
-  async insert(text: string, tags?: string[]): Promise<string> {
-    const id = `arch-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+  async insert(text: string, tags?: string[], entryId?: string): Promise<string> {
+    const id = entryId ?? `arch-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
     const embedding = await embeddingEngine.encode(text);
-    const quantized = new Int8Array(embedding.length);
-    for (let i = 0; i < embedding.length; i++) {
-      const v = embedding[i] ?? 0;
-      quantized[i] = v > 0 ? Math.min(127, Math.round(v * 127)) : Math.max(-128, Math.round(v * 127));
-    }
+    this.refreshIfChanged();
+    if (entryId && this.getEntryById(entryId)) return entryId;
 
     const entry: ArchivalEntry = {
       id,
       text,
       tags: tags ?? [],
       createdAt: Date.now(),
-      embedding: quantized,
+      embedding: this.quantize(embedding),
     };
 
     this.entries.push(entry);
@@ -140,6 +156,7 @@ export class ArchivalMemory {
 
   /** 删除条目 */
   delete(id: string): boolean {
+    this.refreshIfChanged();
     const idx = this.entries.findIndex((e) => e.id === id);
     if (idx === -1) return false;
     this.entries.splice(idx, 1);
@@ -161,6 +178,7 @@ export class ArchivalMemory {
 
   /** 持久化到磁盘 */
   async persist(): Promise<void> {
+    if (this.refreshIfChanged()) return;
     // entries.jsonl
     const lines = this.entries.map((e) => {
       const timestamp = new Date(e.createdAt).toISOString();
@@ -172,6 +190,7 @@ export class ArchivalMemory {
       });
     }).join('\n');
     fs.writeFileSync(this.entriesFile, lines + '\n', 'utf-8');
+    this.entriesVersion = this.readVersion();
 
     // hnsw-index.bin (JSON serialized for now)
     const indexData = JSON.stringify(this.hnswIndex.toJSON());
@@ -279,8 +298,8 @@ export class ArchivalMemory {
       changed = true;
     }
 
-    if (changed) {
-      await this.persist();
+    if (changed && !this.refreshIfChanged()) {
+      fs.writeFileSync(this.indexFile, JSON.stringify(this.hnswIndex.toJSON()), 'utf-8');
     }
   }
 

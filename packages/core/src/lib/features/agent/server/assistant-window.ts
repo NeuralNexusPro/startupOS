@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { AgentSession, SessionListItem } from '../../../../types/agent';
-import { getAgentsDataDir } from '../../../paths';
+import { ObservationPolicyResolver } from '../../../../modules/memory-core';
+import { getAgentsDataDir, getDataRoot } from '../../../paths';
 import type { AssistantRuntimeReservation } from '../../../integrations/pi-agent/agent-manager';
 import {
   assistantTurnRef, assistantWindowFailure, assistantWindowSuccess, parseAssistantWindowRequest,
@@ -282,7 +283,16 @@ class AssistantWindowService {
   private reserve(window: WindowState, id: string) {
     const name = key(id);
     requireWindow(!this.owners.has(name) && !this.legacy.has(name), 'WINDOW_CONFLICT');
-    const reservation = agentManager.reserveAssistantRuntime(id);
+    const { entryId } = window.host.scope;
+    const reservation = agentManager.reserveAssistantRuntime(id, {
+      memoryOwnership: {
+        ownerScope: 'agent', ownerId: entryId, userId: 'default', dataRoot: getDataRoot(),
+        ownerDirectory: path.join(getAgentsDataDir(), entryId),
+      },
+      observationContext: new ObservationPolicyResolver().resolve({
+        entryType: 'role-agent', sessionId: id, agentId: entryId,
+      }),
+    });
     requireWindow(reservation, 'WINDOW_CONFLICT');
     this.owners.set(name, { window, reservation });
     return reservation;
@@ -323,7 +333,7 @@ class AssistantWindowService {
       requireWindow(stored, 'NOT_FOUND');
       validateSession(stored, scope, id);
       const projection = createRestoreAgentSessionResult(stored, { entryId: scope.entryId, entryType: scope.entryType, projectId: scope.projectId, sessionId: id });
-      const directory = path.join(getAgentsDataDir(), scope.entryId);
+      const directory = reservation.cognition.memoryOwnership.ownerDirectory;
       // Never install private modules or read images from an arbitrary persisted/renderer path.
       requireWindow(!projection.workingDirectory || path.resolve(projection.workingDirectory) === directory, 'OWNERSHIP_MISMATCH');
       const trusted = { ...stored, projectContext: { ...stored.projectContext, currentPath: directory, outputDir: undefined } };
@@ -424,7 +434,7 @@ class AssistantWindowService {
 
   private commitRelease(window: WindowState, session: AssistantWindowSession, deleting = false): void {
     session.releasing = true;
-    agentManager.removeAgent(session.id);
+    requireWindow(agentManager.commitAssistantRelease(session.id, session.agent), 'RELEASE_FAILED');
     window.sessions.delete(session.id);
     if (window.selected === session.id) window.selected = undefined;
     if (!deleting) this.unreserve(window, session.id);

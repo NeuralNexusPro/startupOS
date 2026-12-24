@@ -102,6 +102,7 @@ export async function ingestReflectionToArchival(
     lesson: string;
     tryNextTime: string;
   },
+  id?: string,
 ): Promise<string | null> {
   const text = `失败场景: ${data.scene}\n` +
     `失败原因: ${data.failureReason}\n` +
@@ -110,8 +111,7 @@ export async function ingestReflectionToArchival(
 
   const tags = ['reflection', ...data.toolChain, ...extractSceneTags(data.scene)];
 
-  const id = await archival.insert(text, tags);
-  return id;
+  return archival.insert(text, tags, id);
 }
 
 /**

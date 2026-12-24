@@ -10,6 +10,7 @@ import {
   type AssistantWindowIdentityV1, type AssistantWindowResponseV1,
 } from '../../../../integrations/pi-agent/assistant-window';
 import type { AssistantWindowHost, AssistantWindowOptions } from '../index';
+import type { MemoryCore } from '../../../../../modules/memory-core';
 
 import { getModel } from '@originos/pi-agent-adapter/ai';
 
@@ -22,6 +23,8 @@ const { launch } = await import('../../../services/launcher');
 const { getToolContext } = await import('../../../../integrations/pi-agent/tools/context');
 const frozenContext = await import('../../../../integrations/pi-agent/session-prompt-context');
 const { SessionManager, createAssistantWindowState } = await import('../../../../integrations/pi-agent/hooks');
+const { MemoryProvider, HistoryStore } = await import('../../../../../modules/memory-core');
+const { PatternProvider } = await import('../../cognitive/pattern');
 const scope = { projectId: 'assistant', entryId: 'assistant', entryType: 'agent' as const };
 const hosts: AssistantWindowHost[] = [];
 let sequence = 0;
@@ -114,6 +117,22 @@ function send(c: ReturnType<typeof client>, id: string, fields = {}, options: As
   return { target, events, accepted, settled, body };
 }
 
+// Emit the Pi lifecycle from the prompt's async context, including the turn receipt.
+async function completeTurn(c: ReturnType<typeof client>, id: string) {
+  const p = provider(id);
+  p.prompt.mockImplementationOnce(async () => {
+    p.pi.emit({ type: 'message_end', message: { role: 'user', content: '你好' } });
+    const message = { role: 'assistant', content: [{ type: 'text', text: '收到' }], stopReason: 'stop' };
+    p.pi.emit({ type: 'message_end', message });
+    p.pi.emit({ type: 'turn_end', message, toolResults: [] });
+    p.pi.emit({ type: 'agent_end', messages: [message] });
+  });
+  const turn = send(c, id);
+  await turn.accepted;
+  await turn.settled.promise;
+  return p;
+}
+
 const read = async (id: string) => (await store.getSession(id, scope.projectId))!;
 beforeAll(async () => {
   await mkdir(path.join(root, 'agents', scope.entryId), { recursive: true });
@@ -171,6 +190,117 @@ describe('OS.26 production assistant window service', () => {
       expect(JSON.stringify(turn.events)).not.toMatch(/windowToken|hidden/);
     }
     expect((await c.close()).outcome).toBe('closed');
+  });
+
+  it('T14 skips both providers and history projection on idle create and restore, keeping the retryable hook', async () => {
+    const c = await issue();
+    const a = randomUUID(), b = randomUUID();
+    await c.open(a);
+    await c.open(b);
+    const first = sessionEnd(a);
+    const state = vi.spyOn(agentManager.getAgent(a)!, 'getSessionState');
+    const memory = vi.spyOn(MemoryProvider.prototype, 'on_session_end').mockResolvedValue(null);
+    const pattern = vi.spyOn(PatternProvider.prototype, 'on_session_end').mockResolvedValue(undefined);
+    const history = vi.spyOn(HistoryStore.prototype, 'readAll');
+    expect(await c.close()).toMatchObject({ outcome: 'closed' });
+    expect(first.mock.calls).toEqual([[[]]]);
+    expect(state).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+
+    await store.addMessage(a, { role: 'user', content: '只查看已保存历史' }, scope.projectId);
+    const next = await issue();
+    expect((await next.open(a, true)).messages).toHaveLength(1);
+    history.mockClear();
+    const restoredState = vi.spyOn(agentManager.getAgent(a)!, 'getSessionState');
+    expect(await next.close()).toMatchObject({ outcome: 'closed' });
+    await agentManager.shutdown();
+    expect(restoredState).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+    expect(memory).not.toHaveBeenCalled();
+    expect(pattern).not.toHaveBeenCalled();
+  });
+
+  it('T14 closes, reopens and closes the same history during slow analysis, keeping all three new sources', async () => {
+    const c = await issue();
+    const id = randomUUID();
+    await c.open(id);
+    const entered = gate(), finish = gate();
+    const sync = vi.spyOn(MemoryProvider.prototype, 'sync_turn');
+    const pattern = vi.spyOn(PatternProvider.prototype, 'on_session_end').mockResolvedValue(undefined);
+    const owners: unknown[] = [];
+    const memory = vi.spyOn(MemoryProvider.prototype, 'on_session_end').mockImplementation(async function (
+      this: InstanceType<typeof MemoryProvider>,
+    ) {
+      owners.push((Reflect.get(this, 'core') as MemoryCore).ownership);
+      entered.open();
+      await finish.promise;
+      return null;
+    });
+    const first = await completeTurn(c, id);
+    const second = await completeTurn(c, id);
+    const history = vi.spyOn(HistoryStore.prototype, 'readAll');
+    try {
+      expect(await c.close({ timeoutMs: 250 })).toMatchObject({ outcome: 'closed' });
+      expect(service.isManaged(id)).toBe(false);
+      expect(agentManager.hasAgent(id)).toBe(false);
+      expect(getToolContext(id)).toEqual({});
+      await entered.promise;
+      expect(history).not.toHaveBeenCalled();
+      const next = await issue();
+      expect((await next.open(id, true)).messages).toHaveLength(4);
+      history.mockClear();
+      const third = await completeTurn(next, id);
+      expect(await next.close({ timeoutMs: 250 })).toMatchObject({ outcome: 'closed' });
+      expect(history).not.toHaveBeenCalled();
+      expect(memory).toHaveBeenCalledOnce();
+      expect(pattern).not.toHaveBeenCalled();
+      expect([first, second, third].map(p => p.prompt.mock.calls.length)).toEqual([1, 1, 1]);
+      const saved = await read(id);
+      const draining = vi.fn();
+      const shutdown = agentManager.shutdown().then(draining);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(draining).not.toHaveBeenCalled();
+      finish.open();
+      await shutdown;
+      expect(memory.mock.calls).toEqual([[[], { incremental: true }], [[], { incremental: true }]]);
+      expect(pattern).toHaveBeenCalledTimes(2);
+      expect(owners).toEqual([0, 1].map(() => expect.objectContaining({
+        sessionId: id, ownerScope: 'agent', ownerId: scope.entryId, ownerDirectory: path.join(root, 'agents', scope.entryId),
+      })));
+      expect(sync.mock.calls.map(([turn]) => turn.source)).toEqual(saved.messages.filter(m => m.role === 'user')
+        .map(m => expect.objectContaining({ sessionId: id, messageId: m.id })));
+      expect(sync.mock.calls.map(([turn]) => turn.turnNumber)).toEqual([1, 2, 1]);
+      expect((await read(id)).messages).toEqual(saved.messages);
+      expect(agentManager.hasAgent(id)).toBe(false);
+    } finally { finish.open(); }
+  });
+
+  it('T14 never starts analysis on cancellation or a failed peer, and coalesces repeated retries', async () => {
+    const host = { kind: 'electron' as const, nativeWindowId: 1, instanceId: randomUUID(), scope };
+    const a = await issue(host), b = await issue({ ...host, nativeWindowId: 2, instanceId: randomUUID() });
+    const id = randomUUID(), peer = randomUUID();
+    await a.open(id);
+    await b.open(peer);
+    const memory = vi.spyOn(MemoryProvider.prototype, 'on_session_end').mockResolvedValue(null);
+    const pattern = vi.spyOn(PatternProvider.prototype, 'on_session_end').mockResolvedValue(undefined);
+    const prepare = sessionEnd(id);
+    const failed = sessionEnd(peer).mockRejectedValueOnce(new Error('private'));
+    await completeTurn(a, id);
+    await service.prepareNativeClose().finish('cancel');
+    expect(prepare).not.toHaveBeenCalled();
+    const plan = service.prepareNativeClose();
+    expect((await plan.finish('confirm')).map(item => item.result.outcome)).toEqual(['incomplete', 'incomplete']);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(memory).not.toHaveBeenCalled();
+    expect(pattern).not.toHaveBeenCalled();
+    expect(service.isManaged(id)).toBe(true);
+    const retries = await Promise.all([plan.finish('retry'), plan.finish('retry')]);
+    expect(retries.flat().every(item => item.result.outcome === 'closed')).toBe(true);
+    await agentManager.shutdown();
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(failed).toHaveBeenCalledTimes(2);
+    expect(memory).toHaveBeenCalledOnce();
+    expect(pattern).toHaveBeenCalledOnce();
   });
 
   it('T05 registers before first await, rejects duplicates and quarantines late stop and event batches', async () => {
@@ -402,7 +532,7 @@ describe('OS.26 production assistant window service', () => {
     const p = provider(id);
     const gateWrite = gate();
     const save = store.saveAssistantTurn.bind(store);
-    vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args) => {
+    vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args: Parameters<typeof save>) => {
       await gateWrite.promise;
       return save(...args);
     });
@@ -500,10 +630,13 @@ describe('OS.26 production assistant window service', () => {
     await c.open(id);
     const p = provider(id);
     const save = store.saveAssistantTurn.bind(store);
+    const memory = vi.spyOn(MemoryProvider.prototype, 'on_session_end').mockResolvedValue(null);
+    const pattern = vi.spyOn(PatternProvider.prototype, 'on_session_end').mockResolvedValue(undefined);
     const turn = send(c, id);
     await p.entered.promise;
+    p.pi.emit({ type: 'turn_end', message: { role: 'assistant', content: [] }, toolResults: [] });
     p.delta('部分内容');
-    const writes = vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args) => {
+    const writes = vi.spyOn(store, 'saveAssistantTurn').mockImplementationOnce(async (...args: Parameters<typeof save>) => {
       await save(...args);
       throw new Error('private');
     });
@@ -511,11 +644,17 @@ describe('OS.26 production assistant window service', () => {
     expect(await c.close()).toMatchObject({ outcome: 'incomplete', results: [{ state: 'save_failed', code: 'SAVE_FAILED' }] });
     expect(turn.events.some(e => e.type === 'settled')).toBe(false);
     expect(service.isManaged(id)).toBe(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(memory).not.toHaveBeenCalled();
+    expect(pattern).not.toHaveBeenCalled();
     expect(await c.call('retry', { closeId, revision })).toMatchObject({ outcome: 'closed' });
     expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
     expect(turn.events.filter(event => event.type === 'settled')).toHaveLength(1);
     expect((await read(id)).messages.map(m => m.content)).toEqual(['你好', '部分内容']);
     expect(p.abort).toHaveBeenCalledTimes(1);
+    await agentManager.shutdown();
+    expect(memory).toHaveBeenCalledOnce();
+    expect(pattern).toHaveBeenCalledOnce();
   });
 
   it('T10 interrupts live pi-tasks planning before task_plan can be invoked', async () => {
@@ -525,7 +664,7 @@ describe('OS.26 production assistant window service', () => {
     const p = provider(id);
     const planning = gate(), release = gate();
     const save = store.updateSession.bind(store);
-    vi.spyOn(store, 'updateSession').mockImplementation(async (...args) => {
+    vi.spyOn(store, 'updateSession').mockImplementation(async (...args: Parameters<typeof save>) => {
       if (args[1].taskRuntime?.execution.status === 'planning') {
         planning.open();
         await release.promise;
@@ -864,14 +1003,15 @@ describe('OS.26 production assistant window service', () => {
     const wrappedLaunch: typeof launch = async input => {
       const result = await launch(input);
       const agent = agentManager.getAgent(id)!;
-      const [tool] = bindToolsToSession([{
+      const controlled = {
         name: 'controlled', label: 'controlled', description: 'fixture', parameters: {},
         async execute() {
           issued.open();
           await runManagedOperation(() => release.promise);
           return { content: [], details: {} };
         },
-      }], id);
+      };
+      const [tool] = bindToolsToSession([controlled], id);
       agent.setTools([tool as never]);
       return result;
     };
@@ -956,7 +1096,7 @@ describe('OS.26 production assistant window service', () => {
     const preview = await c.call('preflight');
     const update = store.updateSession.bind(store);
     let failure = true;
-    vi.spyOn(store, 'updateSession').mockImplementation(async (...args) => {
+    vi.spyOn(store, 'updateSession').mockImplementation(async (...args: Parameters<typeof update>) => {
       if (failure && args[1].taskRuntime?.execution.status === 'paused') {
         failure = false;
         return null;

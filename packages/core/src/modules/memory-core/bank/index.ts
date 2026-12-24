@@ -1,4 +1,4 @@
-export { CognitionBank, resolveCognitionBankDirectory } from './cognition-bank';
+export { CognitionBank, resolveCognitionBankDirectory, type BankInput } from './cognition-bank';
 export { ObservationPolicyResolver } from './observation-policy';
 export { ObservationEngine } from './observation-engine';
 export { MentalModelStore, readGlobalUserProfileSnapshot } from './mental-model-store';
