@@ -1,5 +1,5 @@
 import './setup-data-root';
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
@@ -66,6 +66,7 @@ let trayManager: TrayManager | null = null;
 let shortcutManager: ShortcutManager | null = null;
 let autoUpdaterManager: AutoUpdaterManager | null = null;
 let desktopSchedulerService: DesktopSchedulerService | null = null;
+let collaborationService: CollaborationService | null = null;
 let perceptionPluginHost: PerceptionPluginHostService | null = null;
 let rendererServerProcess: ChildProcess | null = null;
 let packagedRendererUrlPromise: Promise<string> | null = null;
@@ -448,8 +449,10 @@ app.whenReady().then(() => {
   const jevProviderService = new JevProviderService();
   ipcServices.push(jevProviderService);
   ipcServices.push(new OntologyDataService());
-  ipcServices.push(new CollaborationService());
-  registerStandaloneWorkerSessionIpc(event => windowManager?.isTaskBoardSender(event) === true);
+  const isTaskBoardSender = (event: IpcMainInvokeEvent) => windowManager?.isTaskBoardSender(event) === true;
+  // No production batch grant until lease supervision and recovery are wired.
+  collaborationService = new CollaborationService(isTaskBoardSender);
+  registerStandaloneWorkerSessionIpc(isTaskBoardSender);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();
   const ontologyCrossPackageIpc = new OntologyCrossPackageIpcController({
     ipc: ipcMain,
@@ -558,6 +561,7 @@ function stopRendererServer(): Promise<void> {
 
 function prepareForExit(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
+  collaborationService?.dispose();
   processHealthMonitor.stop();
   windowManager?.closeAllWindows();
   localFileSystem?.dispose();

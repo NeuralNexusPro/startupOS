@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.27
+**版本：** 2.6.28
 **日期：** 2026-12-25
 **状态：** 强制执行
 
@@ -687,6 +687,7 @@ CognitiveManager
 - 子项认领统一调用 Core 的 `claimStandaloneItems`。宿主注入 `standaloneBatchHost` 与 `standaloneItemHost`，以运行和工作项的预期版本参与竞争。按冻结上限扣除正在执行和失联的子项，再受宿主剩余容量限制。只有本次新增的认领允许在锁外启动 Worker。回写按持有者、尝试、子项版本和租约复核，通过 `submitStandaloneItemResult` 提交产物或用 `recordStandaloneItemIssue` 记录异常。过期和失联均不能证明 Worker 已停止。
 - `startStandaloneItems` 只派发本次新认领的子项。各项独立确认会话、核验回执和落账。工具已启动后，只有与原尝试匹配的受信工具回执或宿主退出报告能证明失败或缺料并释放名额。不得从异常文本或模型回复推断外部工具已经退出。写锁冲突只重试同一次写入，禁止因此重新调用模型。
 - 独立批量协作由长驻服务按数据根和授权范围持有 Core 的 `StandaloneBoardHost`。仅在显式命令下登记运行。查询、切换或关闭窗口不得触发派发或关闭宿主。受同一进程内资源限制的运行共享 `StandaloneItemCapacity`，跨进程的节点上限由账本核验。服务关停调用 `close()` 停止新认领，未确认退出的尝试仍须核对。
+- 桌面端批量命令只走看板专用的 `window.electron.collaboration.dispatchStandaloneBatch`。主进程核对发送方、数据根与冻结计划，仅受信主进程可安装执行宿主。只有明确返回 `ordinary` 时才沿用普通命令入口。回执未决时只读核对，禁止自动跨通道重发。
 - 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
 
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
@@ -1305,7 +1306,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-25（v2.6.27，限定独立协作后台宿主、容量和关停边界）
+**最后更新：** 2026-12-25（v2.6.28，限定桌面批量命令的发送方、授权和回执）
+
+**历史更新：** 2026-12-25（v2.6.27，限定独立协作后台宿主、容量和关停边界）
 
 **历史更新：** 2026-12-25（v2.6.26，限定协作子项退出证明与重试边界）
 

@@ -10,7 +10,7 @@ import type {
   ProjectTaskSubscriptionTermination,
 } from '@originos/core/lib/features/project';
 
-import { IPC_CHANNELS } from './ipc-protocol';
+import { IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult } from './ipc-protocol';
 
 type IpcListener = (...args: unknown[]) => void;
 type ProjectTaskListener = (
@@ -80,7 +80,8 @@ function subscribeAssistant(
 }
 
 function assertGenericChannel(channel: string): void {
-  if (typeof channel !== 'string' || channel === IPC_CHANNELS.COLLAB_WORKER_SESSION_READ) {
+  if (typeof channel !== 'string' || channel === IPC_CHANNELS.COLLAB_WORKER_SESSION_READ
+    || channel === IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH) {
     throw new Error('Unsupported IPC channel');
   }
 }
@@ -88,6 +89,14 @@ function assertGenericChannel(channel: string): void {
 const electronApi = {
   isElectron: true,
   collaboration: {
+    async dispatchStandaloneBatch(command: StandaloneBatchCommand): Promise<StandaloneBatchResult> {
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH, command);
+      } catch {
+        // A disconnected renderer cannot tell whether the main process committed the command.
+        return { status: 'uncertain' };
+      }
+    },
     async readStandaloneWorkerSession(query: StandaloneWorkerSessionQuery): Promise<StandaloneWorkerSessionResult> {
       try {
         return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_WORKER_SESSION_READ, query);

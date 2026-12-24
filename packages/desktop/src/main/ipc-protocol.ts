@@ -1,3 +1,15 @@
+import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+
+export type StandaloneBatchCommand =
+  | ({ action: 'launch' } & BoardLaunchRequest)
+  | { action: 'advance'; definitionId: string; runId: string };
+
+export type StandaloneBatchResult =
+  | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }
+  | { status: 'ordinary' }
+  | { status: 'rejected'; code: 400 | 403 | 409 | 503 }
+  | { status: 'uncertain' };
+
 export const IPC_CHANNELS = {
   WINDOW_CREATE: 'window:create',
   WINDOW_CLOSE: 'window:close',
@@ -156,6 +168,7 @@ export const IPC_CHANNELS = {
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
   COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
+  COLLAB_STANDALONE_BATCH_DISPATCH: 'collaboration:standalone-batch:dispatch',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',
   TASTE_DETECTION_START: 'taste:detection:start',
