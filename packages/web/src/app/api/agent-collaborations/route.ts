@@ -1,8 +1,26 @@
 import { NextResponse } from 'next/server';
 
-import { AgentCollaborationValidationError, getPublishedAgentCollaboration, getPublishedAgentCollaborationExecutionPlan, listAgentCollaborations, listLaunchableAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import {
+  AgentCollaborationValidationError, getPublishedAgentCollaboration, getPublishedAgentCollaborationExecutionPlan,
+  listAgentCollaborations, listLaunchableAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration,
+  saveAgentCollaboration, type AgentCollaborationDefinition, type CollaborationExecutionCapabilities,
+} from '@originos/core/lib/features/agent-collaboration';
 
 export const dynamic = 'force-dynamic';
+
+// ACB.11 接通运行端后，在此使用与发起和恢复相同的宿主能力。请求和草稿均无权提供能力。
+const hostCapabilities: CollaborationExecutionCapabilities = Object.freeze({ supportsForEach: false });
+
+async function readHostView(view: 'capabilities' | 'launchable', params: URLSearchParams): Promise<NextResponse> {
+  if (params.size !== 1) {
+    const error = view === 'capabilities' ? '协作执行能力查询参数无效' : '可发起协作查询参数无效';
+    return NextResponse.json({ error }, { status: 400 });
+  }
+  if (view === 'capabilities') {
+    return NextResponse.json({ data: hostCapabilities }, { headers: { 'Cache-Control': 'no-store' } });
+  }
+  return NextResponse.json({ data: await listLaunchableAgentCollaborations(undefined, undefined, hostCapabilities) });
+}
 
 export async function GET(request: Request): Promise<NextResponse> {
   try {
@@ -11,11 +29,8 @@ export async function GET(request: Request): Promise<NextResponse> {
     if (searchParams.getAll('view').length > 1) {
       return NextResponse.json({ error: '协作查询方式无效' }, { status: 400 });
     }
-    if (view === 'launchable') {
-      if (searchParams.size !== 1) {
-        return NextResponse.json({ error: '可发起协作查询参数无效' }, { status: 400 });
-      }
-      return NextResponse.json({ data: await listLaunchableAgentCollaborations() });
+    if (view === 'capabilities' || view === 'launchable') {
+      return await readHostView(view, searchParams);
     }
     if (view === 'published' || view === 'plan') {
       const id = searchParams.get('id') ?? '';
@@ -47,8 +62,9 @@ export async function PATCH(request: Request): Promise<NextResponse> {
   try {
     const body = await request.json() as { id?: string; action?: string };
     if (!body || typeof body.id !== 'string') {return NextResponse.json({ error: '协作 ID 无效' }, { status: 400 });}
-    // Publish the stored draft by ID. Only the host can supply execution capabilities.
-    if (body.action === 'publish') {return NextResponse.json({ data: await publishAgentCollaboration(body.id) });}
+    if (body.action === 'publish') {
+      return NextResponse.json({ data: await publishAgentCollaboration(body.id, undefined, undefined, hostCapabilities) });
+    }
     if (body.action === 'revise') {return NextResponse.json({ data: await reviseAgentCollaboration(body.id) });}
     return NextResponse.json({ error: '操作无效' }, { status: 400 });
   } catch (error) {

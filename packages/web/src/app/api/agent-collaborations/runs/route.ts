@@ -43,10 +43,13 @@ export async function GET(request: Request): Promise<NextResponse> {
   }
 }
 
+function validationErrorResponse(error: AgentCollaborationValidationError): NextResponse {
+  return NextResponse.json({ error: error.message, issues: error.issues }, { status: 400 });
+}
+
 // Only explicit pre-reservation failures are safe to report as not accepted.
 function launchFailureStatus(error: unknown): number {
   if (error instanceof BoardRequestConflictError) {return 409;}
-  if (error instanceof AgentCollaborationValidationError) {return 400;}
   if (error instanceof Error && (
     error.message === '已发布的协作版本不存在' || error.message === '只能从已发布的交付契约启动协作'
     || error.message.endsWith(' 的 Agent 类型不可运行') || error.message.includes('.agentId: 所选 Agent 不存在')
@@ -68,6 +71,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       const { ledger, replayed } = await launchStandaloneBoardRun(store(), input);
       return NextResponse.json({ data: ledger }, { status: replayed ? 200 : 201 });
     } catch (error) {
+      if (error instanceof AgentCollaborationValidationError) {return validationErrorResponse(error);}
       return NextResponse.json({ error: error instanceof Error ? error.message : '无法发起协作任务' }, {
         status: launchFailureStatus(error),
       });
@@ -80,6 +84,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const binding = await prepareAgentCollaborationRun(definitionId, version);
     return NextResponse.json({ data: await store().createStandaloneRunLedger(definitionId, binding.runId) }, { status: 201 });
   } catch (error) {
+    if (error instanceof AgentCollaborationValidationError) {return validationErrorResponse(error);}
     return NextResponse.json({ error: error instanceof Error ? error.message : '无法准备协作运行' }, { status: 400 });
   }
 }
@@ -121,6 +126,9 @@ export async function PATCH(request: Request): Promise<NextResponse> {
     }
     return NextResponse.json({ error: '协作运行操作无效' }, { status: 400 });
   } catch (error) {
+    if (body.action !== 'decide' && error instanceof AgentCollaborationValidationError) {
+      return validationErrorResponse(error);
+    }
     return NextResponse.json({ error: error instanceof Error ? error.message : '协作运行操作失败' }, { status: body.action === 'advance' ? 500 : 409 });
   }
 }

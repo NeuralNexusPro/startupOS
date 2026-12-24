@@ -26,6 +26,12 @@ type DeliveryExecution =
 
 `inspectStandaloneRunWithBinding` 允许只读查看。`inspectStandaloneRunForExecution` 在普通执行前检查整份计划。即使当前选中的是普通上游节点，只要宿主不能执行后续逐项节点，也不能启动 Worker。准备账本、认领、确认、提交、失败记录和验收在写入前复核执行能力。测试可注入能力准备快照，逐项父节点不得交给单次执行器。
 
+### 编辑状态
+
+`definitions.capabilities(signal)` 读取 `GET /api/agent-collaborations?view=capabilities`。能力响应与发布、可发起列表使用同一个宿主设置，失败或缺少支持声明时默认关闭。保存定义不携带能力标志。
+
+`concurrencyInputs` 按节点 ID 保存输入原文，允许在编辑中短暂清空。仅合法值写回交付定义。保存与发布复核原文，禁止用先前合法值替代当前非法输入。撤销和重做同时恢复定义与输入，不持久化缓冲或修改布局。
+
 ## 性能与安全
 
 校验不读取文件或启动 Agent。发布时只处理节点与边，不按输入量预生成节点。服务器用正安全整数校验，排除隐式转换和无界并发分配。

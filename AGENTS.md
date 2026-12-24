@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.18
+**版本：** 2.6.19
 **日期：** 2026-12-24
 **状态：** 强制执行
 
@@ -678,7 +678,7 @@ CognitiveManager
 
 - `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
 - 单次交付按认领操作登记 `workerAttempts`。预期会话号只用于启动核对，确认后仍需验证访问权限和会话归属。失败或重试保留旧尝试，禁止用看板运行号代替执行会话号。见 [ACB.6 架构](docs/specs/epic-ACB/story-ACB.6/architecture.md)。
-- 会话文件的可选 `workerHistory` 仅存有界公开事件，禁止作为提示或执行状态来源。宿主验证访问者及运行权限后调用 `readStandaloneWorkerSession`，由运行门面反查已确认的尝试并核对历史归属。调用者不得指定真实会话或传入工具回执。
+- 会话文件的可选 `workerHistory` 仅存有界公开事件，禁止作为提示或执行状态来源。宿主验证访问者及运行权限后调用 `readStandaloneWorkerSession`，由运行门面反查已确认的尝试并核对历史归属。调用者不得指定真实会话或传入工具回执。Web 限本机同源访问，桌面使用只读专用 IPC 并校验窗口主框架，禁止从通用 IPC 调用。
 - 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
 
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
@@ -1297,7 +1297,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-24（v2.6.18，明确独立协作的工作项执行保护）
+**最后更新：** 2026-12-24（v2.6.19，明确看板执行会话的宿主授权与桌面 IPC 边界）
+
+**历史更新：** 2026-12-24（v2.6.18，明确独立协作的工作项执行保护）
 
 **历史更新：** 2026-12-24（v2.6.17，补充执行会话公开事件存储与只读查询边界）
 

@@ -3,11 +3,12 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { publishAgentCollaboration, type AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { GET, PATCH, POST } from '../route';
+import { DefinitionError, definitions } from '@/services/agent-collaboration/definitions';
 
-import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
+import { GET, PATCH, POST } from '../route';
 
 const url = 'http://localhost/api/agent-collaborations';
 const get = (query: string): Promise<Response> => GET(new Request(url + query));
@@ -24,6 +25,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   await rm(root, { recursive: true, force: true });
 });
@@ -158,4 +160,72 @@ it('ACB.7-C6 ignores forged host capabilities and allows correction to a legacy 
   const snapshot = await published.json();
   expect(snapshot).toMatchObject({ data: { ...legacy, status: 'published', version: 1 } });
   expect(await read(version)).toEqual(snapshot);
+});
+
+it('ACB.7-C6 exposes only host capabilities and keeps unsupported snapshots readable but unlaunchable', async () => {
+  const capabilities = await get('?view=capabilities');
+  expect(capabilities.status).toBe(200);
+  expect(capabilities.headers.get('cache-control')).toContain('no-store');
+  expect(await capabilities.json()).toEqual({ data: { supportsForEach: false } });
+  for (const view of ['capabilities', 'launchable']) {
+    expect((await get(`?view=${view}&supportsForEach=true`)).status).toBe(400);
+  }
+
+  await save(legacy);
+  expect((await patch(publish)).status).toBe(200);
+  expect((await patch({ ...publish, action: 'revise' })).status).toBe(200);
+  const deliveries = [source, { ...model, execution: batch, capabilities: { supportsForEach: true } }];
+  const draft = await save({ ...legacy, deliveries });
+  expect(draft.deliveries[1]).toEqual({ ...model, execution: batch });
+  const forged = await PATCH(new Request(`${url}?supportsForEach=true`, {
+    method: 'PATCH', body: JSON.stringify({ ...publish, capabilities: { supportsForEach: true } }),
+  }));
+  expect(forged.status).toBe(400);
+  expect(await forged.json()).toMatchObject({ issues: [unsupported] });
+
+  // Simulate a newer snapshot from a different host that can run per-item deliveries.
+  const newer = await publishAgentCollaboration(legacy.id, root, undefined, { supportsForEach: true });
+  expect(newer.version).toBe(2);
+  expect(await read(`?view=published&id=${legacy.id}&version=2`)).toEqual({ data: newer });
+  expect(await read('?view=launchable')).toMatchObject({ data: [{ id: legacy.id, version: 1 }] });
+});
+
+it('ACB.7-C3/C6 passes execution and field issues through the service and accepts corrected submissions', async () => {
+  vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+    const request = new Request(new URL(input, url), init);
+    if (request.method === 'POST') {return POST(request);}
+    if (request.method === 'PATCH') {return PATCH(request);}
+    return GET(request);
+  });
+  const { signal } = new AbortController();
+  await expect(definitions.capabilities(signal)).resolves.toEqual({ supportsForEach: false });
+  const draft = await save(legacy);
+  const delivery = draft.deliveries[1]!;
+  delivery.execution = { mode: 'forEach', maxConcurrency: 0 };
+  const invalid = definitions.save(draft);
+  await expect(invalid).rejects.toBeInstanceOf(DefinitionError);
+  await expect(invalid).rejects.toMatchObject({
+    issues: [{ path: 'deliveries[1].execution.maxConcurrency', message: expect.any(String) }],
+  });
+
+  delivery.execution.maxConcurrency = 4;
+  delivery.dependsOn = [];
+  await definitions.save(draft);
+  await expect(definitions.version(draft.id, 'publish')).rejects.toMatchObject({
+    issues: expect.arrayContaining([
+      { path: 'deliveries[1].dependsOn', message: '请为按需并发节点连接一个清单来源' },
+      unsupported,
+    ]),
+  });
+
+  delivery.dependsOn = ['source'];
+  const saved = await definitions.save(draft);
+  expect(saved.deliveries).toEqual([source, { ...model, execution: batch }]);
+  await expect(definitions.version(draft.id, 'publish')).rejects.toMatchObject({ issues: [unsupported] });
+  await expect(definitions.list(signal)).resolves.toEqual([saved]);
+  delivery.execution = { mode: 'once' };
+  await definitions.save(draft);
+  await expect(definitions.version(draft.id, 'publish')).resolves.toMatchObject({
+    status: 'published', deliveries: [source, { ...model, execution: { mode: 'once' } }],
+  });
 });

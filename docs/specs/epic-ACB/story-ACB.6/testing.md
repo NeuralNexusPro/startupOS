@@ -54,3 +54,16 @@ pnpm --filter @originos/core exec vitest run src/lib/features/agent/__tests__/se
 ```
 
 Web 来源、桌面发送者和界面切换仍需后续工作包验证。尚未使用真实模型和显卡验证预览。
+
+### 2026-12-24 · ACB6-T1 工作包 1.3、1.4
+
+- Web 提交 `2a7a7dd2` 合入 `3ec0bc8b` 后运行本页 Web 命令，17 个文件、259 项通过。功能分支对应提交 `ee8944da`，Web 合并回归 304 项通过。新增 7 项覆盖来源、伪造参数、交换运行和会话、工具来源、游标、旧详情隐藏和读取前后文件不变。
+- 桌面提交 `c8a56b0b` 合入 `721ad054`，功能分支对应提交 `28260487`。提案分支初次并行加载 Electron 时，一个凭据适配器套件因安装目录创建冲突未运行。确认依赖就绪后重跑，两个分支均为 40 个文件、230 项通过，桌面类型检查通过。新增 7 项覆盖主框架、导航切换、两次服务重建、尝试归属、普通助手历史和专用 IPC 隔离。
+
+```bash
+pnpm --filter '@originos/perception-plugin-*' run build
+pnpm --filter @originos/desktop test src/main
+pnpm exec tsc --project packages/desktop/tsconfig.json --noEmit
+```
+
+测试使用临时数据根与真实会话文件，替换 Electron 窗口和模型。尚待真实浏览器、原生窗口和模型预览验证。旧运行路由的账本响应另行复核，确保只能通过授权入口获取会话。
