@@ -30,6 +30,7 @@ interface Props {
 type Panel = 'list' | 'goals' | 'issues' | 'runs' | null;
 const fields = { name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物' } as const;
 const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2 focus-visible:outline-ring';
+const hasInlineIssue = ({ path }: Issue): boolean => /^deliveries\[\d+\]\.(execution\.(mode|maxConcurrency)|dependsOn)$/.test(path);
 
 const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & { definition: Definition }): React.JSX.Element => {
   const [plan, setPlan] = useState<AgentCollaborationExecutionPlan>();
@@ -53,7 +54,10 @@ const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & 
 
 export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAgents, leaveGuard, agentsLoading, agentLoadError, reloadAgents }: Props): React.JSX.Element => {
   const [store] = useState(createBuilderStore);
-  const { definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history } = useStore(store);
+  const {
+    definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history,
+    executionCapabilities, setExecutionCapabilities, concurrencyInputs, setExecutionMode, setConcurrencyInput, blurConcurrencyInput,
+  } = useStore(store);
   const [panel, setPanel] = useState<Panel>(null);
   const [focusIssue, setFocusIssue] = useState<Issue | null>(null);
   const [loading, setLoading] = useState(true);
@@ -82,14 +86,19 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const agentIds = useMemo(() => new Set(agents.filter(a => a.agentType !== 'unknown').map(a => a.id)), [agents]);
   const issues = useMemo(() => {
     if (!initialized || published || waitingForAgents) {return [];}
-    const local = validateAgentCollaboration(definition, agentIds);
+    const local = validateAgentCollaboration(definition, agentIds, executionCapabilities);
     return [...local, ...serverIssues.filter(issue => !local.some(item => item.path === issue.path && item.message === issue.message))];
-  }, [definition, agentIds, serverIssues, initialized, published, waitingForAgents]);
+  }, [definition, agentIds, executionCapabilities, serverIssues, initialized, published, waitingForAgents]);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setListError(false);
     const firstLoad = !store.getState().initialized;
+    void definitions.capabilities(controller.signal).then(capabilities => {
+      if (!controller.signal.aborted) {setExecutionCapabilities(capabilities);}
+    }).catch(() => {
+      if (!controller.signal.aborted) {setExecutionCapabilities({ supportsForEach: false });}
+    });
     void load(controller.signal).then(() => {
       const { items: saved, definition: current } = store.getState();
       if (!controller.signal.aborted && firstLoad && saved[0] === current) {setPanel('list');}
@@ -97,7 +106,7 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
       if (!controller.signal.aborted) {setListError(true);}
     }).finally(() => { if (!controller.signal.aborted) {setLoading(false);} });
     return () => controller.abort();
-  }, [load, attempt, store]);
+  }, [load, attempt, store, setExecutionCapabilities]);
 
   const guard = useCallback((proceed: () => void) => {
     const state = store.getState();
@@ -120,10 +129,6 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const open = (item?: Definition): void => guard(() => {
     select(item); setPanel(null); setFocusIssue(null);
   });
-  const leave = async (save: boolean): Promise<void> => {
-    if (save && !await write('save')) {return;}
-    dialog.current?.close(); next.current?.(); next.current = null;
-  };
   const locate = (issue: Issue): void => {
     if (Object.hasOwn(fields, issue.path)) {
       setPanel('goals');
@@ -132,10 +137,24 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
       setPanel(null); setFocusIssue({ ...issue });
     }
   };
-  const publish = async (): Promise<void> => {
-    if (issues.length) { setPanel('issues'); return; }
-    if (await write('publish')) { setPanel(null); setFocusIssue(null); }
-    else if (store.getState().serverIssues.length) {setPanel('issues');}
+  const submit = async (operation: 'save' | 'publish'): Promise<boolean> => {
+    // The store also validates unblurred input, which can differ from the last valid definition.
+    const blocked = operation === 'publish' && issues.length > 0;
+    if (!blocked && await write(operation)) {
+      if (operation === 'publish') { setPanel(null); setFocusIssue(null); }
+      return true;
+    }
+    const problems = blocked ? issues : store.getState().serverIssues;
+    const field = problems.find(hasInlineIssue);
+    if (field) {
+      if (dialog.current?.open) { dialog.current.close(); next.current = null; }
+      locate(field);
+    } else if (operation === 'publish' && problems.length) {setPanel('issues');}
+    return false;
+  };
+  const leave = async (save: boolean): Promise<void> => {
+    if (save && !await submit('save')) {return;}
+    dialog.current?.close(); next.current?.(); next.current = null;
   };
   const name = definition.name || '未命名协作';
   const showStatus = dirty || Boolean(definition.updatedAt);
@@ -150,7 +169,7 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         event.preventDefault();
         // Inline node text commits on blur; submit that value, not the previous draft.
         if (event.target instanceof HTMLInputElement && event.target.closest('.react-flow__node')) event.target.blur();
-        void write('save');
+        void submit('save');
       }
       if (event.key.toLowerCase() === 'z' && !(event.target as HTMLElement).closest('input,textarea,[contenteditable]')) {
         event.preventDefault(); history(event.shiftKey ? 'redo' : 'undo');
@@ -187,12 +206,12 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
           {showStatus && <span role="status" className="mr-1 text-xs text-muted-foreground">{status}</span>}
           <Button size="icon" variant="ghost" className="size-8" aria-label="撤销" title="撤销" disabled={busy || !past.length} onClick={() => history('undo')}><Undo2 size={16}/></Button>
           <Button size="icon" variant="ghost" className="size-8" aria-label="重做" title="重做" disabled={busy || !future.length} onClick={() => history('redo')}><Redo2 size={16}/></Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void write('save')}>保存草稿</Button>
-          <Button size="sm" className="brand-gradient" disabled={busy || waitingForAgents} onClick={() => void publish()}>检查并发布</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void submit('save')}>保存草稿</Button>
+          <Button size="sm" className="brand-gradient" disabled={busy || waitingForAgents} onClick={() => void submit('publish')}>检查并发布</Button>
         </>}
       </div>}
     </header>
-    {error && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
+    {error && !issues.some(issue => hasInlineIssue(issue) && issue.message === error) && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
     {listError && <p role="alert" className="px-4 py-2">无法读取协作列表。<button className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button></p>}
     <div className="relative isolate flex min-h-0 flex-1 overflow-hidden [container-type:inline-size]">
       <div className="relative min-w-0 flex-1">
@@ -205,6 +224,7 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         </div>}
         {initialized && !waitingForAgents && <CollaborationFlow key={`${definition.id}:${definition.version}:${definition.status}`} agents={agents} deliveries={definition.deliveries}
           editorLayout={definition.editorLayout} locked={published || busy} issues={issues} focusIssue={focusIssue} onManageAgents={onManageAgents}
+          executionEditor={{ executionCapabilities, concurrencyInputs, setExecutionMode, setConcurrencyInput, blurConcurrencyInput }}
           onChange={(deliveries, editorLayout, group) => change({ deliveries, editorLayout }, group, group === 'viewport')} />}
       </div>
       {panel && <div className={`absolute inset-0 z-30 flex bg-foreground/5 ${panel === 'list' ? '[@container_(min-width:960px)]:static [@container_(min-width:960px)]:order-first' : ''}`} onClick={event => { if (event.target === event.currentTarget) {setPanel(null);} }}>

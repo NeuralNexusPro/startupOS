@@ -77,3 +77,11 @@ pnpm --filter @originos/web test src/app/api/agent-collaborations src/app/api/co
 ```
 
 新增 5 项覆盖旧入口、历史操作和运行中的恢复字段。联调时让 Worker 抛出包含确认操作号的异常，先复现执行响应和看板详情泄露，再验证两处均隐藏会话号。读取前后原始账本字节相同，保留内部记录。该检查未覆盖原生窗口操作。
+
+### 2026-12-24 · ACB6-T2 工作包 1.1
+
+提案提交 `04d81696` 对应功能分支 `0a0ee560`。在提案分支执行以下命令，18 个文件、301 项通过。功能分支 Web 扩展回归 29 个文件、394 项通过，类型检查保留原两条诊断。新增 42 项验证迟到响应、取消与重连、授权失效、受信预览、桌面拒绝后不回退及无写入。读取测试替换了 HTTP 和 IPC 传输，窗口交互与实际模型加载待联调。
+
+```bash
+pnpm --filter @originos/web test src/services/agent-collaboration/worker-session.test.ts src/components/os/task-board src/components/os/agent-dialog src/components/workbench src/app/api/collaboration/task-board
+```

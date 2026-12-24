@@ -1,15 +1,32 @@
+import { useId } from 'react';
+
 import { Plus, Trash2, Unlink, X } from 'lucide-react';
-import type { CollaborationDelivery as Delivery, DeliveryCriterion } from '@originos/core/lib/features/agent-collaboration/types';
+
 import { Button } from '@/components/ui/button';
+
 import { assistantType, taskName, outputName, type Assistant } from './graph';
 
+import type {
+  CollaborationDelivery as Delivery, CollaborationExecutionCapabilities, CollaborationValidationIssue, DeliveryCriterion, DeliveryExecution,
+} from '@originos/core/lib/features/agent-collaboration/types';
+
 export const inputClass = 'w-full rounded-lg border border-input bg-background px-2.5 py-2 text-sm font-normal text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring';
+
+export interface ExecutionEditor {
+  executionCapabilities: CollaborationExecutionCapabilities;
+  concurrencyInputs: ReadonlyMap<string, string>;
+  setExecutionMode: (id: string, mode: DeliveryExecution['mode']) => void;
+  setConcurrencyInput: (id: string, text: string) => void;
+  blurConcurrencyInput: (id: string) => void;
+}
 
 interface InspectorProps {
   task: Delivery;
   tasks: Delivery[];
   agents: Assistant[];
   locked: boolean;
+  executionEditor?: ExecutionEditor;
+  issues?: readonly CollaborationValidationIssue[];
   update: (patch: Partial<Delivery>, group?: string) => void;
   remove: () => void;
   close: () => void;
@@ -17,7 +34,17 @@ interface InspectorProps {
   disconnect: (source: string, target: string) => void;
 }
 
-export function Inspector({ task, tasks, agents, locked, update, close, remove, connect, disconnect }: InspectorProps) {
+export function Inspector({ task, tasks, agents, locked, executionEditor, issues, update, close, remove, connect, disconnect }: InspectorProps): React.JSX.Element {
+  const id = useId();
+  const prefix = `deliveries[${tasks.findIndex(item => item.id === task.id)}].`;
+  const issue = (field: string): string | undefined => issues?.find(item => item.path === prefix + field)?.message;
+  const supported = executionEditor?.executionCapabilities.supportsForEach === true;
+  const modeIssue = issue('execution.mode');
+  const modeHint = modeIssue ?? (!supported ? '当前运行端暂不支持按需并发' : undefined);
+  const limitIssue = issue('execution.maxConcurrency');
+  const sourceIssue = issue('dependsOn');
+  const execution = task.execution;
+  const limit = execution?.mode === 'forEach' ? executionEditor?.concurrencyInputs.get(task.id) ?? String(execution.maxConcurrency) : undefined;
   const human = task.criteria.some(item => item.check === 'human');
   const downstream = tasks.filter(item => item.dependsOn.includes(task.id));
   function setCriteria(criteria: DeliveryCriterion[], group?: string) {
@@ -43,7 +70,7 @@ export function Inspector({ task, tasks, agents, locked, update, close, remove, 
       <h3 className="font-semibold">任务详情</h3>
       <Button size="icon" className="size-8" variant="ghost" aria-label="关闭任务详情" onClick={close}><X size={16} /></Button>
     </div>
-    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+    <div tabIndex={locked ? 0 : undefined} className="min-h-0 flex-1 overflow-y-auto overscroll-contain focus-visible:outline-ring">
       <fieldset disabled={locked} className="min-w-0 divide-y divide-border [&>div]:space-y-3 [&>div]:p-4">
         <div>
           <label className="block space-y-1.5"><span>负责助手</span>
@@ -56,11 +83,38 @@ export function Inspector({ task, tasks, agents, locked, update, close, remove, 
           {field('artifactName', '交付物名称', '例如：文章提纲')}
         </div>
         <div>
-          <div tabIndex={-1} data-field="dependsOn" className="space-y-1.5 rounded focus:ring-2 focus:ring-ring">
+          <label className="block space-y-1.5"><span>执行方式</span>
+            <select name="execution.mode" className={`${inputClass} scroll-mb-10 disabled:cursor-not-allowed`} value={execution?.mode ?? 'once'} disabled={!supported}
+              aria-invalid={Boolean(modeIssue)} aria-describedby={modeHint ? `${id}-mode` : undefined}
+              onChange={event => executionEditor?.setExecutionMode(task.id, event.target.value === 'forEach' ? 'forEach' : 'once')}>
+              <option value="once">执行一次</option>
+              <option value="forEach">按需并发</option>
+            </select>
+          </label>
+          {modeHint && <p id={`${id}-mode`} tabIndex={-1} data-field="execution.mode" role={modeIssue ? 'alert' : undefined}
+            className={`rounded text-xs focus:ring-2 focus:ring-ring ${modeIssue ? 'text-destructive' : 'text-muted-foreground'}`}>{modeHint}</p>}
+          {limit !== undefined && <>
+            <label className="block space-y-1.5"><span>最大并发数</span>
+              <input name="execution.maxConcurrency" className={`${inputClass} scroll-mb-12`} inputMode="numeric" required readOnly={!supported}
+                value={limit} aria-invalid={Boolean(limitIssue)} aria-describedby={`${id}-limit`}
+                onChange={event => executionEditor?.setConcurrencyInput(task.id, event.target.value)}
+                onBlur={() => executionEditor?.blurConcurrencyInput(task.id)} />
+            </label>
+            {limitIssue
+              ? <p id={`${id}-limit`} role="alert" className="text-xs text-destructive">{limitIssue}</p>
+              : <p id={`${id}-limit`} className="text-xs leading-5 text-muted-foreground">
+                每个输入单独执行{limit === String(execution?.maxConcurrency) && `，最多同时处理 ${limit} 项`}。资源不足时可能排队，有空位时自动开始下一项。
+              </p>}
+          </>}
+        </div>
+        <div>
+          <div tabIndex={-1} data-field="dependsOn" role="group" aria-label="输入来源" aria-describedby={sourceIssue ? `${id}-source` : undefined}
+            className="space-y-1.5 rounded focus:ring-2 focus:ring-ring">
             <h4 className="font-medium">输入来源</h4>
+            {sourceIssue && <p id={`${id}-source`} role="alert" className="text-xs text-destructive">{sourceIssue}</p>}
             {task.dependsOn.map(id => relation(id, task.id))}
           </div>
-          <label className="block space-y-1.5"><span>外部输入{!task.dependsOn.length && '（必填）'}</span>
+          <label className="block space-y-1.5"><span>外部输入{!task.dependsOn.length && execution?.mode !== 'forEach' && '（必填）'}</span>
             <textarea className={inputClass} name="externalInputs" rows={2} value={task.externalInputs?.join('\n') ?? ''}
               onChange={event => update({ externalInputs: event.target.value ? event.target.value.split('\n') : [] }, 'externalInputs')}
               placeholder="每行一项，例如：文章主题" />
