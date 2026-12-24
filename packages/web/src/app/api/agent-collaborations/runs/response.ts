@@ -1,0 +1,64 @@
+import { NextResponse } from 'next/server';
+
+import { publicWorkerError } from '@/services/agent-collaboration/worker-error';
+
+import type { StandaloneRunLedger, StandaloneWorkItemState } from '@originos/core/modules/collaboration-runtime/facade';
+
+// A frozen plan may include the static execution settings of a batch-capable host.
+type StaticExecution = { mode: 'once' } | { mode: 'forEach'; maxConcurrency: number };
+
+function staticExecution(value?: StaticExecution): StaticExecution | undefined {
+  if (value?.mode === 'once') { return { mode: value.mode }; }
+  if (value?.mode === 'forEach') { return { mode: value.mode, maxConcurrency: value.maxConcurrency }; }
+  return undefined;
+}
+
+/** The legacy run API never grants access to a Worker session, even after confirmation. */
+export function runResponse(value: StandaloneRunLedger | StandaloneRunLedger[], status = 200): NextResponse {
+  const runs = Array.isArray(value) ? value : [value];
+  const data = runs.map(run => ({
+    runId: run.runId,
+    scope: { kind: run.scope.kind, definitionId: run.scope.definitionId },
+    definitionVersion: run.definitionVersion,
+    status: run.status,
+    revision: run.revision,
+    createdAt: run.createdAt,
+    // Keep the legacy array shape. Even claim and submit IDs identify historical attempts.
+    operations: [],
+    workItems: run.workItems.map((item: StandaloneWorkItemState & { execution?: StaticExecution }) => {
+      const { machineReceipt, approvalReceipt, workerReceipt } = item;
+      return {
+        id: item.id,
+        deliveryId: item.deliveryId,
+        assignedAgentId: item.assignedAgentId,
+        agentType: item.agentType,
+        dependsOn: item.dependsOn,
+        execution: staticExecution(item.execution),
+        externalInputs: item.externalInputs,
+        inputArtifactRefs: item.inputArtifactRefs,
+        outputArtifactRef: item.outputArtifactRef,
+        artifactPath: item.artifactPath,
+        criteria: item.criteria.map(({ id, check, description }) => ({ id, check, description })),
+        requiresHitl: item.requiresHitl,
+        approverName: item.approverName,
+        status: item.status,
+        revision: item.revision,
+        // Recovery uses the current lease only. A previous claim must not become a history link.
+        claimOperationId: item.status === 'running' ? item.claimOperationId : undefined,
+        leaseExpiresAt: item.leaseExpiresAt,
+        failureReason: item.failureReason && publicWorkerError(item.failureReason),
+        machineReceipt: machineReceipt && {
+          status: machineReceipt.status, checkedAt: machineReceipt.checkedAt, reason: machineReceipt.reason,
+        },
+        approvalReceipt: approvalReceipt && {
+          operationId: approvalReceipt.operationId, approverName: approvalReceipt.approverName,
+          decision: approvalReceipt.decision, decidedAt: approvalReceipt.decidedAt, note: approvalReceipt.note,
+        },
+        workerReceipt: workerReceipt && {
+          evidenceRef: workerReceipt.evidenceRef, evidenceHash: workerReceipt.evidenceHash,
+        },
+      };
+    }),
+  }));
+  return NextResponse.json({ data: Array.isArray(value) ? data : data[0] }, { status });
+}

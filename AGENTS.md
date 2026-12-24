@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.20
+**版本：** 2.6.21
 **日期：** 2026-12-24
 **状态：** 强制执行
 
@@ -680,6 +680,7 @@ CognitiveManager
 - 单次交付按认领操作登记 `workerAttempts`。预期会话号只用于启动核对，确认后仍需验证访问权限和会话归属。失败或重试保留旧尝试，禁止用看板运行号代替执行会话号。见 [ACB.6 架构](docs/specs/epic-ACB/story-ACB.6/architecture.md)。
 - 会话文件的可选 `workerHistory` 仅存有界公开事件，禁止作为提示或执行状态来源。宿主验证访问者及运行权限后调用 `readStandaloneWorkerSession`，由运行门面反查已确认的尝试并核对历史归属。调用者不得指定真实会话或传入工具回执。Web 限本机同源访问，桌面使用只读专用 IPC 并校验窗口主框架，禁止从通用 IPC 调用。
 - 分发清单仅接纳经宿主授权且由指定工具在本次 Worker 会话内产生的结构化回执。首次提交验证实时捕获来源，重启核对原尝试与证据摘要。分发工具只能提交清单，禁止同时派发前台队列。见 [ACB.8 架构](docs/specs/epic-ACB/story-ACB.8/architecture.md)。
+- Web 旧运行接口只返回公开的计划、状态、验收与结果字段。`operations` 始终返回空数组，只有运行中的交付保留当前 `claimOperationId` 供恢复使用。不得返回会话号、尝试历史或内部确认操作，执行报错与看板失败详情同样隐藏会话标识。
 - 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
 
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
@@ -1298,7 +1299,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-24（v2.6.20，明确批量分发工具的授权与回执边界）
+**最后更新：** 2026-12-24（v2.6.21，限定旧运行接口与失败详情的可见字段）
+
+**历史更新：** 2026-12-24（v2.6.20，明确批量分发工具的授权与回执边界）
 
 **历史更新：** 2026-12-24（v2.6.19，明确看板执行会话的宿主授权与桌面 IPC 边界）
 

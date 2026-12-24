@@ -25,6 +25,10 @@ Web 通过 `GET /api/collaboration/task-board/worker-session` 接收定位和可
 
 桌面通过 `window.electron.collaboration.readStandaloneWorkerSession(query)` 查询，返回相同的结果结构。仅允许本地首页和首页打开的原生看板主框架调用，返回前再次核对窗口和导航状态。不得经通用 IPC 转发或在拒绝后改用 Web 查询。
 
+### 旧运行接口
+
+`/api/agent-collaborations/runs` 在列表、详情和写入响应中按公开字段构造结果。`operations` 保留空数组，只有运行中交付返回用于恢复的当前 `claimOperationId`。保留冻结的执行配置、验收结果和证据引用，隐藏会话号、尝试与内部确认操作。Worker 异常原文可能包含预留会话号，运行操作报错、失败原因和看板对应的输出文案须同步处理。上述处理不修改账本，也不授权读取会话。
+
 ## 性能与安全
 
 运行与会话的归属均由服务端复核。订阅在关闭时释放，仅返回可展示内容，过滤系统提示、私有推理、未授权文件和凭据。复用工作台的来源和导航限制。

@@ -9,9 +9,11 @@ import {
   readSupervisorTaskBoard,
   synchronizeFormalRunSnapshot,
   type SupervisorTaskBoardProjection,
+  type SupervisorTaskBoardTask,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { z } from 'zod';
 
+import { publicWorkerError } from '@/services/agent-collaboration/worker-error';
 import { getProjectContractRuntimeComposition } from '@/services/ontologyCrossPackageService';
 
 import { localWorkerUser } from './worker-access';
@@ -35,14 +37,25 @@ const boardQuery = z.union([
 
 // Both direct run details and legacy project links can carry the optional summary.
 // Keep the original board response available to existing clients without a local grant.
-function withoutWorkerSessions(board: SupervisorTaskBoardProjection): SupervisorTaskBoardProjection {
+function boardResponse(board: SupervisorTaskBoardProjection, canReadSession: boolean): SupervisorTaskBoardProjection {
+  function visibleTask<T extends Omit<SupervisorTaskBoardTask, 'projectId'>>(task: T): T {
+    const failure = task.standalone?.failureReason;
+    if (!failure && (canReadSession || !task.executionSession)) { return task; }
+    const visible = { ...task, executionSession: canReadSession ? task.executionSession : undefined };
+    if (task.standalone && failure) {
+      const failureReason = publicWorkerError(failure);
+      visible.standalone = { ...task.standalone, failureReason };
+      if (task.output === failure) { visible.output = failureReason; }
+    }
+    return visible;
+  }
   return {
     ...board,
     projects: board.projects.map(project => ({
-      ...project, tasks: project.tasks.map(task => ({ ...task, executionSession: undefined })),
+      ...project, tasks: project.tasks.map(visibleTask),
     })),
     standaloneRuns: board.standaloneRuns?.map(run => ({
-      ...run, tasks: run.tasks.map(task => ({ ...task, executionSession: undefined })),
+      ...run, tasks: run.tasks.map(visibleTask),
     })),
   };
 }
@@ -58,7 +71,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     const projection = 'definitionId' in scope || 'cursor' in scope || 'collaborationId' in scope
       ? await readSupervisorTaskBoard(undefined, undefined, scope)
       : await readSupervisorTaskBoard(undefined, scope.projectId);
-    return NextResponse.json(localWorkerUser(request) ? projection : withoutWorkerSessions(projection), {
+    return NextResponse.json(boardResponse(projection, !!localWorkerUser(request)), {
       headers: { 'Cache-Control': 'private, no-store' },
     });
   } catch (error) {

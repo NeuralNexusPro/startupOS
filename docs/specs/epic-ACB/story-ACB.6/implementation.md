@@ -4,13 +4,14 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB6-T1 | 保存真实会话绑定并提供只读查询 | [`bind-standalone-worker-sessions`](../../../../openspec/changes/bind-standalone-worker-sessions/proposal.md) | [查询已集成，复核旧接口](../../../../openspec/changes/bind-standalone-worker-sessions/tasks.md) | AC1、AC3–5 |
+| ACB6-T1 | 保存真实会话绑定并提供只读查询 | [`bind-standalone-worker-sessions`](../../../../openspec/changes/bind-standalone-worker-sessions/proposal.md) | [代码已集成，待联合验收](../../../../openspec/changes/bind-standalone-worker-sessions/tasks.md) | AC1、AC3–5 |
 | ACB6-T2 | 从看板复用会话和工作台 | [`open-task-board-worker-sessions`](../../../../openspec/changes/open-task-board-worker-sessions/proposal.md) | [实施中](../../../../openspec/changes/open-task-board-worker-sessions/tasks.md) | AC1–5 |
 
 ## ACB6-T1 保存真实会话绑定并提供只读查询
 
 1. 从 `packages/core/src/modules/collaboration-runtime/facade/` 的 `standalone-work-item-plan.ts`、`contract-execution.ts`、`standalone-agent-worker.ts` 和 `standalone-run-executor.ts` 接通认领、启动确认、失败和历史查询。
 2. 通过同目录 `task-board-projection.ts` 与 `index.ts` 暴露最小信息。核查 `packages/core/src/lib/features/agent/session-service.ts` 的公开历史持久化，以及 `packages/desktop/src/main/services/assistant-session-ownership.ts` 的归属检查。
+3. 在 Web 的 `app/api/agent-collaborations/runs/response.ts` 统一构造旧运行响应。错误消息与任务看板共用 `services/agent-collaboration/worker-error.ts`，保留原始账本。
 
 ## ACB6-T2 从看板复用会话和工作台
 

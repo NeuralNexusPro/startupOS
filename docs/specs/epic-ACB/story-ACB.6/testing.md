@@ -66,4 +66,14 @@ pnpm --filter @originos/desktop test src/main
 pnpm exec tsc --project packages/desktop/tsconfig.json --noEmit
 ```
 
-测试使用临时数据根与真实会话文件，替换 Electron 窗口和模型。尚待真实浏览器、原生窗口和模型预览验证。旧运行路由的账本响应另行复核，确保只能通过授权入口获取会话。
+测试使用临时数据根与真实会话文件，替换 Electron 窗口和模型。尚待真实浏览器、原生窗口和模型预览验证。
+
+### 2026-12-24 · ACB6-T1 工作包 1.5
+
+提案提交 `545398e0`、`0a7c1f30` 对应功能分支 `19da11da`、`c2b8af5d`。下列命令在提案分支 12 个文件、87 项通过。功能分支扩展回归 28 个文件、352 项通过。两个分支 Web 类型检查各保留原有两条诊断，没有新增。
+
+```bash
+pnpm --filter @originos/web test src/app/api/agent-collaborations src/app/api/collaboration/task-board src/components/os/agent-collaboration src/components/os/task-board
+```
+
+新增 5 项覆盖旧入口、历史操作和运行中的恢复字段。联调时让 Worker 抛出包含确认操作号的异常，先复现执行响应和看板详情泄露，再验证两处均隐藏会话号。读取前后原始账本字节相同，保留内部记录。该检查未覆盖原生窗口操作。
