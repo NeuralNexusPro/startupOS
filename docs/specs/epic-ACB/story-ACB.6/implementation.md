@@ -5,7 +5,7 @@
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
 | ACB6-T1 | 保存真实会话绑定并提供只读查询 | [`bind-standalone-worker-sessions`](../../../../openspec/changes/bind-standalone-worker-sessions/proposal.md) | [实施中](../../../../openspec/changes/bind-standalone-worker-sessions/tasks.md) | AC1、AC3–5 |
-| ACB6-T2 | 从看板复用会话和工作台 | [`open-task-board-worker-sessions`](../../../../openspec/changes/open-task-board-worker-sessions/proposal.md) | [待批准](../../../../openspec/changes/open-task-board-worker-sessions/tasks.md) | AC1–5 |
+| ACB6-T2 | 从看板复用会话和工作台 | [`open-task-board-worker-sessions`](../../../../openspec/changes/open-task-board-worker-sessions/proposal.md) | [已批准，待实施](../../../../openspec/changes/open-task-board-worker-sessions/tasks.md) | AC1–5 |
 
 ## ACB6-T1 保存真实会话绑定并提供只读查询
 

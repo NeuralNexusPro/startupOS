@@ -7,7 +7,7 @@
 | task-id | ACB11-T1 |
 | owner | 协作运行时组 |
 | 来源 | [任务拆分](../../../docs/specs/epic-ACB/story-ACB.11/implementation.md) · [需求](../../../docs/specs/epic-ACB/story-ACB.11/requirements.md) · [验收用例](../../../docs/specs/epic-ACB/story-ACB.11/testing.md) AC3–6 |
-| 状态 | 待批准 |
+| 状态 | 2026-12-24 已通过严格校验，用户已批准实施 |
 
 ## 动机
 

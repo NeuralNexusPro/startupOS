@@ -5,16 +5,25 @@ import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents } from '../user-registry';
-import { collaborationIdPattern, validateAgentCollaboration } from './editor';
-import type { AgentCollaborationDefinition, CollaborationEditorLayout, CollaborationValidationIssue } from './types';
+import { collaborationIdPattern, parseDeliveryExecution, validateAgentCollaboration, validateDeliveryGraph } from './editor';
+import type {
+  AgentCollaborationDefinition, CollaborationEditorLayout, CollaborationExecutionCapabilities, CollaborationValidationIssue,
+} from './types';
 
 export { validateAgentCollaboration } from './editor';
 
 const criterionSchema = z.object({ id: z.string(), description: z.string(), check: z.enum(['artifact_exists', 'human']) });
+const executionSchema = z.unknown().transform((value, context) => {
+  const parsed = parseDeliveryExecution(value);
+  if (!('path' in parsed)) return parsed;
+  context.addIssue({ code: 'custom', path: [parsed.path], message: parsed.message });
+  return z.NEVER;
+});
 const deliverySchema = z.object({
   id: z.string(), agentId: z.string(), title: z.string(), artifactName: z.string(),
   artifactPath: z.string().optional(), externalInputs: z.array(z.string()).optional(),
   criteria: z.array(criterionSchema), dependsOn: z.array(z.string()),
+  execution: executionSchema.optional(),
   requiresHitl: z.boolean(), approverName: z.string().optional(),
   notificationConnectorIds: z.array(z.string()),
 });
@@ -22,6 +31,9 @@ const inputSchema = z.object({
   id: z.string().optional(), name: z.string(), goal: z.string(), finalDeliverable: z.string(),
   editorLayout: z.unknown().optional(),
   deliveries: z.array(deliverySchema), status: z.enum(['draft', 'published']),
+});
+const storedSchema = inputSchema.extend({
+  id: z.string(), version: z.number().int().safe().positive(), createdAt: z.string(), updatedAt: z.string(),
 });
 
 const coordinate = z.number().finite().min(-1e7).max(1e7);
@@ -50,15 +62,38 @@ function normalizeLayout(
   return { schemaVersion: 1, viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom }, nodes: positions };
 }
 
+function parseContract<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (result.success === false) {
+    throw new AgentCollaborationValidationError(result.error.issues.map(({ path, message }) => ({
+      path: path.map((part, i) => typeof part === 'number' ? `[${part}]` : i ? `.${part}` : part).join(''),
+      message,
+    })));
+  }
+  return result.data;
+}
+
 function parseDefinition(json: string): AgentCollaborationDefinition {
-  const definition = JSON.parse(json) as AgentCollaborationDefinition;
+  const source = JSON.parse(json) as AgentCollaborationDefinition;
+  const definition = parseContract(storedSchema, source) as AgentCollaborationDefinition;
+  if (definition.status === 'published') {
+    const issues = validateDeliveryGraph(definition.deliveries);
+    if (issues.length) throw new AgentCollaborationValidationError(issues);
+    // Frozen plans compare JSON bytes. Keep the original key order of validated
+    // criteria, which predate the schema and are copied verbatim into each step.
+    for (const [index, delivery] of definition.deliveries.entries()) {
+      delivery.criteria = source.deliveries[index]!.criteria;
+    }
+  }
   if (definition.editorLayout !== undefined) {
     definition.editorLayout = normalizeLayout(definition.editorLayout, definition.deliveries);
   }
   return definition;
 }
 
-export class AgentCollaborationValidationError extends Error {
+// The launchable-version scan isolates malformed snapshots (TypeError) but
+// propagates storage failures. Direct callers still receive every field issue.
+export class AgentCollaborationValidationError extends TypeError {
   constructor(readonly issues: readonly CollaborationValidationIssue[]) {
     super(issues.map((issue) => `${issue.path}: ${issue.message}`).join('；'));
     this.name = 'AgentCollaborationValidationError';
@@ -103,10 +138,11 @@ export async function getPublishedAgentCollaboration(
 }
 
 export async function saveAgentCollaboration(
-  input: Omit<AgentCollaborationDefinition, 'id' | 'version' | 'createdAt' | 'updatedAt'> & { id?: string },
+  value: Omit<AgentCollaborationDefinition, 'id' | 'version' | 'createdAt' | 'updatedAt'> & { id?: string },
   root = getDataRoot(),
 ): Promise<AgentCollaborationDefinition> {
-  inputSchema.parse(input);
+  // Persist only the parsed contract, never host flags or other request properties.
+  const input = parseContract(inputSchema, value) as typeof value;
   if (input.status !== 'draft') throw new Error('交付契约只能通过发布操作锁定');
   const id = input.id ?? `collab-${randomUUID()}`;
   const previous = await getAgentCollaboration(id, root);
@@ -129,10 +165,11 @@ export async function publishAgentCollaboration(
   id: string,
   root = getDataRoot(),
   availableAgentIds = new Set(listUserAgents().map((agent) => agent.id)),
+  capabilities?: CollaborationExecutionCapabilities,
 ): Promise<AgentCollaborationDefinition> {
   const draft = await getAgentCollaboration(id, root);
   if (!draft || draft.status !== 'draft') throw new Error('没有可发布的协作草稿');
-  const issues = validateAgentCollaboration(draft, availableAgentIds);
+  const issues = validateAgentCollaboration(draft, availableAgentIds, capabilities);
   if (issues.length) throw new AgentCollaborationValidationError(issues);
   const published: AgentCollaborationDefinition = { ...draft, status: 'published', updatedAt: new Date().toISOString() };
   const snapshot = versionPath(root, id, published.version);

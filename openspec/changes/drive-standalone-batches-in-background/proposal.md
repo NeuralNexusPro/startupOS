@@ -7,7 +7,7 @@
 | task-id | ACB9-T2 |
 | owner | 协作运行时组 |
 | 来源 | [任务拆分](../../../docs/specs/epic-ACB/story-ACB.9/implementation.md) · [需求](../../../docs/specs/epic-ACB/story-ACB.9/requirements.md) · [验收用例](../../../docs/specs/epic-ACB/story-ACB.9/testing.md) AC1–7 |
-| 状态 | 待批准 |
+| 状态 | 2026-12-24 已通过严格校验，用户已批准实施 |
 
 ## 动机
 

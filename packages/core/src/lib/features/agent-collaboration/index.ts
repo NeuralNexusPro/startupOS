@@ -1,5 +1,6 @@
 export * from './types';
 export * from './definition';
+export { validateDeliveryExecution } from './editor';
 export * from './execution-plan';
 export * from './run-binding';
 export * from './delivery-gate';

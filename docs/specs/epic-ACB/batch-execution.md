@@ -23,7 +23,7 @@
 
 ## 实施顺序
 
-12 个任务各有一份独立提案，均已通过严格校验。首批已批准[执行会话绑定](../../../openspec/changes/bind-standalone-worker-sessions/proposal.md)和[节点执行契约](../../../openspec/changes/define-collaboration-node-execution/proposal.md)。其余 10 份待批准，点击下表的实施任务可查看对应提案、工作包和验收范围。
+12 份独立提案均已通过严格校验并获得用户批准。先实施[执行会话绑定](../../../openspec/changes/bind-standalone-worker-sessions/proposal.md)和[节点执行契约](../../../openspec/changes/define-collaboration-node-execution/proposal.md)。其余 10 份按依赖顺序接入。点击下表的实施任务可查看对应提案、工作包和验收范围。
 
 | Story | 可独立验收的结果 | 依赖 | 实施任务 |
 |---|---|---|---|

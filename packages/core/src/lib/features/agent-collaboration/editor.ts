@@ -1,6 +1,48 @@
-import type { AgentCollaborationDefinition, CollaborationDelivery, CollaborationValidationIssue } from './types';
+import type {
+  AgentCollaborationDefinition, CollaborationDelivery, CollaborationExecutionCapabilities,
+  CollaborationValidationIssue, DeliveryExecution,
+} from './types';
 
 export const collaborationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+
+function hasOwn<K extends string>(value: object, key: K): value is Record<K, unknown> {
+  return Object.hasOwn(value, key);
+}
+
+/** Parse an explicitly supplied setting. Paths are relative to execution. */
+export function parseDeliveryExecution(value: unknown): DeliveryExecution | CollaborationValidationIssue {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !hasOwn(value, 'mode')
+    || (value.mode !== 'once' && value.mode !== 'forEach')) {
+    return { path: 'mode', message: '请选择有效的执行方式' };
+  }
+  if (value.mode === 'once' && hasOwn(value, 'maxConcurrency')) {
+    return { path: 'maxConcurrency', message: '执行一次不能设置最大并发数' };
+  }
+  const extra = Object.keys(value).find((key) => key !== 'mode' && key !== 'maxConcurrency');
+  if (extra !== undefined) return { path: extra, message: '不支持此执行设置' };
+  if (value.mode === 'once') return { mode: 'once' };
+  const limit = hasOwn(value, 'maxConcurrency') ? value.maxConcurrency : undefined;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
+    return { path: 'maxConcurrency', message: `请输入大于 0 的整数，且不能超过 ${Number.MAX_SAFE_INTEGER}` };
+  }
+  return { mode: 'forEach', maxConcurrency: limit };
+}
+
+/** Shared by publication and runtime boundaries. Reading a definition needs no host capability. */
+export function validateDeliveryExecution(
+  execution: unknown,
+  index: number,
+  capabilities?: CollaborationExecutionCapabilities,
+): CollaborationValidationIssue[] {
+  if (execution === undefined) return [];
+  const prefix = `deliveries[${index}]`;
+  const parsed = parseDeliveryExecution(execution);
+  if ('path' in parsed) return [{ ...parsed, path: `${prefix}.execution.${parsed.path}` }];
+  if (parsed.mode === 'forEach' && capabilities?.supportsForEach !== true) {
+    return [{ path: `${prefix}.execution.mode`, message: '当前运行端暂不支持按需并发' }];
+  }
+  return [];
+}
 
 /** Follow dependencies backwards from the proposed source. A new edge can only
  * introduce a cycle if its target is already an ancestor of the source. */
@@ -60,6 +102,7 @@ export function removeDelivery(deliveries: readonly CollaborationDelivery[], id:
 export function validateAgentCollaboration(
   definition: AgentCollaborationDefinition,
   availableAgentIds: ReadonlySet<string>,
+  capabilities?: CollaborationExecutionCapabilities,
 ): CollaborationValidationIssue[] {
   const issues: CollaborationValidationIssue[] = [];
   const add = (path: string, message: string): void => { issues.push({ path, message }); };
@@ -68,16 +111,16 @@ export function validateAgentCollaboration(
   if (!definition.goal.trim()) add('goal', '请输入协作目标');
   if (!definition.finalDeliverable.trim()) add('finalDeliverable', '请输入最终交付物');
   if (definition.deliveries.length < 2) add('deliveries', '至少选择两个交付任务');
-  const ids = new Set<string>();
+  issues.push(...validateDeliveryGraph(definition.deliveries));
   const artifactPaths = new Set<string>();
   for (const [index, delivery] of definition.deliveries.entries()) {
     const prefix = `deliveries[${index}]`;
-    if (!collaborationIdPattern.test(delivery.id) || ids.has(delivery.id)) add(`${prefix}.id`, '交付任务 ID 无效或重复');
-    ids.add(delivery.id);
+    issues.push(...validateDeliveryExecution(delivery.execution, index, capabilities));
     if (!availableAgentIds.has(delivery.agentId)) add(`${prefix}.agentId`, '所选 Agent 不存在');
     if (!delivery.title.trim()) add(`${prefix}.title`, '请输入任务名称');
     if (!delivery.artifactName.trim()) add(`${prefix}.artifactName`, '请输入交付物名称');
-    if (delivery.dependsOn.length === 0 && !(delivery.externalInputs ?? []).some((input) => input.trim())) {
+    if (delivery.execution?.mode !== 'forEach' && delivery.dependsOn?.length === 0
+      && !(delivery.externalInputs ?? []).some((input) => input.trim())) {
       add(`${prefix}.externalInputs`, '起始任务需要定义外部输入');
     }
     if ((delivery.externalInputs ?? []).some((input) => !input.trim())) add(`${prefix}.externalInputs`, '外部输入不能为空');
@@ -107,7 +150,29 @@ export function validateAgentCollaboration(
     }
     if (delivery.requiresHitl && !delivery.approverName?.trim()) add(`${prefix}.approverName`, '请指定审批人');
   }
-  for (const [index, delivery] of definition.deliveries.entries()) {
+  return issues;
+}
+
+/** Published snapshots must have a valid graph even when the reading host cannot run them. */
+export function validateDeliveryGraph(deliveries: readonly CollaborationDelivery[]): CollaborationValidationIssue[] {
+  const issues: CollaborationValidationIssue[] = [];
+  const add = (path: string, message: string): void => { issues.push({ path, message }); };
+  const ids = new Set<string>();
+  for (const [index, delivery] of deliveries.entries()) {
+    if (!collaborationIdPattern.test(delivery.id) || ids.has(delivery.id)) {
+      add(`deliveries[${index}].id`, '交付任务 ID 无效或重复');
+    }
+    ids.add(delivery.id);
+  }
+  for (const [index, delivery] of deliveries.entries()) {
+    if (!Array.isArray(delivery.dependsOn)) {
+      add(`deliveries[${index}].dependsOn`, '依赖的交付任务无效');
+      continue;
+    }
+    if (delivery.execution?.mode === 'forEach' && delivery.dependsOn.length !== 1) {
+      add(`deliveries[${index}].dependsOn`, '请为按需并发节点连接一个清单来源');
+      continue;
+    }
     for (const parent of delivery.dependsOn) {
       if (!ids.has(parent) || parent === delivery.id) add(`deliveries[${index}].dependsOn`, '依赖的交付任务无效');
     }
@@ -115,6 +180,14 @@ export function validateAgentCollaboration(
       add(`deliveries[${index}].dependsOn`, '上游交付任务不能重复');
     }
   }
-  if (cycleIds(definition.deliveries).length) add('deliveries', '交付依赖不能形成循环');
+  const cycle = new Set(cycleIds(deliveries));
+  if (cycle.size) {
+    add('deliveries', '交付依赖不能形成循环');
+    for (const [index, delivery] of deliveries.entries()) {
+      if (delivery.execution?.mode === 'forEach' && cycle.has(delivery.id)) {
+        add(`deliveries[${index}].dependsOn`, '交付依赖不能形成循环');
+      }
+    }
+  }
   return issues;
 }

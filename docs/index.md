@@ -16,7 +16,7 @@
 | 构建 Agent 协作 | [Epic ACB](./specs/epic-ACB/README.md) | Epic In Progress；ACB.2 Flow 画布构建待验收，保留交付契约与运行能力 |
 | Flow 协作构建 Story | [ACB.2](./specs/epic-ACB/story-ACB.2/README.md) | 画布添加助手任务、产物交接连线、就地验收配置；Review |
 | 看板会话发起任务 | [ACB.5](./specs/epic-ACB/story-ACB.5/README.md) | 选择已发布的协作、发送单次要求、验收和恢复运行 |
-| 独立协作批量执行 | [ACB.6–11 实施路线](./specs/epic-ACB/batch-execution.md) | 12 份提案已校验，首批实施执行会话绑定与节点执行契约 |
+| 独立协作批量执行 | [ACB.6–11 实施路线](./specs/epic-ACB/batch-execution.md) | 12 份提案均已获批，首批实施执行会话绑定与节点执行契约 |
 | Epic 索引 | [specs/](./specs/) | Epic 索引 |
 
 ### 规约文档

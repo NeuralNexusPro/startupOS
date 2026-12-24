@@ -4,6 +4,16 @@ export interface DeliveryCriterion {
   check: 'artifact_exists' | 'human';
 }
 
+/** Omission preserves a legacy delivery. A limit of one still means once per item. */
+export type DeliveryExecution =
+  | { mode: 'once'; maxConcurrency?: never }
+  | { mode: 'forEach'; maxConcurrency: number };
+
+/** Supplied by the host, never part of a definition, request or frozen plan. */
+export interface CollaborationExecutionCapabilities {
+  readonly supportsForEach: boolean;
+}
+
 export interface CollaborationDelivery {
   id: string;
   agentId: string;
@@ -15,6 +25,7 @@ export interface CollaborationDelivery {
   externalInputs?: string[];
   criteria: DeliveryCriterion[];
   dependsOn: string[];
+  execution?: DeliveryExecution;
   requiresHitl: boolean;
   approverName?: string;
   notificationConnectorIds: string[];

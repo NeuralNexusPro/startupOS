@@ -6,17 +6,17 @@
 
 ## 数据、接口与状态
 
-建议在交付节点上增加可选字段。缺省等价于 `once`，按需并发必须显式指定上限。
+交付节点通过可选字段 `execution` 记录执行方式。缺省等价于 `once`，按需并发必须显式指定上限。
 
 ```ts
 type DeliveryExecution =
-  | { mode: 'once' }
+  | { mode: 'once', maxConcurrency?: never }
   | { mode: 'forEach', maxConcurrency: number }
 ```
 
 草稿与发布共用 `editor.ts` 的校验和定位能力。发布端独立校验模式、上限和依赖数量，不能用默认值掩盖坏数据。`execution-plan.ts` 把字段带入步骤，`run-binding.ts` 固定版本，`standalone-work-item-plan.ts` 保留语义供调度器使用。禁止改写旧快照或给静态任务补出动态子项。
 
-批量功能随运行端支持情况开放。先部署能识别并拒绝不支持模式的读取端，再对齐写入端，最后开放编辑。
+`validateDeliveryExecution` 与 `validateAgentCollaboration` 使用宿主注入的 `CollaborationExecutionCapabilities`。仅显式传入 `supportsForEach: true` 才能发布逐项节点。草稿可暂未连线，执行配置必须结构合法。批量功能随运行端支持情况开放。先部署能识别并拒绝不支持模式的读取端，再对齐写入端，最后开放编辑。
 
 ## 性能与安全
 

@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.13
+**版本：** 2.6.14
 **日期：** 2026-12-24
 **状态：** 强制执行
 
@@ -672,6 +672,8 @@ CognitiveManager
 
 独立协作的 Flow 编辑和校验使用 `@originos/core/lib/features/agent-collaboration/editor` 纯模块。服务端通过 `@originos/core/lib/features/agent-collaboration` 处理本地存储和发布。依赖以交付任务 `dependsOn` 为准，定义中的可选 `editorLayout` 仅保存节点位置与视口，不参与执行和验收。
 
+交付节点的可选 `execution` 缺省按单次执行，`forEach` 要求一个直接上游和正安全整数 `maxConcurrency`。上限为 1 时仍按项执行。执行能力 `CollaborationExecutionCapabilities` 只由可信宿主提供，缺省关闭，禁止由草稿、请求或用户消息启用。发布和运行入口复用 Core 校验，旧定义不补写字段。详见 [ACB.7 架构](docs/specs/epic-ACB/story-ACB.7/architecture.md)。
+
 看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
 
 - `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
@@ -1293,7 +1295,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-24（v2.6.13，模块实现细节移至对应 Story 的架构文档）
+**最后更新：** 2026-12-24（v2.6.14，补充独立协作的节点执行契约和宿主能力边界）
+
+**历史更新：** 2026-12-24（v2.6.13，模块实现细节移至对应 Story 的架构文档）
 
 **历史更新：** 2026-12-23（v2.6.10，明确提 PR 和合并前的用户确认要求）
 
