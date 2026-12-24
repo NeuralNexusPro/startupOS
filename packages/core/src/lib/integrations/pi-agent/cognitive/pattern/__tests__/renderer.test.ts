@@ -16,6 +16,26 @@ function makeArchival(entries: Array<{ text: string; tags: string[]; createdAt?:
 }
 
 describe('PatternRenderer', () => {
+  it.each(['create', 'replace', 'delete'])('skips a late summary after an external %s', async change => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'patterns-race-'));
+    try {
+      const target = path.join(dir, 'Patterns.md');
+      if (change !== 'create') fs.writeFileSync(target, 'earlier');
+      const archival = makeArchival([{ tags: ['positive', 'pattern'], text: 'sample' }]);
+      let finish!: (summary: string) => void;
+      const summary = new Promise<string>(resolve => { finish = resolve; });
+      const rendering = new PatternRenderer(dir, archival, () => summary).regenerate();
+      if (change === 'delete') fs.unlinkSync(target);
+      else fs.writeFileSync(target, 'updated');
+      finish('late summary');
+      await rendering;
+      if (change === 'delete') expect(fs.existsSync(target)).toBe(false);
+      else expect(fs.readFileSync(target, 'utf8')).toBe('updated');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('uses an Agent summarizer instead of regex-rendering raw tool logs', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'patterns-renderer-'));
     const archival = makeArchival([
@@ -52,7 +72,7 @@ describe('PatternRenderer', () => {
       ].join('\n');
     });
 
-    await new PatternRenderer(dir, archival as any, summarizer).regenerate();
+    await new PatternRenderer(dir, archival, summarizer).regenerate();
 
     const content = fs.readFileSync(path.join(dir, 'Patterns.md'), 'utf-8');
     expect(summarizer).toHaveBeenCalledTimes(1);

@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { CognitiveProvider } from './types';
 
 export interface SessionEndProvider extends CognitiveProvider {
+  releaseHistoryForMaintenance?(): void;
   on_session_end?(messages: unknown[], options?: { incremental?: boolean }): Promise<unknown>;
 }
 

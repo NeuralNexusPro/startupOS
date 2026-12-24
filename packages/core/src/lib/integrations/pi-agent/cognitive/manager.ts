@@ -93,6 +93,12 @@ export class CognitiveManager {
     if (batch && this.assistant) {
       this.assistant.prepared = undefined;
       this.assistant.recorded = undefined;
+      // The runtime is now released. Drop old history before waiting behind other sessions.
+      try {
+        batch.memory?.releaseHistoryForMaintenance?.();
+      } catch {
+        console.warn('[CognitiveManager] HISTORY_RELEASE_FAILED');
+      }
     }
     return batch;
   }

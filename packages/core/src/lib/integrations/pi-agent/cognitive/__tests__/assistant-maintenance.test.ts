@@ -14,6 +14,7 @@ function provider(name: string) {
   return {
     name,
     sync_turn: vi.fn(async (_data: TurnCognitiveData) => {}),
+    releaseHistoryForMaintenance: vi.fn<[], void>(),
     on_session_end: vi.fn<Parameters<NonNullable<SessionEndProvider['on_session_end']>>, Promise<void>>().mockResolvedValue(undefined),
     prefetch: async () => null,
     system_prompt_block: async () => '',
@@ -52,9 +53,12 @@ describe('T14 assistant maintenance handoff', () => {
     await manager.on_turn_end(turn(2));
     expect(manager.takeAssistantMaintenance()).toBeUndefined();
     await manager.on_session_end([]);
+    expect(memory.releaseHistoryForMaintenance).not.toHaveBeenCalled();
     const batch = manager.takeAssistantMaintenance();
     expect(batch).toBeDefined();
     expect(manager.takeAssistantMaintenance()).toBeUndefined();
+    expect(memory.releaseHistoryForMaintenance).toHaveBeenCalledOnce();
+    expect(pattern.releaseHistoryForMaintenance).not.toHaveBeenCalled();
     queue.enqueue(batch!);
     await entered.promise;
     expect(memory.on_session_end).not.toHaveBeenCalled();
@@ -67,6 +71,22 @@ describe('T14 assistant maintenance handoff', () => {
     expect(memory.on_session_end).toHaveBeenCalledWith([], { incremental: true });
     expect(pattern.on_session_end).toHaveBeenCalledOnce();
     expect(pattern.sync_turn.mock.invocationCallOrder.at(-1)).toBeLessThan(memory.on_session_end.mock.invocationCallOrder[0]!);
+  });
+
+  it('hands off only once even if releasing the cached history fails', async () => {
+    const { manager, memory } = fixture('/trusted/assistant');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    memory.releaseHistoryForMaintenance.mockImplementation(() => { throw new Error('private history'); });
+    await manager.on_turn_end(turn(1));
+    await manager.on_session_end([]);
+    await manager.on_session_end([]);
+    expect(memory.releaseHistoryForMaintenance).not.toHaveBeenCalled();
+    const batch = manager.takeAssistantMaintenance();
+    expect(batch?.memory).toBe(memory);
+    expect(manager.takeAssistantMaintenance()).toBeUndefined();
+    expect(memory.releaseHistoryForMaintenance).toHaveBeenCalledOnce();
+    expect(warn.mock.calls).toEqual([['[CognitiveManager] HISTORY_RELEASE_FAILED']]);
+    await batch?.recorded;
   });
 
   it('serializes both stages by canonical directory, releases other owners and isolates sanitized failures', async () => {
