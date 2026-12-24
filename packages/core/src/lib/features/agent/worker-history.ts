@@ -32,6 +32,7 @@ export interface WorkerHistory {
 const MAX_EVENTS = 200;
 const MAX_TEXT = 4096;
 const toolIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const stepIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function validWorkerOwner(owner: WorkerHistoryOwner): boolean {
   return /^acb-[a-f0-9]{32}$/.test(owner.sessionId)
@@ -83,23 +84,33 @@ function verifiedPresentation(
     sessionId: owner.sessionId, toolCallId, toolName,
   });
   if (parsed.status !== 'valid') return;
-  const { view } = parsed.action;
+  let preview = parsed.action;
+  const { view } = preview;
   if (view.kind !== 'artifact' || !publicText(view.title) || publicText(view.title) !== view.title
     || !/^[\w.+-]+\/[\w.+-]+$/.test(view.artifact.mediaType)) return;
   const route = `/api/sandbox/apps/agents/${encodeURIComponent(owner.agentId)}/viewer`;
   const currentOrigin = 'https://originos.invalid';
   if (view.url !== undefined) {
     if (!view.url.startsWith(`${route}?`) || view.url.includes('#')) return;
-    const { searchParams } = new URL(view.url, currentOrigin);
+    const searchParams = new URLSearchParams(view.url.slice(route.length));
     const allowed = new Map([
       ['project', view.artifact.projectId], ['build', view.artifact.buildId],
       ['artifact', view.artifact.artifactId], ['session', owner.sessionId],
     ]);
+    // A companion STEP is private. Only a fully bound GLB can survive its removal.
+    const step = searchParams.get('step');
+    if (step !== null) {
+      if (view.artifact.mediaType !== 'model/gltf-binary' || !stepIdentifier.test(step)
+        || searchParams.getAll('step').length !== 1) return;
+      searchParams.delete('step');
+      if (searchParams.size !== allowed.size) return;
+      preview = { ...preview, view: { ...view, url: `${route}?${searchParams}` } };
+    }
     for (const [key, value] of searchParams) {
       if (allowed.get(key) !== value || searchParams.getAll(key).length !== 1) return;
     }
   }
-  const navigation = validateSessionPresentationNavigation(parsed.action, {
+  const navigation = validateSessionPresentationNavigation(preview, {
     currentOrigin, sameOriginRoutes: [route], workspaceEntries: [], loopbackServices: [],
   });
   return navigation.ok ? navigation.action : undefined;

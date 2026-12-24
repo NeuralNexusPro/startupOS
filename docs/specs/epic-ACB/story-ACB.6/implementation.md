@@ -16,7 +16,7 @@
 ## ACB6-T2 从看板复用会话和工作台
 
 1. 接入 `packages/web/src/components/os/task-board/` 下的 `TaskKanban.tsx`、`useTaskDrawer.ts` 与 `SupervisorTaskBoardWindow.tsx`。只读加载走 `packages/web/src/services/agent-collaboration/board.ts`。
-2. 在 `packages/web/src/components/os/agent-dialog/AgentDialogContent.tsx` 与 `packages/web/src/components/workbench/WorkbenchSidebar.tsx` 复用可见消息、工作台展示和返回逻辑。核对桌面 `packages/desktop/src/main/services/agent-session-service.ts` 与 Web 行为一致。
+2. 使用 `packages/web/src/components/os/agent-dialog/WorkerSessionView.tsx` 展示只读记录，通过 `packages/web/src/components/workbench/WorkbenchSidebar.tsx` 展示受信模型。普通会话的初始化和输入不挂载。核对桌面 `packages/desktop/src/main/services/collaboration-worker-session-ipc.ts` 与 Web 行为一致。
 
 ## 迁移、兼容与回滚
 

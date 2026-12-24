@@ -1,11 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+
+import { validateSessionPresentationNavigation, type SessionPresentationArtifactView, type SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
 import { ExternalLink, Loader2, PanelRight, PanelRightClose, RefreshCw, X } from 'lucide-react';
-import type { SessionPresentationArtifactView, SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
-import { WorkspaceWindow } from '@/components/os/workspace';
+
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+
+import { WorkspaceWindow } from '@/components/os/workspace';
+
 import { getWorkbenchArtifactRenderer, type WorkbenchRendererResource } from './renderer-registry';
+
+import type { WorkerSessionPreview } from '@/services/agent-collaboration/board';
 
 interface WorkbenchSidebarProps {
   sessionId: string;
@@ -42,12 +48,26 @@ function isAllowedWorkbenchUrl(value: string): boolean {
   }
 }
 
-function SameOriginFrame({ view, reloadToken }: { view: { title: string; url: string }; reloadToken: number }) {
+// Browsers can dispatch load for HTTP errors. Our sandbox even serves the
+// missing-app page as HTML with status 200.
+function loadedWorkerViewer(frame: HTMLIFrameElement, url: string): boolean {
+  const doc = frame.contentDocument;
+  if (!doc || doc.URL !== new URL(url, window.location.origin).href
+    || doc.contentType !== 'text/html' || doc.title === '暂无应用') { return false; }
+  const navigation = doc.defaultView?.performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+  return !navigation?.responseStatus || navigation.responseStatus < 400;
+}
+
+const SameOriginFrame = ({ view, reloadToken, workerModel }: {
+  view: { title: string; url: string };
+  reloadToken: number;
+  workerModel?: boolean;
+}): JSX.Element => {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const loadTimeoutRef = useRef<number | null>(null);
   const clearLoadTimeout = useCallback(() => {
-    if (loadTimeoutRef.current === null) return;
+    if (loadTimeoutRef.current === null) { return; }
     window.clearTimeout(loadTimeoutRef.current);
     loadTimeoutRef.current = null;
   }, []);
@@ -62,7 +82,9 @@ function SameOriginFrame({ view, reloadToken }: { view: { title: string; url: st
     return clearLoadTimeout;
   }, [clearLoadTimeout, reloadToken, view.url]);
   if (failed) {
-    return <div role="alert" className="p-4 text-sm text-red-600">视图暂时不可用，请使用刷新重试。</div>;
+    return <div role="alert" className="p-4 text-sm text-red-600">{workerModel
+      ? '无法打开本次模型。预览文件缺失或加载失败，请刷新重试。'
+      : '视图暂时不可用，请使用刷新重试。'}</div>;
   }
   return (
     <div className="relative h-full w-full">
@@ -73,19 +95,23 @@ function SameOriginFrame({ view, reloadToken }: { view: { title: string; url: st
         src={view.url}
         sandbox="allow-scripts allow-same-origin"
         className="h-full w-full border-0"
-        onLoad={() => {
+        onLoad={({ currentTarget }) => {
           clearLoadTimeout();
+          if (workerModel && !loadedWorkerViewer(currentTarget, view.url)) {
+            setFailed(true);
+            return;
+          }
           setLoaded(true);
           setFailed(false);
         }}
-        onError={() => {
+        onErrorCapture={() => {
           clearLoadTimeout();
           setFailed(true);
         }}
       />
     </div>
   );
-}
+};
 
 function ArtifactView({ view, reloadToken }: { view: SessionPresentationArtifactView; reloadToken: number }) {
   const outcome = useMemo<{ resource?: WorkbenchRendererResource; failed: boolean }>(() => {
@@ -146,7 +172,49 @@ function WorkbenchView({ view, reloadToken }: { view: SessionPresentationView; r
   );
 }
 
-export function WorkbenchSidebar({ sessionId, keepOpenWhenEmpty, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
+interface WorkerWorkbenchProps {
+  sessionId: string;
+  agentId: string;
+  readOnlyPreview: WorkerSessionPreview;
+}
+
+export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps): JSX.Element => {
+  return 'readOnlyPreview' in props ? <WorkerWorkbench {...props} /> : <ConversationWorkbench {...props} />;
+};
+
+/** No shared session store, workspace actions or renderer-supplied URL overrides. */
+const WorkerWorkbench = ({ sessionId, agentId, readOnlyPreview }: WorkerWorkbenchProps): JSX.Element => {
+  const [reloadToken, setReloadToken] = useState(0);
+  const { source, view } = readOnlyPreview;
+  const { artifact, url, title } = view;
+  const canPreview = source.sessionId === sessionId && artifact.mediaType === 'model/gltf-binary'
+    && artifact.projectId && artifact.buildId && url && validateSessionPresentationNavigation(readOnlyPreview, {
+      currentOrigin: window.location.origin,
+      sameOriginRoutes: [`/api/sandbox/apps/agents/${encodeURIComponent(agentId)}/viewer`],
+      loopbackServices: [], workspaceEntries: [],
+    }).ok;
+  return (
+    <aside aria-label="会话工作台" className="flex min-h-0 min-w-0 flex-1 flex-col border-l border-gray-200 dark:border-gray-700">
+      <div className="flex items-center gap-2 border-b border-gray-200 px-3 py-2 text-sm dark:border-gray-700">
+        <h3 className="min-w-0 flex-1 truncate font-bold">工作台 · {title}</h3>
+        {canPreview && (
+          <button type="button" aria-label="刷新模型预览" className={toolbarButton} onClick={() => setReloadToken(token => token + 1)}>
+            <RefreshCw aria-hidden="true" className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {canPreview && url ? (
+          <SameOriginFrame key={url} workerModel reloadToken={reloadToken} view={{ title, url }} />
+        ) : (
+          <p role="status" className="p-4 text-sm text-gray-600 dark:text-gray-300">无法打开本次模型。预览地址、格式或版本信息不可用。</p>
+        )}
+      </div>
+    </aside>
+  );
+};
+
+function ConversationWorkbench({ sessionId, keepOpenWhenEmpty, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
   const state = useConversationWorkbenchStore((store) => store.sessions[sessionId]);
   const close = useConversationWorkbenchStore((store) => store.close);
   const setActiveView = useConversationWorkbenchStore((store) => store.setActiveView);
