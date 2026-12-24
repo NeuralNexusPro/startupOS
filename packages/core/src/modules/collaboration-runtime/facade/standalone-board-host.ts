@@ -1,0 +1,272 @@
+import type {
+  BoardAgents, BoardLaunchRequest, CollaborationExecutionCapabilities,
+} from '../../../lib/features/agent-collaboration';
+import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
+import { getDataRoot } from '../../../lib/paths';
+import { CollaborationExecutionStore, type CollaborationExecutionDependencies } from './contract-execution';
+import type { StandaloneBatchHost } from './standalone-batch-manifest';
+import { advanceStandaloneBoardRun, launchStandaloneBoardRun } from './standalone-board';
+import type { StandaloneItemHost } from './standalone-item-tool';
+import {
+  startStandaloneItems, type StandaloneItemExecution, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
+} from './standalone-run-executor';
+import type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+
+/** Share one pool across all local schedulers using the same constrained resource. */
+export class StandaloneItemCapacity {
+  private limit = 0;
+  private used = 0;
+  private readonly waiting = new Set<() => void>();
+
+  constructor(limit: number) { this.setLimit(limit); }
+
+  get available(): number { return Math.max(0, this.limit - this.used); }
+
+  /** Resource notifications report the new total, including occupied slots. Shrinking never evicts a Worker. */
+  setLimit(limit: number): void {
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('逐项宿主容量无效');
+    this.limit = limit;
+    this.notify();
+  }
+
+  /** Checking, reserving and registering a one-shot waiter are one synchronous operation. */
+  reserve(wanted: number, wake: () => void): number {
+    if (!Number.isSafeInteger(wanted) || wanted <= 0) throw new RangeError('逐项预留名额无效');
+    const count = Math.min(wanted, this.available);
+    this.used += count;
+    if (count < wanted) this.waiting.add(wake);
+    return count;
+  }
+
+  cancel(wake: () => void): void { this.waiting.delete(wake); }
+
+  release(count: number): void {
+    if (!Number.isSafeInteger(count) || count <= 0 || count > this.used) throw new RangeError('逐项归还名额无效');
+    this.used -= count;
+    this.notify();
+  }
+
+  private notify(): void {
+    if (!this.available) return;
+    const listeners = [...this.waiting];
+    this.waiting.clear();
+    for (const wake of listeners) wake();
+  }
+}
+
+interface Target {
+  readonly definitionId: string;
+  readonly runId: string;
+}
+
+export interface StandaloneBoardHostOptions {
+  readonly root?: string;
+  readonly dependencies: CollaborationExecutionDependencies & {
+    readonly standaloneBatchHost: StandaloneBatchHost;
+    readonly standaloneItemHost: StandaloneItemHost;
+  };
+  /** Supplied only by the long-lived service. Omitted capabilities keep batch commands disabled. */
+  readonly capabilities?: CollaborationExecutionCapabilities;
+  readonly capacity?: StandaloneItemCapacity;
+  readonly ports?: StandaloneRunExecutionPorts;
+  readonly inspectIssue?: StandaloneItemExecutionPorts['inspectIssue'];
+  /** Hook for the claim owner's lease supervision. No request/window signal reaches the Worker. */
+  readonly onItemStarted?: (execution: StandaloneItemExecution, shutdown: AbortSignal) => void | Promise<void>;
+  readonly onError: (target: Target, error: unknown) => void | Promise<void>;
+}
+
+interface Run {
+  readonly key: string;
+  readonly target: Target;
+  readonly wake: () => void;
+  checking: boolean;
+  again: boolean;
+  waiting: boolean;
+  active: number;
+}
+
+/** A reservation hint only. The store rechecks the plan, both revisions and actual occupancy under lock. */
+function demand(parent: StandaloneWorkItemState): number {
+  if (parent.execution?.mode !== 'forEach' || parent.status !== 'running' || !parent.batch) return 0;
+  let remaining = parent.execution.maxConcurrency;
+  let pending = 0;
+  for (const row of parent.batch.items) {
+    if (row.status === 'running' || row.status === 'unknown') remaining--;
+    if (row.status === 'pending') pending++;
+  }
+  return Math.min(pending, Math.max(0, remaining));
+}
+
+/** One service-owned instance per data root and trust boundary. Never construct it in a read handler. */
+export class StandaloneBoardHost {
+  readonly store: CollaborationExecutionStore;
+  private readonly root: string;
+  private readonly capabilities: CollaborationExecutionCapabilities;
+  private readonly runs = new Map<string, Run>();
+  private readonly shutdown = new AbortController();
+  private readonly tasks = new Set<Promise<void>>();
+
+  constructor(contracts: SolutionExecutionContractPort, private readonly options: StandaloneBoardHostOptions) {
+    this.root = options.root ?? getDataRoot();
+    this.capabilities = { supportsForEach: options.capabilities?.supportsForEach === true };
+    const { standaloneBatchHost, standaloneItemHost, ...ordinary } = options.dependencies;
+    if (!standaloneBatchHost || !standaloneItemHost) {
+      throw new Error('逐项后台执行宿主不可用');
+    }
+    // The store's execution guard also protects direct calls outside launch/advance.
+    this.store = new CollaborationExecutionStore(contracts, this.root,
+      this.capabilities.supportsForEach ? options.dependencies : ordinary);
+  }
+
+  private ensureOpen(): void {
+    if (this.shutdown.signal.aborted) throw new Error('逐项后台执行宿主已关闭');
+  }
+
+  /** The launch lock and ledger write have completed before the first wake, including on replay. */
+  async launch(request: BoardLaunchRequest, agents?: BoardAgents) {
+    this.ensureOpen();
+    const accepted = await launchStandaloneBoardRun(this.store, request, this.root, agents, this.capabilities);
+    this.register(accepted.ledger);
+    return accepted;
+  }
+
+  /** Explicit advance, or after a successful decision/recovery write. Never called by GET. */
+  async advance({ definitionId, runId }: Target): Promise<StandaloneRunLedger> {
+    this.ensureOpen();
+    const { ledger, binding } = await this.store.inspectStandaloneRunForExecution(definitionId, runId);
+    if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
+    if (this.register(ledger)) return ledger;
+    return advanceStandaloneBoardRun(this.store, { definitionId, runId }, this.root, this.options.ports, this.shutdown.signal);
+  }
+
+  /** Stop accepting work immediately. Already dispatched items still have their independent write handlers. */
+  close(): void {
+    this.shutdown.abort();
+    for (const run of this.runs.values()) this.remove(run);
+  }
+
+  /** Optional graceful drain for service shutdown/tests. Does not drive the queue or wait for resource changes. */
+  async drain(): Promise<void> {
+    while (this.tasks.size) await Promise.all(this.tasks);
+  }
+
+  private register(ledger: StandaloneRunLedger): boolean {
+    this.ensureOpen();
+    if (!ledger.workItems.some(item => item.execution?.mode === 'forEach')) return false;
+    const target = { definitionId: ledger.scope.definitionId, runId: ledger.runId };
+    const key = JSON.stringify([this.root, target.definitionId, target.runId]);
+    const existing = this.runs.get(key);
+    if (existing) {
+      existing.wake();
+    } else if (ledger.status !== 'completed' && ledger.stopRequestedAt === undefined) {
+      const run: Run = {
+        key, target, checking: false, again: false, waiting: false, active: 0,
+        wake: () => {
+          if (this.runs.get(key) !== run) return;
+          if (run.checking) { run.again = true; return; }
+          run.checking = true;
+          this.track(run, this.check(run));
+        },
+      };
+      this.runs.set(key, run);
+      run.wake();
+    }
+    return true;
+  }
+
+  private remove(run: Run): void {
+    this.options.capacity?.cancel(run.wake);
+    if (this.runs.get(run.key) === run) this.runs.delete(run.key);
+  }
+
+  private track(run: Run, work: Promise<void>): void {
+    const task = work.catch(async error => {
+      this.remove(run);
+      // Keep private error details inside the trusted service. Reporting must not cause redispatch.
+      try { await this.options.onError(run.target, error); } catch { /* The run remains stopped. */ }
+    }).finally(() => this.tasks.delete(task));
+    this.tasks.add(task);
+  }
+
+  private async check(run: Run): Promise<void> {
+    do {
+      run.again = false;
+      run.waiting = false;
+      this.options.capacity?.cancel(run.wake);
+      const ledger = await advanceStandaloneBoardRun(
+        this.store, run.target, this.root, this.options.ports, this.shutdown.signal,
+      );
+      if (ledger.status === 'running' && ledger.stopRequestedAt === undefined) await this.fill(run, ledger);
+      // No await between the last signal check and going idle.
+    } while (run.again && this.runs.get(run.key) === run);
+    run.checking = false;
+    if (!run.waiting && !run.active) this.remove(run);
+  }
+
+  private async fill(run: Run, ledger: StandaloneRunLedger): Promise<void> {
+    const { capacity, ports, inspectIssue } = this.options;
+    for (const parent of ledger.workItems) {
+      if (this.runs.get(run.key) !== run) return;
+      const wanted = demand(parent);
+      if (!wanted) continue;
+      const slots = capacity?.reserve(wanted, run.wake) ?? wanted;
+      run.waiting = slots < wanted;
+      if (!slots) return;
+      let reservation: Awaited<ReturnType<CollaborationExecutionStore['claimStandaloneItems']>>;
+      try {
+        reservation = await this.store.claimStandaloneItems({
+          ...run.target, workItemId: parent.id, hostCapacity: slots,
+          expectedRunRevision: ledger.revision, expectedWorkItemRevision: parent.revision,
+        });
+      } catch (error) {
+        capacity?.cancel(run.wake);
+        capacity?.release(slots);
+        throw error;
+      }
+      const count = reservation.claims.length;
+      // Returning a lost reservation is not itself a reason to retry the same snapshot.
+      if (count < slots) {
+        run.waiting = false;
+        capacity?.cancel(run.wake);
+        capacity?.release(slots - count);
+      }
+      // A close racing the lock must not launch newly granted rows. Leave their claims for reconciliation.
+      if (this.runs.get(run.key) !== run) return;
+      if (!count) {
+        if (reservation.ledger.revision !== ledger.revision) run.again = true;
+        return;
+      }
+      ledger = reservation.ledger;
+      const executions = startStandaloneItems(this.store, reservation, this.root, {
+        resolveIdentity: ports?.resolveIdentity, inspectIssue,
+      });
+      for (const execution of executions) {
+        run.active++;
+        this.track(run, this.observe(run, execution));
+      }
+      for (const execution of executions) {
+        const supervision = this.options.onItemStarted?.(execution, this.shutdown.signal);
+        if (supervision) this.track(run, supervision);
+      }
+      if (run.waiting) return;
+    }
+  }
+
+  private async observe(run: Run, { claim, completion }: StandaloneItemExecution): Promise<void> {
+    const ledger = await completion;
+    const row = ledger.workItems.find(item => item.id === claim.workItemId)?.batch?.items
+      .find(item => item.itemId === claim.itemId);
+    const attempt = row?.workerAttempts?.at(-1);
+    if (attempt?.attemptId !== claim.attemptId || attempt.claimOperationId !== claim.claimOperationId) {
+      throw new Error('逐项落账与当前认领不一致');
+    }
+    // Unknown, a rejected write or an expired claim is never evidence of exit.
+    if (attempt.submission || attempt.issue?.stopped) {
+      // This run wakes below regardless. Only notify other capacity waiters here.
+      this.options.capacity?.cancel(run.wake);
+      this.options.capacity?.release(1);
+    }
+    run.active--;
+    run.wake();
+  }
+}

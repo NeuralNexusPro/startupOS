@@ -38,14 +38,16 @@ export async function findStandaloneBoardRun(
 /** Drive only unattempted, ready work. Failure, rework and lease recovery require explicit intervention. */
 export async function advanceStandaloneBoardRun(
   store: CollaborationExecutionStore, input: { definitionId: string; runId: string },
-  root = getDataRoot(), ports?: StandaloneRunExecutionPorts,
+  root = getDataRoot(), ports?: StandaloneRunExecutionPorts, shutdown?: AbortSignal,
 ): Promise<StandaloneRunLedger> {
   const { definitionId, runId } = input;
   while (true) {
     const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
     if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
+    if (shutdown?.aborted || ledger.stopRequestedAt !== undefined) return ledger;
     const done = new Set(ledger.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
-    const ready = ledger.workItems.find((item) => item.status === 'pending' && item.dependsOn.every((id) => done.has(id)));
+    const ready = ledger.workItems.find((item) => item.execution?.mode !== 'forEach'
+      && item.status === 'pending' && item.dependsOn.every((id) => done.has(id)));
     if (!ready) return ledger;
     const operationId = `advance-${createHash('sha256').update(JSON.stringify([runId, ready.id, ready.revision])).digest('hex')}`;
     try {

@@ -79,8 +79,10 @@ export {
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
+export { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from './standalone-board-host';
 export {
-  executeStandaloneBatchItem, executeStandaloneWorkItem, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
+  executeStandaloneBatchItem, executeStandaloneWorkItem, type StandaloneItemExecution, type StandaloneItemExecutionPorts,
+  type StandaloneRunExecutionPorts,
 } from './standalone-run-executor';
 export type { StandaloneItemClaim, StandaloneItemLocator, StandaloneItemReceipt, StandaloneItemScope } from './standalone-item-receipt';
 export type {
