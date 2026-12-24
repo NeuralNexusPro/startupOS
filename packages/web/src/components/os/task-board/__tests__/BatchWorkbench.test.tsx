@@ -25,7 +25,7 @@ const ref = { definitionId: 'flow', runId: 'run' };
 const query = { ...ref, workItemId: 'parent', observerWorkItemId: 'observer' };
 const items = Array.from({ length: 20 }, (_, index) => ({
   itemId: `item-${  String(index + 1).padStart(64, '0')}`, ordinal: index + 1, displayName: '输入',
-  revision: 0, status: 'pending', reviewState: 'not_ready', artifactRefs: [], artifacts: [],
+  revision: 0, status: 'pending' as const, reviewState: 'not_ready', artifactRefs: [], artifacts: [],
 }));
 const standalone = { definitionId: ref.definitionId, runRevision: 4, workItemRevision: 1, artifactName: '结果', criteria: [], upstream: [], downstream: [] };
 const task: BoardTask = {

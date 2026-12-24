@@ -39,6 +39,18 @@
 
 看板通过专用 `dispatchStandaloneBatch` 提交 `cancel` 或 `reconcile`。主进程核对当前主帧、数据根、运行授权和请求结构。命令接纳只返回运行定位和定义版本。查询状态不隐式恢复或重发。每次独立启动可以写入新的核对记录，同一操作重放不能重复接纳结果。
 
+桌面单项操作沿用 `dispatchStandaloneBatch`。主进程从本机主体和冻结运行提取访问范围，核对窗口、主帧、当前数据根、运行授权和批次来源。只接受一个结构化请求。`supplementItem` 和 `retryItem` 由已就绪的宿主受理，直接返回 `queued` 回执。命令结构不合法、操作无权、版本冲突及宿主不可用分别返回 400、403、409、503。受理后丢失确认时返回 `uncertain`，仅允许查询核对。
+
+`itemHistory` 只接受运行、父任务和子项定位。已有登记的运行授权同样约束历史读取。关闭执行宿主后，仍须通过可信看板、运行绑定和本机主体核验才能读取。补料引用和正文不进入历史响应。
+
+### 单项受理和历史
+
+`readStandaloneItemHistory` 只读查询当前问题、可用操作和历次尝试。查询需要运行作用域及宿主确认的用户，不返回真实会话标识、补料正文或附件引用。查看会话仍通过已授权的 Worker 会话接口。
+
+`StandaloneBoardHost.resumeItem` 分开接收可信身份与操作请求。两种请求均携带 `definitionId`、`runId`、`workItemId`、`itemId`、`attemptId`、`expectedItemRevision` 和 `operationId`。`retryItem` 仅处理已确认失败的项。`supplementItem` 仅用于待补料项，必须提供 `note` 或 `reference`。宿主通过 `authorizeSupplement` 将引用绑定到本次运行、原图和已授权文件的摘要。原图和附件分别读取，工具通过 `readSupplement()` 消费附件。
+
+预检通过后在写锁内复核授权、尝试和版本，受理记录为 `item-resume`。同号同载荷返回原排队回执，不再触发调度。同号不同载荷或同项旧版本冲突时刷新该项。重新认领前若文件授权失效，记录 `item-resume-revoked` 并恢复原问题。只有拿到名额后才创建新尝试，新的执行仍遵守原节点验收条件。
+
 ## 性能与安全
 
 续期只更新持有者的有效租约，允许其他子项独立提交。禁止以“租约已过期”推断外部任务已停止。补充资料受同一输入权限约束，不修改旧交付配置或审批记录。

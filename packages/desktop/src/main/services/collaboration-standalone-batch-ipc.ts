@@ -16,6 +16,10 @@ import {
 } from './collaboration-standalone-recovery';
 
 const channel = IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH;
+const desktopUser = 'default';
+const invalid = { status: 'rejected', code: 400 } as const;
+const forbidden = { status: 'rejected', code: 403 } as const;
+const uncertain = { status: 'uncertain' } as const;
 const identifier = z.string().regex(collaborationIdPattern);
 const operation = z.string().max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._@:-]*$/).refine(value => !value.includes('..'));
 const revision = z.number().int().safe().nonnegative();
@@ -36,9 +40,10 @@ const commandSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
-function parseCommand(value: unknown): StandaloneBatchCommand {
+function parseRunCommand(value: unknown) {
   const command = commandSchema.parse(value);
-  return command.action === 'launch' ? { action: 'launch', ...normalizeBoardRequest(command) } : command;
+  return (command.action === 'launch'
+    ? { action: 'launch', ...normalizeBoardRequest(command) } : command) satisfies StandaloneBatchCommand;
 }
 
 function contractPort(root: string): SolutionExecutionContractPort {
@@ -60,10 +65,63 @@ export type DesktopBatchOptions = StandaloneBoardHostOptions & {
 
 interface Registration {
   readonly host: StandaloneBoardHost;
+  readonly batchTool: string;
   readonly lifetime: AbortController;
   readonly current: () => boolean;
   readonly authorized: (target: DesktopRun) => boolean;
   ready: boolean;
+}
+
+/** A local board may still inspect its verified history with execution disabled. */
+async function dispatchItem(
+  command: { action: unknown },
+  root: string, registration: Registration | undefined, valid: () => boolean,
+): Promise<StandaloneBatchResult> {
+  const host = registration?.ready ? registration.host : undefined;
+  const {
+    CollaborationMutationConflictError, StandaloneItemResumeAccessError,
+    isStandaloneItemHistoryQuery, isStandaloneItemResumeRequest, readStandaloneItemHistory,
+  } = await import('@originos/core/modules/collaboration-runtime/facade');
+  function authorized(target: DesktopRun) {
+    try { return valid() && (!registration || registration.authorized(target)); }
+    catch { return false; }
+  }
+  if (command.action === 'itemHistory') {
+    const { action: _, ...query } = command;
+    if (!isStandaloneItemHistoryQuery(query)) return invalid;
+    if (!authorized(query)) return forbidden;
+    const binding = await readAgentCollaborationRunBinding(query.definitionId, query.runId, root);
+    if (!binding?.boardRequest) return { status: 'unavailable' };
+    if (!authorized(query)) return forbidden;
+    const result = await readStandaloneItemHistory({
+      userId: desktopUser, definitionId: binding.scope.definitionId, runId: binding.runId,
+    }, query, root);
+    return authorized(query) ? result : forbidden;
+  }
+  if (!isStandaloneItemResumeRequest(command)) return invalid;
+  if (!host) return { status: 'rejected', code: 503 };
+  if (!authorized(command)) return forbidden;
+  const conflict = { status: 'rejected', code: 409 } as const;
+  // Inspect without an execution owner so a foreign batch is denied explicitly before calling the host.
+  const reader = await readOnlyStore(root);
+  const { binding, ledger } = await reader.inspectStandaloneRunWithBinding(command.definitionId, command.runId);
+  if (!authorized(command)) return forbidden;
+  const batch = ledger.workItems.find(item => item.id === command.workItemId)?.batch;
+  if (!binding.boardRequest || !batch || batch.source.userId !== desktopUser
+    || batch.source.toolName !== registration?.batchTool) return forbidden;
+  const row = batch.items.find(item => item.itemId === command.itemId);
+  // A replay can legitimately target an older attempt. Core checks the payload before the current revision.
+  if (!row?.workerAttempts?.some(entry => entry.attemptId === command.attemptId)) return conflict;
+  try {
+    const receipt = await host.resumeItem({
+      userId: desktopUser, definitionId: binding.scope.definitionId, runId: binding.runId,
+    }, command);
+    return authorized(command) ? receipt : uncertain;
+  } catch (error) {
+    if (error instanceof StandaloneItemResumeAccessError) return forbidden;
+    if (error instanceof CollaborationMutationConflictError) return conflict;
+    return uncertain;
+  }
 }
 
 /** One trusted grant for the local single-user desktop. No renderer or window owns its lifetime. */
@@ -85,7 +143,7 @@ export class StandaloneBatchIpc {
     const { standaloneBatchHost: batch, standaloneItemHost: item } = dependencies;
     const batchTool = batch.toolName;
     const itemTool = item.toolName;
-    const current = () => root === getDataRoot() && batch.userId === 'default' && item.userId === 'default'
+    const current = () => root === getDataRoot() && batch.userId === desktopUser && item.userId === desktopUser
       && batch.toolName === batchTool && item.toolName === itemTool && options.capabilities?.supportsForEach === true;
     if (!this.storage || this.disposed || this.active() || !current() || !(capacity instanceof StandaloneItemCapacity)
       || typeof options.authorizeRun !== 'function' || !itemTool?.trim() || typeof batch.authorize !== 'function'
@@ -96,6 +154,7 @@ export class StandaloneBatchIpc {
     if (this.disposed || this.active() || !current()) throw new Error('桌面批量执行宿主已变更');
     const lifetime = new AbortController();
     const authorize = batch.authorize.bind(batch);
+    const authorizeSupplement = item.authorizeSupplement;
     const allowed = ({ definitionId, runId }: DesktopRun) => current() && options.authorizeRun({ definitionId, runId }) === true;
     const stop = options.requestItemStop;
     const inspect = dependencies.inspectStandaloneItemRecovery;
@@ -137,6 +196,13 @@ export class StandaloneBatchIpc {
             const grant = allowed(scope) ? await item.authorize(scope, purpose, signal) : null;
             return allowed(scope) ? grant : null;
           },
+          authorizeSupplement: authorizeSupplement && (async (scope, signal) => {
+            const active = () => !lifetime.signal.aborted && !signal.aborted && scope.userId === item.userId
+              && item.authorizeSupplement === authorizeSupplement && allowed(scope);
+            if (!active()) return null;
+            const grant = await authorizeSupplement.call(item, scope, AbortSignal.any([signal, lifetime.signal]));
+            return active() ? grant : null;
+          }),
         },
         // Core also checks this grant under the claim lock, including autonomous refills without an IPC call.
         standaloneBatchHost: {
@@ -151,7 +217,7 @@ export class StandaloneBatchIpc {
         },
       },
     });
-    const registration: Registration = { host, lifetime, current, authorized: allowed, ready: false };
+    const registration: Registration = { host, batchTool, lifetime, current, authorized: allowed, ready: false };
     this.registration = registration;
     try {
       await recoverDesktopBatches(root, host, {
@@ -195,21 +261,27 @@ export class StandaloneBatchIpc {
   }
 
   private async dispatch(event: IpcMainInvokeEvent, args: unknown[]): Promise<StandaloneBatchResult> {
-    const forbidden = { status: 'rejected', code: 403 } as const;
-    const uncertain = { status: 'uncertain' } as const;
     let failure: StandaloneBatchResult = forbidden;
     try {
       const frame = event.senderFrame;
-      const trusted = () => frame && event.senderFrame === frame && this.isTaskBoardSender(event);
+      const trusted = () => !!frame && event.senderFrame === frame && this.isTaskBoardSender(event);
       if (!trusted()) return forbidden;
       if (this.disposed) return { status: 'rejected', code: 503 };
-      failure = { status: 'rejected', code: 400 };
+      failure = invalid;
       if (args.length !== 1) return failure;
-      const command = parseCommand(args[0]);
+      const [input] = args;
+      const request = input && typeof input === 'object' && 'action' in input ? input : undefined;
       const root = getDataRoot();
-      const registration = this.active();
+      // A read must never release a registration or fall through to an unregistered read after a grant change.
+      const registered = () => request?.action === 'itemHistory' ? this.registration : this.active();
+      const registration = registered();
+      const valid = () => !this.disposed && registered() === registration && root === getDataRoot() && trusted();
+      if (request && (request.action === 'itemHistory' || request.action === 'retryItem' || request.action === 'supplementItem')) {
+        failure = request.action === 'itemHistory' ? { status: 'unavailable' } : { status: 'rejected', code: 409 };
+        return await dispatchItem(request, root, registration, valid);
+      }
+      const command = parseRunCommand(input);
       const host = registration?.ready ? registration.host : undefined;
-      const valid = () => !this.disposed && this.active() === registration && root === getDataRoot() && trusted();
       const { definitionId } = command;
       const runId = command.action === 'launch' ? 'run-board-' + command.requestId : command.runId;
       const target = { definitionId, runId };

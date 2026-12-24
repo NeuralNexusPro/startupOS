@@ -162,7 +162,7 @@ function currentOutputs(row: StandaloneBatchItem) {
 }
 
 export function currentBatchRow(row: StandaloneBatchItem) {
-  const latest = row.workerAttempts?.at(-1);
+  const latest = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1);
   return {
     itemId: row.itemId, ordinal: row.ordinal, revision: row.revision,
     displayName: row.displayName.replace(/acb-[a-f0-9]{32}/gi, '…'),
@@ -181,7 +181,7 @@ const issueReasons = {
 };
 
 function progressItem(row: StandaloneBatchItem): StandaloneBatchProgressItem {
-  const issue = row.workerAttempts?.at(-1)?.issue;
+  const issue = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1)?.issue;
   const outputs = currentOutputs(row);
   return {
     ...currentBatchRow(row), status: row.status,

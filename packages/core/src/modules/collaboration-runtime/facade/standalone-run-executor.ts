@@ -398,6 +398,7 @@ async function captureBatchItem(
   let verifyingFiles = false;
   const guardedHost: StandaloneItemHost = {
     userId: host.userId, toolName: host.toolName, isIsolatedTool: execute => host.isIsolatedTool(execute),
+    authorizeSupplement: host.authorizeSupplement?.bind(host),
     authorize(scope, purpose, signal) {
       if (purpose === 'submit') verifyingFiles = true;
       return host.authorize(scope, purpose, signal);

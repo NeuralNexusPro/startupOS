@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  StandaloneItemRecoveryTicket, StandaloneRunLedger,
+  StandaloneItemRecoveryTicket, StandaloneRunLedger, StandaloneSupplementScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { IPC_CHANNELS as IPC, type StandaloneBatchCommand, type StandaloneBatchResult } from '../../ipc-protocol';
 import type { DesktopBatchOptions } from '../collaboration-standalone-batch-ipc';
@@ -394,6 +394,317 @@ async function restart(options: DesktopBatchOptions) {
   return grant;
 }
 
+describe('ACB.11 桌面单项补料、重试与历史', () => {
+  const reference = 'authorized-dimensions';
+  const note = '厚度为三毫米';
+  const extra = Buffer.from('thickness=3');
+  const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+  const history = (ledger: StandaloneRunLedger, index = 0) => {
+    const { definitionId, runId, workItemId, itemId } = reconcile(ledger, index);
+    return { definitionId, runId, workItemId, itemId, action: 'itemHistory' } satisfies StandaloneBatchCommand;
+  };
+  async function waiting(count: 1 | 20 = 1) {
+    const f = await install(count, 4);
+    const index = count === 1 ? 0 : 2;
+    f.nextIssue.set(index + 1, 'needs_input');
+    if (count > 1) f.nextIssue.set(7, 'failed');
+    const run = await submitRequest();
+    if (count > 1) await vi.waitFor(() => expect(f.active.size).toBe(4));
+    f.finishAll();
+    await f.grant.drain();
+    const before = await run.read();
+    const row = rows(before)[index]!;
+    expect(row.status).toBe('needs_input');
+    const supply = { ...reconcile(before, index), action: 'supplementItem', reference, note } satisfies StandaloneBatchCommand;
+    const { definitionId, runId, workItemId, itemId } = supply;
+    const scope: StandaloneSupplementScope = { definitionId, runId, workItemId, itemId, userId: 'default', reference,
+      manifestDigest: before.workItems[1]!.batch!.manifestDigest, inputRef: row.inputRef, digest: row.digest };
+    const file = { scope, inputRoot: f.inputRoot, relativePath: 'dimensions.txt', inputBytes: extra.length, digest: sha(extra) };
+    await writeFile(path.join(f.inputRoot, file.relativePath), extra);
+    const authorizeSupplement = vi.fn(async (request: StandaloneSupplementScope, signal: AbortSignal) =>
+      !signal.aborted && request.reference === reference ? file : null);
+    const options = { ...f.options, capacity: new facade.StandaloneItemCapacity(4), dependencies: {
+      ...f.dependencies, standaloneItemHost: { ...f.dependencies.standaloneItemHost, authorizeSupplement },
+    } };
+    return { f, run, before, supply, file, authorizeSupplement, options };
+  }
+
+  it('C1/C2 重建宿主后同号补料与双窗口重试各执行一次，原十八项、原图和历史不变', async () => {
+    const { f, run, before, supply, options, authorizeSupplement, file } = await waiting(20);
+    const grant = await restart(options);
+    await grant.drain();
+    expect(await run.read()).toEqual(before);
+    const retry = { ...reconcile(before, 6), action: 'retryItem' } satisfies StandaloneBatchCommand;
+    const { dispatch } = desktop;
+    const win = await desktop.board();
+    const prior = rows(before);
+    expect(prior.filter(row => row.status === 'submitted')).toHaveLength(18);
+    expect(await dispatch(history(before, 2))).toMatchObject({
+      status: 'available', resumeAction: 'supplementItem', attempts: [{ reason: '缺少尺寸' }],
+    });
+    expect(await dispatch(history(before, 6), win)).toMatchObject({ status: 'available', resumeAction: 'retryItem' });
+    const receipts = await Promise.all([dispatch(supply, win), dispatch(supply)]);
+    const { definitionId, runId, workItemId, itemId } = supply;
+    const queued = { definitionId, runId, workItemId, itemId, status: 'queued',
+      revision: before.revision + 1, itemRevision: supply.expectedItemRevision + 1 };
+    expect(receipts).toEqual([queued, queued]);
+    await grant.drain();
+    const supplied = rows(await run.read());
+    expect(supplied.filter(row => row.status === 'submitted')).toHaveLength(19);
+    expect(supplied.filter((_, i) => i !== 2)).toEqual(prior.filter((_, i) => i !== 2));
+    expect(authorizeSupplement.mock.calls.length).toBeGreaterThan(1);
+    for (const [scope] of authorizeSupplement.mock.calls) expect(scope).toEqual(file.scope);
+    expect(supplied[2]!.workerAttempts![1]!.submission?.receipt).toMatchObject({
+      source: { itemId, workItemId, digest: prior[2]!.digest, inputRef: prior[2]!.inputRef,
+        supplement: { reference, note, digest: file.digest } },
+      outputs: [{ digest: sha(Buffer.concat([Buffer.from('3'), extra])) }],
+    });
+    expect(await dispatch({ ...supply, note: '另一份说明' })).toEqual(conflict);
+    const other = { ...retry, operationId: randomUUID() };
+    const results = await Promise.all([dispatch(retry), dispatch(other, win)]);
+    expect(results).toContainEqual(conflict);
+    const winner = results.findIndex(result => result.status === 'queued');
+    expect(winner).toBeGreaterThanOrEqual(0);
+    await grant.drain();
+    const done = await run.read();
+    const saved = await run.disk();
+    expect(done.status).toBe('completed');
+    expect(rows(done).filter((_, i) => i !== 6)).toEqual(supplied.filter((_, i) => i !== 6));
+    for (const index of [2, 6]) {
+      const attempts = rows(done)[index]!.workerAttempts!;
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).toEqual(prior[index]!.workerAttempts![0]);
+      const result = await dispatch(history(done, index));
+      expect(result).toMatchObject({ status: 'available', itemStatus: 'submitted', attempts: [
+        { attemptId: attempts[0]!.attemptId, resumedBy: index === 2 ? 'supplementItem' : 'retryItem' },
+        { attemptId: attempts[1]!.attemptId, status: 'submitted', confirmed: true },
+      ] });
+      expect(JSON.stringify(result)).not.toMatch(/acb-|sessionId|inputRoot|dimensions|厚度|thickness|\.dwg|\.txt/i);
+    }
+    expect(await dispatch(winner === 0 ? retry : other)).toEqual(results[winner]);
+    expect(await dispatch(supply)).toEqual(queued);
+    expect(await dispatch({ ...retry, operationId: randomUUID() })).toEqual(conflict);
+    expect(await dispatch({ ...reconcile(done, 6), action: 'retryItem' })).toEqual(conflict);
+    await grant.drain();
+    expect(await run.disk()).toEqual(saved);
+    expect(f.starts.slice(20)).toEqual([3, 7]);
+    expect(new Set(rows(done).flatMap(row => row.workerAttempts!.map(a => a.expectedSessionId))).size).toBe(22);
+    expect(f.peak()).toBe(4);
+    expect(f.scans()).toBe(1);
+    expect(f.onError).not.toHaveBeenCalled();
+  }, 30000);
+
+  it('C5 拒绝伪造参数、越权窗口、错误运行和旧尝试，未登记执行宿主时仅可读历史', async () => {
+    const { f, run, before, supply, options, authorizeSupplement } = await waiting();
+    const query = history(before);
+    const saved = await run.disk();
+    const resume = vi.spyOn(facade.StandaloneBoardHost.prototype, 'resumeItem');
+    const invalid = { status: 'rejected', code: 400 };
+    for (const extra of [
+      { userId: 'default' }, { root }, { sessionId: 'private' }, { access: {} }, { grant: {} }, { receipt: {} },
+      { inputRef: 'new' }, { digest: 'a'.repeat(64) }, { inputRoot: root }, { ownerId: 'host' }, { claimOperationId: 'old' },
+    ]) {
+      expect(await desktop.dispatch({ ...supply, ...extra })).toEqual(invalid);
+      expect(await desktop.dispatch({ ...query, ...extra })).toEqual(invalid);
+    }
+    for (const command of [
+      { ...query, attemptId: 'old' }, { ...query, itemId: '../bad' }, { ...supply, reference: '../bad' },
+      { ...supply, note: '/private/file' }, { ...supply, expectedItemRevision: -1 }, { ...supply, operationId: '' },
+      { ...supply, action: 'retryItem' }, { ...supply, reference: undefined, note: ' ' },
+    ]) expect(await desktop.dispatch(command)).toEqual(invalid);
+    const { invoke, home } = desktop;
+    expect(await invoke(home.event(), supply, {})).toEqual(invalid);
+    for (const command of [supply, query]) {
+      expect(await desktop.dispatch(command, new TestWindow())).toEqual(denied);
+      expect(await invoke({ ...home.event(), senderFrame: { ...home.event().senderFrame } }, command)).toEqual(denied);
+      const win = await desktop.board();
+      const pending = desktop.dispatch(command, win);
+      await win.loadURL(rendererUrl);
+      expect(await pending).toEqual(denied);
+    }
+    expect(await desktop.dispatch({ ...supply, workItemId: before.workItems[0]!.id })).toEqual(denied);
+    expect(await desktop.dispatch({ ...supply, attemptId: 'old' })).toEqual(conflict);
+    expect(await desktop.dispatch({ ...query, workItemId: 'other' })).toEqual({ status: 'unavailable' });
+    const { ledger } = await facade.launchStandaloneBoardRun(reader, launch('ordinary'), root);
+    const ordinary = advance(ledger.runId, 'ordinary');
+    expect(await desktop.dispatch(ordinary)).toEqual({ status: 'ordinary' });
+    expect(await desktop.dispatch({ ...supply, definitionId: 'ordinary', runId: ledger.runId })).toEqual(denied);
+    expect(await desktop.dispatch({ ...query, definitionId: 'ordinary', runId: ledger.runId })).toEqual({ status: 'unavailable' });
+    const reading = desktop.dispatch(query);
+    vi.stubEnv('DATA_ROOT', path.join(root, 'other'));
+    expect(await reading).toEqual(denied);
+    vi.stubEnv('DATA_ROOT', root);
+    expect(await desktop.dispatch(query)).toMatchObject({ status: 'available' });
+    const switched = desktop.dispatch(supply);
+    vi.stubEnv('DATA_ROOT', path.join(root, 'other'));
+    expect(await switched).toEqual(denied);
+    vi.stubEnv('DATA_ROOT', root);
+    expect(await desktop.dispatch(supply)).toEqual(disabled);
+    expect(await desktop.dispatch(query)).toMatchObject({ status: 'available', itemStatus: 'needs_input' });
+    await restart({ ...options, authorizeRun: target => target.runId !== supply.runId });
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    expect(await desktop.dispatch(query)).toEqual(denied);
+    expect(authorizeSupplement).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    expect(await run.disk()).toEqual(saved);
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C1/C5 等待名额时附件撤权恢复原问题，取消后即使重新授权也不能再补料', async () => {
+    const { f, run, before, supply, options, authorizeSupplement, file } = await waiting();
+    options.capacity.setLimit(0);
+    const grant = await restart(options);
+    expect(await desktop.dispatch(supply)).toMatchObject({ status: 'queued' });
+    await grant.drain();
+    authorizeSupplement.mockResolvedValue(null);
+    grant.setLimit(1);
+    await grant.drain();
+    const restored = await run.read();
+    const revision = rows(before)[0]!.revision + 2;
+    expect(rows(restored)).toEqual([{ ...rows(before)[0], revision }]);
+    expect(restored.operations.at(-1)!.kind).toBe('item-resume-revoked');
+    expect(await desktop.dispatch(cancel(restored))).toEqual(run.result);
+    const saved = await run.disk();
+    authorizeSupplement.mockResolvedValue(file);
+    expect(await desktop.dispatch({ ...supply, expectedItemRevision: revision, operationId: randomUUID() })).toEqual(conflict);
+    await grant.drain();
+    expect(await run.disk()).toEqual(saved);
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C2 首次尝试的迟到成功不能覆盖重试结果，旧版本和旧尝试均不得排队', async () => {
+    const f = await install(1, 1);
+    const submit = facade.CollaborationExecutionStore.prototype.submitStandaloneItemResult;
+    let late: (() => Promise<StandaloneRunLedger>) | undefined;
+    vi.spyOn(facade.CollaborationExecutionStore.prototype, 'submitStandaloneItemResult')
+      .mockImplementationOnce(async function (this: typeof reader, claim, result) {
+        late = () => submit.call(this, claim, result);
+        return this.recordStandaloneItemIssue(claim, { status: 'failed', stopped: true, reason: '导入失败' });
+      });
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const first = await run.read();
+    const retry = { ...reconcile(first), action: 'retryItem' };
+    f.nextIssue.set(1, 'failed');
+    expect(await desktop.dispatch(retry)).toMatchObject({ status: 'queued' });
+    await f.grant.drain();
+    const second = await run.read();
+    const current = { ...reconcile(second), action: 'retryItem' };
+    expect(await desktop.dispatch({ ...current, attemptId: retry.attemptId })).toEqual(conflict);
+    expect(await desktop.dispatch({ ...current, expectedItemRevision: retry.expectedItemRevision })).toEqual(conflict);
+    expect(await desktop.dispatch(current)).toMatchObject({ status: 'queued' });
+    await f.grant.drain();
+    const saved = await run.disk();
+    await expect(late!()).rejects.toThrow();
+    expect(await run.disk()).toEqual(saved);
+    expect(await desktop.dispatch(history(first))).toMatchObject({
+      itemStatus: 'submitted', attempts: [{ status: 'failed' }, { status: 'failed' }, { status: 'submitted' }],
+    });
+    expect(f.starts).toEqual([1, 1, 1]);
+  });
+
+  it('C5 执行中和状态未知时禁止重试，只有受信核对确认退出后才可重新排队', async () => {
+    const f = await install(1, 1, 1);
+    const run = await submitRequest();
+    await vi.waitFor(() => expect(f.active.size).toBe(1));
+    expect(await desktop.dispatch({ ...reconcile(await run.read()), action: 'retryItem' })).toEqual(conflict);
+    f.finishAll();
+    await f.grant.drain();
+    let exited = false;
+    const grant = await restart({ ...f.options, dependencies: { ...f.dependencies,
+      inspectStandaloneItemRecovery: async ({ attempt, ownerId }) => exited
+        ? { attempt, ownerId, state: 'exited', proofDigest: 'a'.repeat(64) }
+        : { attempt, ownerId, state: 'unknown' },
+    } });
+    await grant.drain();
+    const unknown = await run.read();
+    const saved = await run.disk();
+    const retry = { ...reconcile(unknown), action: 'retryItem' };
+    const result = await desktop.dispatch(history(unknown));
+    expect(result).toMatchObject({ status: 'available', itemStatus: 'unknown' });
+    expect(result).not.toHaveProperty('resumeAction');
+    expect(await desktop.dispatch(retry)).toEqual(conflict);
+    expect(await run.disk()).toEqual(saved);
+    expect(f.capacity.available).toBe(0);
+    exited = true;
+    expect(await desktop.dispatch(reconcile(unknown))).toEqual(run.result);
+    await grant.drain();
+    expect(await desktop.dispatch(history(unknown))).toMatchObject({ itemStatus: 'failed', resumeAction: 'retryItem' });
+    expect(await desktop.dispatch(retry)).toEqual(conflict);
+    grant.setLimit(0);
+    expect(await desktop.dispatch({ ...reconcile(await run.read()), action: 'retryItem' })).toMatchObject({ status: 'queued' });
+    await grant.drain();
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C1/C5 资料缺授权、原图变更、授权绑定不符或授权期间撤权均不得入账', async () => {
+    const { f, run, supply, options, authorizeSupplement, file } = await waiting();
+    const saved = await run.disk();
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    let allowed = true;
+    const grant = await restart({ ...options, authorizeRun: () => allowed });
+    await grant.drain();
+    expect(await desktop.dispatch({ ...supply, expectedItemRevision: 0 })).toEqual(conflict);
+    expect(await desktop.dispatch({ ...supply, reference: 'unauthorized' })).toEqual(denied);
+    expect(await desktop.dispatch({ ...supply, reference: file.scope.inputRef })).toEqual(denied);
+    authorizeSupplement.mockResolvedValueOnce({ ...file, scope: { ...file.scope, digest: 'a'.repeat(64) } });
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    const original = path.join(f.inputRoot, '1.dwg');
+    await writeFile(original, '2');
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    await writeFile(original, '1');
+    authorizeSupplement.mockResolvedValueOnce(file).mockImplementationOnce(async () => {
+      allowed = false;
+      return file;
+    });
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    allowed = true;
+    authorizeSupplement.mockImplementationOnce(async () => {
+      grant.close();
+      return file;
+    });
+    expect(await desktop.dispatch(supply)).toEqual(denied);
+    expect(authorizeSupplement.mock.calls.at(-1)![1].aborted).toBe(true);
+    expect(await desktop.dispatch(supply)).toEqual(disabled);
+    expect(await run.disk()).toEqual(saved);
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C5 单项已受理后关窗只返回未决，历史读取不触发再次派发，取消后不能重试', async () => {
+    const { f, run, before } = await waiting();
+    const win = await desktop.board();
+    const retry = { ...reconcile(before), action: 'retryItem' };
+    expect(await desktop.dispatch(retry)).toEqual(conflict);
+    f.grant.setLimit(0);
+    const resume = facade.StandaloneBoardHost.prototype.resumeItem;
+    const calls = vi.spyOn(facade.StandaloneBoardHost.prototype, 'resumeItem').mockImplementationOnce(async function (
+      this: InstanceType<typeof facade.StandaloneBoardHost>, access, request,
+    ) {
+      const receipt = await resume.call(this, access, request);
+      win.close();
+      return receipt;
+    });
+    const command = { ...reconcile(before), action: 'supplementItem', note };
+    expect(await desktop.dispatch(command, win)).toEqual({ status: 'uncertain' });
+    await f.grant.drain();
+    const queued = await run.read();
+    const saved = await run.disk();
+    for (let i = 0; i < 2; i++) {
+      expect(await desktop.dispatch(history(before))).toMatchObject({ status: 'available', itemStatus: 'pending' });
+    }
+    expect(calls).toHaveBeenCalledOnce();
+    expect(calls).toHaveBeenCalledWith({ userId: 'default', definitionId: 'flow', runId: before.runId }, command);
+    expect(await run.disk()).toEqual(saved);
+    expect(await desktop.dispatch(cancel(queued))).toEqual(run.result);
+    expect(await desktop.dispatch({ ...retry, expectedItemRevision: rows(queued)[0]!.revision })).toEqual(conflict);
+    expect(await desktop.dispatch(history(before))).toMatchObject({ stopped: true });
+    f.grant.setLimit(1);
+    await f.grant.drain();
+    expect(f.starts).toEqual([1]);
+  });
+});
+
 describe('ACB.10 桌面正式汇总', () => {
   async function failedSummary(overrides?: Partial<DesktopBatchOptions>) {
     const f = await install(2, 2, undefined, overrides);
@@ -761,6 +1072,7 @@ describe('ACB.11 启动与命令隔离', () => {
       expect(await feature.readBoardRequestIndex(fresh.requestId, root)).toBeNull();
       expect(await desktop.dispatch(advance(second.result.runId))).toEqual(disabled);
       expect(await desktop.dispatch(cancel(await second.read()))).toEqual(disabled);
+      expect(await desktop.dispatch({ ...reconcile(await first.read()), action: 'retryItem' })).toEqual(disabled);
       expect(proceed).not.toHaveBeenCalled();
       desktop.home.close();
     } finally { gate.resolve(); }

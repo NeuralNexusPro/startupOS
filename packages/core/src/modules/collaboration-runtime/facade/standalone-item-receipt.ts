@@ -6,7 +6,7 @@ import {
   type StandaloneItemAttempt, type StandaloneItemClaim, type StandaloneItemFile, type StandaloneItemLocator,
   type StandaloneItemOutput, type StandaloneItemReceipt, type StandaloneItemScope,
 } from './standalone-item-schema';
-import type { StandaloneRunLedger } from './standalone-work-item-plan';
+import type { StandaloneRunLedger, StandaloneRunOperation } from './standalone-work-item-plan';
 
 export type {
   StandaloneItemAttempt, StandaloneItemClaim, StandaloneItemFile, StandaloneItemLocator,
@@ -37,6 +37,7 @@ export function standaloneItemSessionId(claim: StandaloneItemClaim): string {
 /** Derive from an inspected ledger and an independently verified claim, never from the submitted JSON. */
 export function standaloneItemAttempt(
   ledger: StandaloneRunLedger, claim: StandaloneItemClaim, sessionId: string, toolName: string, ordinal?: number,
+  operations: readonly StandaloneRunOperation[] = ledger.operations,
 ): StandaloneItemAttempt {
   const parent = ledger.workItems.find(item => item.id === claim.workItemId);
   const batch = parent?.batch;
@@ -50,10 +51,14 @@ export function standaloneItemAttempt(
   const { input, userId } = batch.source;
   check(row.sourceKey === hash([input.kind, input.ref, row.inputRef])
     && row.itemId === `item-${hash([ledger.runId, parent.id, batch.manifestDigest, row.sourceKey])}`);
+  // A retry or a proven unstarted dispatch retains the last authorized supplement. Never attach
+  // a later answer to an earlier claim when reconstructing its receipt, lease or issue.
+  const supplement = claim.itemRevision > 1 && operations.findLast(op => op.itemId === row.itemId
+    && op.resumption?.supplement && op.resumption.expectedItemRevision < claim.itemRevision)?.resumption?.supplement;
   const result = attemptSchema.readonly().safeParse({
     ...claim, userId, assignedAgentId: parent.assignedAgentId, sessionId, toolName,
     batchId: batch.batchId, manifestDigest: batch.manifestDigest, input,
-    sourceKey: row.sourceKey, inputRef: row.inputRef, digest: row.digest,
+    sourceKey: row.sourceKey, inputRef: row.inputRef, digest: row.digest, ...(supplement ? { supplement } : {}),
   });
   check(result.success);
   return result.data;

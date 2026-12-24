@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { CollaborationMutationConflictError } from './contract-execution-shared';
-import { appendItemChanges, itemClaimOperation } from './standalone-item-ledger';
+import { appendItemChanges, claimOf, itemClaimOperation } from './standalone-item-ledger';
 import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
+import { revokedResumeOperation } from './standalone-item-resumption';
+import { checkResumeInputs, type StandaloneItemHost } from './standalone-item-tool';
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
 import type {
   StandaloneBatch, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneRunOperation, StandaloneWorkItemState,
@@ -32,6 +34,69 @@ export async function authorizeBatchRoot(host: StandaloneBatchHost, batch: Pick<
   throw new Error('分发清单的原始授权已失效');
 }
 
+function availableSlots(parent: StandaloneWorkItemState, capacity = Number.MAX_SAFE_INTEGER): number {
+  if (parent.execution?.mode !== 'forEach' || !parent.batch) return 0;
+  // Expiry fences the writer. It does not establish that an execution has stopped.
+  const occupied = parent.batch.items.reduce((count, row) =>
+    count + Number(row.status === 'running' || row.status === 'unknown'), 0);
+  return Math.min(capacity, Math.max(0, parent.execution.maxConcurrency - occupied));
+}
+
+/** Reopen only resumed rows that could actually win this reservation. Never hash a file in the lock.
+ * A withdrawal advances the version, so the scheduler releases its reservation and rechecks siblings. */
+export async function checkQueuedResumptions(
+  ledger: StandaloneRunLedger, request: StandaloneItemClaimRequest, batchHost: StandaloneBatchHost,
+  host: StandaloneItemHost, signal: AbortSignal,
+) {
+  const parent = ledger.workItems.find(item => item.id === request.workItemId);
+  if (!parent?.batch || parent.status !== 'running' || ledger.stopRequestedAt
+    || ledger.revision !== request.expectedRunRevision || parent.revision !== request.expectedWorkItemRevision) return;
+  if (request.hostCapacity !== undefined && (!Number.isSafeInteger(request.hostCapacity) || request.hostCapacity <= 0)) return;
+  let slots = availableSlots(parent, request.hostCapacity);
+  const checks = new Map<string, { queued: StandaloneRunOperation; recheck: () => Promise<boolean> }>();
+  for (const row of parent.batch.items) {
+    if (!slots) break;
+    if (row.status !== 'pending') continue;
+    slots--;
+    const entry = row.workerAttempts?.at(-1);
+    if (!entry?.issue?.stopped) continue;
+    const queued = ledger.operations.findLast(op => op.itemId === row.itemId);
+    if (!queued?.resumption || entry.toolName !== host.toolName) throw new Error('子项回队记录或工具不匹配');
+    const prior = standaloneItemAttempt(ledger, claimOf(ledger, row, entry), entry.expectedSessionId, entry.toolName, row.ordinal);
+    const extra = queued.resumption.supplement ?? prior.supplement;
+    if (!checks.size) await authorizeBatchRoot(batchHost, parent.batch);
+    const files = await checkResumeInputs(host, prior, extra?.reference, signal).catch(() => null);
+    signal.throwIfAborted();
+    checks.set(row.itemId, {
+      queued,
+      async recheck() {
+        if (!files || files.digest !== extra?.digest) return false;
+        try { await files.recheck(); return true; }
+        catch { return false; }
+      },
+    });
+  }
+  if (!checks.size) return;
+  return async (current: StandaloneRunLedger, task: StandaloneWorkItemState, now: Date) => {
+    if (current.revision !== ledger.revision || current.stopRequestedAt || !task.batch) return current;
+    const revoked: StandaloneRunOperation[] = [];
+    const items = [...task.batch.items];
+    for (const [i, row] of items.entries()) {
+      const check = checks.get(row.itemId);
+      if (!check) continue;
+      if (!isDeepStrictEqual(check.queued, current.operations.findLast(op => op.itemId === row.itemId))) {
+        throw new CollaborationMutationConflictError('子项回队记录已变更');
+      }
+      if (await check.recheck()) continue;
+      const issue = row.workerAttempts?.at(-1)?.issue;
+      if (!issue?.stopped || row.status !== 'pending') throw new Error('子项回队版本不一致');
+      items[i] = { ...row, revision: row.revision + 1, status: issue.status };
+      revoked.push(revokedResumeOperation(check.queued, now.toISOString()));
+    }
+    return revoked.length ? appendItemChanges(current, task, items, revoked) : current;
+  };
+}
+
 /** CAS on both observed revisions. A losing caller gets the latest snapshot but no dispatch rights. */
 export function reserveStandaloneItems(
   ledger: StandaloneRunLedger, parent: StandaloneWorkItemState, request: StandaloneItemClaimRequest,
@@ -55,10 +120,7 @@ export function reserveStandaloneItems(
   if (expectedRunRevision !== ledger.revision || expectedWorkItemRevision !== parent.revision) return { ledger, claims };
 
   const rows = parent.batch.items;
-  // Expiry fences the writer. It does not establish that an execution has stopped.
-  const occupied = rows.reduce((count, row) =>
-    count + Number(row.status === 'running' || row.status === 'unknown'), 0);
-  const slots = Math.min(hostCapacity, Math.max(0, parent.execution.maxConcurrency - occupied));
+  const slots = availableSlots(parent, hostCapacity);
   if (!slots) return { ledger, claims };
 
   const claimedAt = now.toISOString();

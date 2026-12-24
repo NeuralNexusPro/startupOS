@@ -17,6 +17,8 @@ import {
 } from './standalone-execution-supervision';
 import type { StandaloneItemClaim } from './standalone-item-receipt';
 import { cancellationRequest, type StandaloneBatchCancellationRequest } from './standalone-item-recovery';
+import type { StandaloneItemResumeReceipt, StandaloneItemResumeRequest } from './standalone-item-resumption';
+import type { StandaloneWorkerSessionAccess } from './standalone-worker-session';
 import type { StandaloneItemHost } from './standalone-item-tool';
 import {
   startStandaloneItems, type StandaloneItemExecution, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
@@ -189,6 +191,18 @@ export class StandaloneBoardHost {
     this.tasks.add(work);
     try { return await work; }
     finally { this.tasks.delete(work); }
+  }
+
+  /** The authenticated service supplies access separately. A repeated receipt is never a dispatch grant. */
+  async resumeItem(access: StandaloneWorkerSessionAccess, input: StandaloneItemResumeRequest): Promise<StandaloneItemResumeReceipt> {
+    this.ensureOpen();
+    const work = this.store.resumeStandaloneItem(access, input);
+    this.tasks.add(work);
+    try {
+      const { ledger, receipt, replayed } = await work;
+      if (!replayed && !this.shutdown.signal.aborted) this.register(ledger);
+      return receipt;
+    } finally { this.tasks.delete(work); }
   }
 
   /** Same trusted ports as initial execution, but only the requested failed delivery may run. */

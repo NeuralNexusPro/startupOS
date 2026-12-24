@@ -2,6 +2,7 @@ import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-colla
 import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneSummaryRetryRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
+  StandaloneItemHistoryQuery, StandaloneItemHistoryResult, StandaloneItemResumeReceipt, StandaloneItemResumeRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 export type StandaloneBatchProgressCommand =
@@ -18,11 +19,15 @@ export type StandaloneBatchProgressReply =
 export type StandaloneBatchCommand =
   | ({ action: 'launch' } & BoardLaunchRequest)
   | { action: 'advance'; definitionId: string; runId: string }
+  | StandaloneItemResumeRequest
+  | ({ action: 'itemHistory' } & StandaloneItemHistoryQuery)
   | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
   | ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
   | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
 
 export type StandaloneBatchResult =
+  | StandaloneItemResumeReceipt
+  | StandaloneItemHistoryResult
   | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }
   | { status: 'ordinary' }
   | { status: 'rejected'; code: 400 | 403 | 409 | 503 }

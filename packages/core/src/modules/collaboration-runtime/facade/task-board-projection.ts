@@ -14,6 +14,8 @@ import type {
   WorkItemHitlRequest,
   WorkItemStatus,
 } from "./contract-execution-types";
+import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
+import type { StandaloneBatchItem } from './standalone-work-item-plan';
 import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
@@ -95,6 +97,8 @@ export interface SupervisorTaskDataChange {
 }
 
 export interface StandaloneBoardItem {
+  status?: StandaloneBatchItem['status'];
+  resumeAction?: StandaloneItemResumeRequest['action'];
   itemId: string;
   ordinal: number;
   displayName: string;
@@ -205,10 +209,13 @@ async function standaloneGroup(
       ...(executionSession ? { executionSession } : {}),
       standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
         ...(detail && item.batch ? { items: item.batch.items.map(row => {
-          const latest = row.workerAttempts?.at(-1);
+          const latest = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1);
+          const resumeAction = availableItemAction(run, row);
           const previous = row.workerAttempts?.filter(entry => entry !== latest && entry.confirmedAt);
           return {
             ...currentBatchRow(row), digest: row.digest,
+            ...(row.workerAttempts ? { status: row.status } : {}),
+            ...(resumeAction ? { resumeAction } : {}),
             ...(previous?.length ? { previousAttemptIds: previous.map(entry => entry.attemptId) } : {}),
           };
         }) } : {}),

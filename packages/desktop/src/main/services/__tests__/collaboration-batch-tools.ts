@@ -24,6 +24,7 @@ export async function controlledTools(root: string, count: number, lost?: number
   const gates = inputs.map(() => Promise.withResolvers<void>());
   let scans = 0;
   const starts: number[] = [];
+  const nextIssue = new Map<number, 'needs_input' | 'failed'>();
   const active = new Set<number>();
   const reports = new Map<string, string>();
   let omitReport = false;
@@ -46,7 +47,19 @@ export async function controlledTools(root: string, count: number, lost?: number
     peak = Math.max(peak, active.size);
     await gates[i - 1]!.promise;
     if (i === lost) throw new Error('Lost tool response ' + inputRoot);
-    const output = await params.writeOutput('model.glb', params.readInput());
+    const status = nextIssue.get(i);
+    if (status) {
+      nextIssue.delete(i);
+      await Array.fromAsync(params.readInput());
+      active.delete(i);
+      const issue = { status, reason: status === 'needs_input' ? '缺少尺寸' : '导入失败', stopped: true };
+      return { content, details: { source, issue } };
+    }
+    const model = async function* () {
+      yield* params.readInput();
+      if (params.readSupplement) yield* params.readSupplement();
+    };
+    const output = await params.writeOutput('model.glb', model());
     active.delete(i);
     return { content, details: { source, input: params.input, outputs: [output] } };
   };
@@ -112,7 +125,7 @@ export async function controlledTools(root: string, count: number, lost?: number
     },
   };
   return {
-    dependencies, getAgent, getOrCreateAgent, starts, active, scans: () => scans, peak: () => peak,
+    dependencies, getAgent, getOrCreateAgent, starts, active, nextIssue, inputRoot, scans: () => scans, peak: () => peak,
     omitNextReport: () => { omitReport = true; },
     finish: (i: number) => gates[i - 1]!.resolve(),
     finishAll: () => gates.forEach(gate => gate.resolve()),

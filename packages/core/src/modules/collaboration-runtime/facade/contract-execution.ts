@@ -78,7 +78,7 @@ import {
   type StandaloneItemWorkerResult, type StandaloneWorkerPort,
 } from './standalone-agent-worker';
 import {
-  appendStandaloneItemResult, confirmedStandaloneItem, confirmItemSession, currentStandaloneItem, liveItemClaim,
+  appendItemChanges, appendStandaloneItemResult, claimOf, confirmedStandaloneItem, confirmItemSession, currentStandaloneItem, liveItemClaim,
   commitReconciliation, openReconciliation, recordItemIssue, renewItemLease, replayReconciliation,
 } from './standalone-item-ledger';
 import {
@@ -86,13 +86,18 @@ import {
   STANDALONE_ITEM_LEASE_MS, type StandaloneBatchCancellationRequest, type StandaloneItemReconciliationRequest,
   type StandaloneItemRenewalRequest,
 } from './standalone-item-recovery';
-import { authorizeBatchRoot, reserveStandaloneItems, type StandaloneItemClaimRequest } from './standalone-item-claims';
+import { authorizeBatchRoot, checkQueuedResumptions, reserveStandaloneItems, type StandaloneItemClaimRequest } from './standalone-item-claims';
 import {
-  parseStandaloneItemLocator, standaloneItemEvidence, type StandaloneItemClaim, type StandaloneItemLocator,
+  parseStandaloneItemLocator, standaloneItemAttempt, standaloneItemEvidence, type StandaloneItemClaim, type StandaloneItemLocator,
 } from './standalone-item-receipt';
 import {
-  checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess, type StandaloneItemHost,
+  checkResumeInputs, checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess, type StandaloneItemHost,
 } from './standalone-item-tool';
+import {
+  parseResumeRequest, queueReceipt, resumeOperation, resumeTarget, StandaloneItemResumeAccessError,
+  type StandaloneItemResumeRequest,
+} from './standalone-item-resumption';
+import type { StandaloneWorkerSessionAccess } from './standalone-worker-session';
 import { checkStandaloneBatchCollection } from './standalone-batch-collection';
 import {
   acceptCollection, batchDecisionHash, batchDependencies, firstClaimId, handoffHash, readyCollection, standaloneBatchDecisionPayloadHash,
@@ -140,7 +145,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         || typeof item.authorize !== 'function') throw new Error('逐项宿主与分发授权不一致');
       this.itemHost = Object.freeze({
         userId: item.userId, toolName: item.toolName, authorize: item.authorize.bind(item),
-        isIsolatedTool: item.isIsolatedTool.bind(item),
+        isIsolatedTool: item.isIsolatedTool.bind(item), authorizeSupplement: item.authorizeSupplement?.bind(item),
       });
     }
     this.mutationLock =
@@ -374,7 +379,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         await source.recheck();
       });
     });
-    return { before, locked };
+    return { binding, before, locked };
   }
 
   private async prepareStandaloneItemMutation(
@@ -396,6 +401,64 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     };
   }
 
+  /** This write can only requeue a row. The registered host alone wakes the ordinary scheduler. */
+  async resumeStandaloneItem(access: StandaloneWorkerSessionAccess, input: StandaloneItemResumeRequest) {
+    this.standaloneShutdown?.throwIfAborted();
+    const host = this.itemHost;
+    const batchHost = this.batchHost;
+    const request = parseResumeRequest(input);
+    if (!host || !batchHost || access?.userId !== host.userId || access.definitionId !== request.definitionId
+      || access.runId !== request.runId) throw new StandaloneItemResumeAccessError();
+    const { binding, before, locked } = await this.prepareStandaloneBatchMutation(request);
+    if (!binding.boardRequest) throw new StandaloneItemResumeAccessError();
+
+    // Hash the real original and any newly granted file outside the lock. Replays need no
+    // new grant for the supplement and cannot launch a second attempt.
+    const checkInputs = async () => {
+      const { parent, row, entry } = resumeTarget(before, request, host.toolName);
+      const attempt = standaloneItemAttempt(before, claimOf(before, row, entry), entry.expectedSessionId, host.toolName);
+      const reference = request.action === 'supplementItem' ? request.reference : attempt.supplement?.reference;
+      try {
+        await authorizeBatchRoot(batchHost, parent.batch!);
+        const files = await checkResumeInputs(host, attempt, reference, this.standaloneShutdown ?? new AbortController().signal);
+        if (request.action === 'retryItem' && files.digest !== attempt.supplement?.digest) {
+          throw new StandaloneItemResumeAccessError();
+        }
+        return { row, attempt, files };
+      } catch {
+        throw new StandaloneItemResumeAccessError();
+      }
+    };
+    const checked = queueReceipt(before, request) ? undefined : await checkInputs();
+    return locked(async (current, recheck) => {
+      const previous = queueReceipt(current, request);
+      const parent = current.workItems.find(item => item.id === request.workItemId);
+      if (!parent?.batch || parent.batch.source.userId !== host.userId) throw new StandaloneItemResumeAccessError();
+      try { await recheck(parent); }
+      catch { throw new StandaloneItemResumeAccessError(); }
+      if (previous) return { ledger: current, receipt: previous, replayed: true };
+      const { row } = resumeTarget(current, request, host.toolName);
+      if (!checked || !isDeepStrictEqual(row, checked.row)) {
+        throw new CollaborationMutationConflictError('原子项已变更，请刷新后核对');
+      }
+      try { await checked.files.recheck(); }
+      catch { throw new StandaloneItemResumeAccessError(); }
+      const supplement = request.action === 'supplementItem' ? {
+        ...(request.note ? { note: request.note } : {}),
+        ...(request.reference ? { reference: request.reference, digest: checked.files.digest } : {}),
+      } : undefined;
+      const operation = resumeOperation(checked.attempt, request.operationId, row.revision,
+        request.action, supplement, this.clock().toISOString());
+      const items = parent.batch.items.map(item => item === row
+        ? { ...row, revision: row.revision + 1, status: 'pending' as const } : item);
+      const ledger = appendItemChanges(current, parent, items, [operation]);
+      verifyStandaloneWorkerAttempts(ledger);
+      verifyStandaloneBatches(ledger, this.batchOwner);
+      await this.replaceStandaloneRunLedger(ledger, this.standaloneShutdown);
+      return { ledger, receipt: queueReceipt(ledger, request)!, replayed: false };
+    });
+  }
+
   /** Only newly reserved rows receive dispatch rights. A stale wake-up is a read of the winning ledger. */
   async claimStandaloneItems(input: StandaloneItemClaimRequest) {
     this.standaloneShutdown?.throwIfAborted();
@@ -404,8 +467,17 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     if (!host || !batchHost) throw new Error('缺少逐项执行宿主授权');
     const owner = { ownerId: this.hostId, toolName: host.toolName };
     const request = { ...input };
-    const { locked, grant } = await this.prepareStandaloneItemMutation(request);
+    const { before, locked, grant } = await this.prepareStandaloneItemMutation(request);
+    const checkQueued = await checkQueuedResumptions(before, request, batchHost, host,
+      this.standaloneShutdown ?? new AbortController().signal);
     const { ledger, claims } = await locked(async (current, parent) => {
+      const checked = checkQueued ? await checkQueued(current, parent, this.clock()) : current;
+      if (checked !== current) {
+        verifyStandaloneWorkerAttempts(checked);
+        verifyStandaloneBatches(checked, this.batchOwner);
+        await this.replaceStandaloneRunLedger(checked, this.standaloneShutdown);
+        return { ledger: checked, claims: [] };
+      }
       const next = reserveStandaloneItems(current, parent, request, this.hostId, host.toolName, this.clock(),
         this.dependencies.claimTtlMs ?? STANDALONE_ITEM_LEASE_MS);
       if (next.ledger !== current) await this.replaceStandaloneRunLedger(next.ledger, this.standaloneShutdown);

@@ -10,9 +10,13 @@ import { batchDependencies, firstClaimId, readyCollection } from './standalone-b
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { claimOf } from './standalone-item-ledger';
 import { cancellationRequest, reconciliationRequest, type StandaloneItemReconciliationRequest } from './standalone-item-recovery';
+import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
+import { standaloneQueryStore, type StandaloneWorkerSessionAccess } from './standalone-worker-session';
 import { locatorSchema } from './standalone-item-schema';
 import { executeStandaloneWorkItem, notifyStandaloneReview, type StandaloneRunExecutionPorts } from './standalone-run-executor';
-import { assertStandaloneExecutionSupported, type StandaloneRunLedger } from './standalone-work-item-plan';
+import {
+  assertStandaloneExecutionSupported, type StandaloneBatchItem, type StandaloneItemIssue, type StandaloneRunLedger,
+} from './standalone-work-item-plan';
 
 /** Accept one board message without waiting for any model call. */
 export async function launchStandaloneBoardRun(
@@ -178,4 +182,79 @@ export function recoveryCommands(
     }
   }
   return commands;
+}
+
+const historyQuery = locatorSchema.omit({ attemptId: true });
+export type StandaloneItemHistoryQuery = Readonly<Required<ReturnType<typeof historyQuery.parse>>>;
+export interface StandaloneItemHistoryEntry {
+  readonly attemptId: string;
+  readonly status: Exclude<StandaloneBatchItem['status'], 'pending'> | 'not_dispatched';
+  readonly confirmed: boolean;
+  readonly reason?: string;
+  readonly evidenceHash?: string;
+  readonly resumedBy?: StandaloneItemResumeRequest['action'];
+}
+
+export type StandaloneItemHistoryResult =
+  | { readonly status: 'unavailable' }
+  | (StandaloneItemHistoryQuery & {
+      readonly status: 'available';
+      readonly ordinal: number;
+      readonly itemRevision: number;
+      readonly itemStatus: StandaloneBatchItem['status'];
+      readonly stopped: boolean;
+      readonly attemptId?: string;
+      readonly resumeAction?: StandaloneItemResumeRequest['action'];
+      readonly attempts: readonly StandaloneItemHistoryEntry[];
+    });
+
+export function isStandaloneItemHistoryQuery(value: unknown): value is StandaloneItemHistoryQuery {
+  return historyQuery.safeParse(value).success;
+}
+
+/** Public board diagnostics only. Never forward arbitrary host/legacy errors or supplementary data. */
+function publicReason(issue: StandaloneItemIssue | undefined) {
+  if (!issue) return;
+  if (issue.status === 'unknown') return '尚未确认上一次执行是否结束';
+  if (/^[\p{Script=Han}，。！？、（） ]{1,128}$/u.test(issue.reason)
+    && !/密码|密钥|凭据|令牌|口令|会话/.test(issue.reason)) return issue.reason;
+  return issue.status === 'failed' ? '本项执行失败' : '请补充本项资料';
+}
+
+/** No registered execution host, profile scan, real session ID, grant or filesystem location is needed here.
+ * Resolve a confirmed entry with readStandaloneWorkerSession and verify its evidence via readStandaloneItemResult. */
+export async function readStandaloneItemHistory(
+  access: StandaloneWorkerSessionAccess | undefined, input: StandaloneItemHistoryQuery, root = getDataRoot(),
+): Promise<StandaloneItemHistoryResult> {
+  const unavailable = { status: 'unavailable' } as const;
+  try {
+    const query = historyQuery.parse(input) as StandaloneItemHistoryQuery;
+    const { definitionId, runId, workItemId, itemId } = query;
+    if (!access?.userId || access.definitionId !== definitionId || access.runId !== runId) return unavailable;
+    const { userId } = access;
+    const { ledger, binding } = await standaloneQueryStore(root).inspectStandaloneRunWithBinding(definitionId, runId);
+    const batch = ledger.workItems.find(item => item.id === workItemId)?.batch;
+    const row = batch?.items.find(item => item.itemId === itemId);
+    if (!binding.boardRequest || batch?.source.userId !== userId || !row) return unavailable;
+    const operations = new Map(ledger.operations.filter(op => op.itemId === itemId).map(op => [op.workerAttemptId, op]));
+    const latest = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1);
+    const resumeAction = availableItemAction(ledger, row);
+    const attempts = (row.workerAttempts ?? []).map((entry): StandaloneItemHistoryEntry => {
+      const last = operations.get(entry.attemptId);
+      const resumedBy = last?.resumption?.action;
+      const status = entry === latest ? row.status : entry.issue?.status ?? (entry.submission ? 'submitted'
+        : last?.reconciliation?.observation.state === 'not_dispatched' ? 'not_dispatched' : 'unknown');
+      const reason = publicReason(entry.issue);
+      return {
+        attemptId: entry.attemptId, confirmed: !!entry.confirmedAt, status: status === 'pending' ? 'unknown' : status,
+        ...(reason ? { reason } : {}), ...(resumedBy ? { resumedBy } : {}),
+        ...(entry.submission ? { evidenceHash: entry.submission.receipt.evidenceHash } : {}),
+      };
+    });
+    return {
+      ...query, status: 'available', ordinal: row.ordinal, itemRevision: row.revision, itemStatus: row.status,
+      stopped: !!ledger.stopRequestedAt, ...(latest ? { attemptId: latest.attemptId } : {}),
+      ...(resumeAction ? { resumeAction } : {}), attempts,
+    };
+  } catch { return unavailable; }
 }

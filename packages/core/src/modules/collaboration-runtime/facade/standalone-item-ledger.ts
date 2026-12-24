@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { CollaborationMutationConflictError } from './contract-execution-shared';
+import { resumeOperation, revokedResumeOperation } from './standalone-item-resumption';
 import {
   standaloneItemAttempt, standaloneItemEvidence, standaloneItemEvidenceRef, verifyStandaloneItemReceipt,
   type StandaloneItemAttempt, type StandaloneItemClaim, type StandaloneItemLocator, type StandaloneItemReceipt,
@@ -109,7 +110,13 @@ export function verifyStandaloneItemHistory(
     let revision = 0;
     let index = 0;
     let status: StandaloneBatchItem['status'] = 'pending';
+    let legacy = false;
+    let resumed = false;
     for (const entry of row.workerAttempts) {
+      // Legacy archives can contain a superseded claim without a queue operation. Keep those
+      // histories readable, but never admit another resume or silently supersede a resumed claim.
+      if (status !== 'pending') legacy = true;
+      check(!legacy || !resumed);
       const { itemId, attemptId, claimOperationId: _claim, itemRevision, claimedAt, leaseExpiresAt, ownerId,
         assignedAgentId, toolName, expectedSessionId, confirmedAt, submission, issue, interruption,
         renewals: _renewals, ...extra } = entry;
@@ -120,7 +127,7 @@ export function verifyStandaloneItemHistory(
         && typeof ownerId === 'string' && ownerId.trim() && typeof leaseExpiresAt === 'string'
         && Date.parse(claimedAt) < Date.parse(initialExpiry(entry)));
       ids.add(attemptId);
-      const attempt = standaloneItemAttempt(ledger, claimOf(ledger, row, entry), expectedSessionId, toolName, row.ordinal);
+      const attempt = standaloneItemAttempt(ledger, claimOf(ledger, row, entry), expectedSessionId, toolName, row.ordinal, log);
       verifyLease(attempt, entry, renewalIds);
       check(isDeepStrictEqual(log[index++], itemClaimOperation(attempt, entry)));
       if (confirmedAt !== undefined) {
@@ -172,8 +179,7 @@ export function verifyStandaloneItemHistory(
       }
       if (recovering) {
         check(isDeepStrictEqual(issue, status === 'failed' ? recoveryFailure(log[index - 1]!.recordedAt) : undefined));
-        // Until an explicit retry operation exists, only a proven unstarted attempt can have a successor.
-        check(status === 'pending' || row.workerAttempts.at(-1) === entry);
+        check(status === 'pending' || row.workerAttempts.at(-1) === entry || log[index]?.kind === 'item-resume');
       }
       if (status === 'unknown') check(row.workerAttempts.at(-1) === entry);
       if (submission !== undefined) {
@@ -188,6 +194,25 @@ export function verifyStandaloneItemHistory(
           && isDeepStrictEqual(operation, submitOperation(attempt, recordedAt, receipt.evidenceHash)));
         exits.add(operation);
         status = 'submitted';
+        revision++;
+      }
+      while (log[index]?.kind === 'item-resume') {
+        const operation = log[index++]!;
+        const data = operation.resumption;
+        check(!legacy && data && issue?.stopped && Date.parse(operation.recordedAt) >= lastTime
+          && (status === 'failed' && data.action === 'retryItem' || status === 'needs_input' && data.action === 'supplementItem')
+          && isDeepStrictEqual(operation, resumeOperation(attempt, operation.operationId, revision,
+            data.action, data.supplement, operation.recordedAt)));
+        resumed = true;
+        revision++;
+        if (log[index]?.kind !== 'item-resume-revoked') {
+          status = 'pending';
+          break;
+        }
+        const revoked = log[index++]!;
+        lastTime = Date.parse(revoked.recordedAt);
+        check(lastTime >= Date.parse(operation.recordedAt)
+          && isDeepStrictEqual(revoked, revokedResumeOperation(operation, revoked.recordedAt)));
         revision++;
       }
     }

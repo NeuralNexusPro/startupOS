@@ -152,7 +152,8 @@ function verifyTransition(operation: StandaloneRunOperation, previous?: Standalo
     return;
   }
   if (previous?.kind === 'materialize' || previous?.itemId !== undefined) {
-    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue', 'item-reconcile'].includes(operation.kind));
+    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue', 'item-reconcile',
+      'item-resume', 'item-resume-revoked'].includes(operation.kind));
     return;
   }
   check(operation.itemId === undefined);
@@ -191,6 +192,7 @@ export function verifyStandaloneWorkerAttempts(ledger: StandaloneRunLedger): voi
     check(operation.kind === 'claim' || operation.handoffHash === undefined);
     check(operation.kind === 'submit' || operation.kind === 'decision' || operation.handoffOutcome === undefined);
     check(operation.kind === 'batch-stop' || operation.stopUserId === undefined);
+    check(operation.kind === 'item-resume' || operation.resumption === undefined);
     check(operation.kind === 'item-reconcile' || operation.reconciliation === undefined);
     if (operation.kind === 'batch-stop') continue;
     verifyTransition(operation, group.at(-1));

@@ -5,7 +5,7 @@ import {
   inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
 } from './standalone-item-files';
 import {
-  acceptStandaloneItemDetails, standaloneItemFileRef, verifyStandaloneItemReceipt,
+  acceptStandaloneItemDetails, standaloneItemFileRef, standaloneItemScope, verifyStandaloneItemReceipt,
   type StandaloneItemAttempt, type StandaloneItemFile, type StandaloneItemOutput, type StandaloneItemScope,
 } from './standalone-item-receipt';
 
@@ -17,6 +17,15 @@ export interface StandaloneItemGrant {
   readonly inputBytes: number;
 }
 
+/** A stable, non-bearer reference is valid only for this original input, owner and run. */
+export type StandaloneSupplementScope = Pick<StandaloneItemAttempt,
+  'definitionId' | 'runId' | 'workItemId' | 'itemId' | 'userId' | 'manifestDigest' | 'inputRef' | 'digest'>
+  & { readonly reference: string };
+export interface StandaloneSupplementGrant extends Omit<StandaloneItemGrant, 'scope'> {
+  readonly scope: StandaloneSupplementScope;
+  readonly digest: string;
+}
+
 export interface StandaloneItemAccess {
   readonly userId: string;
   readonly toolName: string;
@@ -24,6 +33,8 @@ export interface StandaloneItemAccess {
   authorize(
     scope: StandaloneItemScope, purpose: 'execute' | 'submit' | 'read', signal: AbortSignal,
   ): Promise<StandaloneItemGrant | null>;
+  /** Resolve an additional file independently. Never accept a path or a grant from the caller. */
+  authorizeSupplement?(scope: StandaloneSupplementScope, signal: AbortSignal): Promise<StandaloneSupplementGrant | null>;
 }
 
 export interface StandaloneItemHost extends StandaloneItemAccess {
@@ -36,6 +47,8 @@ export interface StandaloneItemToolParameters {
   readonly source: StandaloneItemScope;
   readonly input: StandaloneItemFile;
   readInput(): AsyncIterable<Uint8Array>;
+  /** Only when source.supplement.reference is present. The original input always stays separate. */
+  readSupplement?(): AsyncIterable<Uint8Array>;
   writeOutput(displayName: string, data: AsyncIterable<Uint8Array>): Promise<StandaloneItemOutput>;
 }
 
@@ -57,13 +70,68 @@ async function authorizedInput(
   return { file: await itemInputPath(inputRoot, relativePath), bytes: inputBytes, digest: source.digest };
 }
 
+async function authorizedSupplement(
+  host: StandaloneItemAccess, attempt: StandaloneItemAttempt, reference: string, signal: AbortSignal,
+) {
+  const { definitionId, runId, workItemId, itemId, userId, manifestDigest, inputRef, digest } = attempt;
+  check(host.userId === userId && host.toolName === attempt.toolName && reference !== inputRef
+    && reference !== attempt.input.ref);
+  const scope = Object.freeze({ definitionId, runId, workItemId, itemId, userId, manifestDigest, inputRef, digest, reference });
+  const grant = await host.authorizeSupplement?.(scope, signal);
+  signal.throwIfAborted();
+  check(grant && isDeepStrictEqual(grant.scope, scope) && /^[0-9a-f]{64}$/.test(grant.digest)
+    && Number.isSafeInteger(grant.inputBytes) && grant.inputBytes > 0);
+  return { file: await itemInputPath(grant.inputRoot, grant.relativePath), bytes: grant.inputBytes, digest: grant.digest };
+}
+
+async function checkedSupplement(
+  host: StandaloneItemAccess, attempt: StandaloneItemAttempt, reference: string, primary: string, signal: AbortSignal,
+) {
+  const file = await authorizedSupplement(host, attempt, reference, signal);
+  check(file.file !== primary);
+  const metadata = await inspectItemFile(file.file, file, signal);
+  return {
+    digest: metadata.digest,
+    async recheck() {
+      check(isDeepStrictEqual(file, await authorizedSupplement(host, attempt, reference, signal)));
+      await recheckItemFile(file.file, metadata);
+    },
+  };
+}
+
+/** Read-only preflight on the previous attempt. The reserved read scope never produces a tool event or receipt. */
+export async function checkResumeInputs(
+  host: StandaloneItemHost, previous: StandaloneItemAttempt, reference: string | undefined, signal: AbortSignal,
+) {
+  const scope = standaloneItemScope(previous, 'resume-input');
+  const input = await authorizedInput(host, scope, 'read', signal);
+  const metadata = await inspectItemFile(input.file, input, signal);
+  const extra = reference ? await checkedSupplement(host, previous, reference, input.file, signal) : undefined;
+  return {
+    digest: extra?.digest,
+    async recheck() {
+      check(isDeepStrictEqual(input, await authorizedInput(host, scope, 'read', signal)));
+      await extra?.recheck();
+      await recheckItemFile(input.file, metadata);
+    },
+  };
+}
+
 /** Prepare only inside captureAgentToolReceipt, after the real tool_execution_start event. */
 export async function prepareStandaloneItemTool(
   root: string, host: StandaloneItemHost, source: StandaloneItemScope, signal: AbortSignal,
 ) {
   const input = await authorizedInput(host, source, 'execute', signal);
   const snapshot = await snapshotItemFile(input.file, input, signal);
+  let attachment: Awaited<ReturnType<typeof snapshotItemFile>> | undefined;
+  const close = async () => { await Promise.all([snapshot.close(), attachment?.close()]); };
   try {
+    if (source.supplement?.reference) {
+      const file = await authorizedSupplement(host, source, source.supplement.reference, signal);
+      check(file.file !== input.file && file.digest === source.supplement.digest);
+      attachment = await snapshotItemFile(file.file, file, signal);
+    }
+    let received = !attachment;
     signal.throwIfAborted();
     const folder = await itemOutputDirectory(root, source, true);
     let active = true;
@@ -79,6 +147,13 @@ export async function prepareStandaloneItemTool(
         yield* snapshot.read();
         consumed = true;
       },
+      ...(attachment ? {
+        async *readSupplement() {
+          check(active && attachment && !signal.aborted);
+          yield* attachment.read();
+          received = true;
+        },
+      } : {}),
       async writeOutput(displayName: string, data: AsyncIterable<Uint8Array>) {
         check(active && !signal.aborted);
         writing++;
@@ -104,16 +179,16 @@ export async function prepareStandaloneItemTool(
       parameters,
       accept(details: unknown) {
         active = false;
-        check(consumed && !invalid && !writing && !signal.aborted);
+        check(consumed && received && !invalid && !writing && !signal.aborted);
         return acceptStandaloneItemDetails(details, source, snapshot.metadata, outputs);
       },
       async close() {
         active = false;
-        await snapshot.close();
+        await close();
       },
     };
   } catch (error) {
-    await snapshot.close();
+    await close();
     throw error;
   }
 }
@@ -130,6 +205,9 @@ export async function checkStandaloneItemFiles(
     const input = await authorizedInput(host, source, purpose, signal);
     check(input.bytes === receipt.input.bytes);
     await inspectItemFile(input.file, receipt.input, signal);
+    const extra = purpose === 'submit' && source.supplement?.reference
+      ? await checkedSupplement(host, source, source.supplement.reference, input.file, signal) : undefined;
+    if (extra) check(extra.digest === source.supplement?.digest);
     const folder = await itemOutputDirectory(root, source);
     for (const file of outputs) await inspectItemFile(path.join(folder, file.ref), file, signal);
     return {
@@ -138,6 +216,7 @@ export async function checkStandaloneItemFiles(
         try {
           const current = await authorizedInput(host, source, purpose, signal);
           check(isDeepStrictEqual(input, current) && folder === await itemOutputDirectory(root, source));
+          await extra?.recheck();
           await recheckItemFile(input.file, receipt.input);
           for (const file of outputs) await recheckItemFile(path.join(folder, file.ref), file);
         } catch {

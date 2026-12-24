@@ -98,6 +98,29 @@ describe('preload', () => {
     expect(await collaboration.dispatchStandaloneBatch(command)).toEqual({ status: 'uncertain' });
   });
 
+  it('ACB.11-C5 keeps item history and resumption on the batch bridge without retrying a lost reply', async () => {
+    const api = await loadPreloadApi();
+    const { dispatchStandaloneBatch } = api['collaboration'] as {
+      dispatchStandaloneBatch(...args: unknown[]): Promise<unknown>;
+    };
+    const channel = IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH;
+    const query = { definitionId: 'd', runId: 'r', workItemId: 'r:w', itemId: 'item-' + 'a'.repeat(64) };
+    const target = { ...query, attemptId: 'a', operationId: 'op', expectedItemRevision: 3 };
+    const queued = { ...query, status: 'queued', revision: 12, itemRevision: 4 };
+    const read = { action: 'itemHistory', ...query };
+    const retry = { action: 'retryItem', ...target };
+    const supply = { action: 'supplementItem', ...target, note: '厚度为三毫米', reference: 'dimensions' };
+    for (const [command, reply] of [[read, { status: 'unavailable' }], [retry, queued], [supply, queued]]) {
+      invoke.mockResolvedValueOnce(reply);
+      expect(await dispatchStandaloneBatch(command)).toEqual(reply);
+      expect(invoke).toHaveBeenLastCalledWith(channel, command);
+    }
+    expect(await dispatchStandaloneBatch(supply, { userId: 'default' })).toEqual({ status: 'rejected', code: 400 });
+    invoke.mockRejectedValueOnce(new Error('/private/ledger.json'));
+    expect(await dispatchStandaloneBatch(retry)).toEqual({ status: 'uncertain' });
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
   it('exposes the ontology cross-package invoke method with a precise channel', async () => {
     const api = await loadPreloadApi();
     const ontologyCrossPackage = api['ontologyCrossPackage'] as {

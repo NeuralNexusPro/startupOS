@@ -102,6 +102,7 @@ const electronApi = {
       }
     },
     async dispatchStandaloneBatch(command: StandaloneBatchCommand): Promise<StandaloneBatchResult> {
+      if (arguments.length !== 1) return { status: 'rejected', code: 400 };
       try {
         return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH, command);
       } catch {

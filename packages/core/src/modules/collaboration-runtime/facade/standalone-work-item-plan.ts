@@ -4,7 +4,7 @@ import {
 } from '../../../lib/features/agent-collaboration';
 
 import type { StandaloneBatchReceipt } from './standalone-batch-manifest';
-import type { StandaloneItemObservation, StandaloneItemReceipt } from './standalone-item-schema';
+import type { StandaloneItemObservation, StandaloneItemReceipt, StandaloneItemSupplement } from './standalone-item-schema';
 
 export interface StandaloneWorkItemPlan {
   readonly id: string;
@@ -135,7 +135,12 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 export interface StandaloneRunOperation {
   readonly operationId: string;
   readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize' | 'collection'
-    | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue' | 'item-reconcile' | 'batch-stop';
+    | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue' | 'item-reconcile' | 'item-resume' | 'item-resume-revoked' | 'batch-stop';
+  readonly resumption?: {
+    readonly expectedItemRevision: number;
+    readonly action: 'retryItem' | 'supplementItem';
+    readonly supplement?: StandaloneItemSupplement;
+  };
   readonly stopUserId?: string;
   readonly reconciliation?: {
     readonly expectedItemRevision: number;

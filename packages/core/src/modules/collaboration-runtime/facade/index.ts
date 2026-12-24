@@ -81,8 +81,15 @@ export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export {
   launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun,
   retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
+  isStandaloneItemHistoryQuery, readStandaloneItemHistory,
+  type StandaloneItemHistoryQuery, type StandaloneItemHistoryEntry, type StandaloneItemHistoryResult,
   type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
 } from './standalone-board';
+export {
+  isStandaloneItemResumeRequest, StandaloneItemResumeAccessError,
+  type StandaloneItemResumeRequest, type StandaloneItemResumeReceipt,
+} from './standalone-item-resumption';
+export type { StandaloneItemSupplement } from './standalone-item-schema';
 export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
 export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
 export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';
@@ -102,6 +109,7 @@ export type {
 } from './standalone-item-receipt';
 export type {
   StandaloneItemAccess, StandaloneItemGrant, StandaloneItemHost, StandaloneItemToolParameters,
+  StandaloneSupplementGrant, StandaloneSupplementScope,
 } from './standalone-item-tool';
 export {
   isStandaloneWorkerSessionQuery, readStandaloneWorkerSession,
