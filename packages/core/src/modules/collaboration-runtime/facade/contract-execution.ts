@@ -116,6 +116,8 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       /** Trusted executor only. Requires the original batch host to recheck its local grant. */
       readonly standaloneItemHost?: StandaloneItemHost;
     } = {},
+    /** Process-local host lifetime. Only fences new claims and starts, never confirmations or results. */
+    readonly standaloneShutdown?: AbortSignal,
   ) {
     const host = dependencies.standaloneBatchHost;
     if (host) {
@@ -312,12 +314,18 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     return content;
   }
 
-  private async replaceStandaloneRunLedger(snapshot: StandaloneRunLedger): Promise<void> {
+  private async replaceStandaloneRunLedger(snapshot: StandaloneRunLedger, shutdown?: AbortSignal): Promise<void> {
+    shutdown?.throwIfAborted();
     const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, snapshot.scope, snapshot.runId);
     const temporary = `${filePath}.${randomUUID()}.tmp`;
     await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
-    try { await fs.rename(temporary, filePath); }
-    finally { await fs.rm(temporary, { force: true }); }
+    try {
+      // Once rename starts the claim may be durable. Never report cancellation after that point.
+      shutdown?.throwIfAborted();
+      await fs.rename(temporary, filePath);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
   }
 
   /** Hash evidence up front. In the lock re-read the binding and log, and recheck the local grant and file identities. */
@@ -352,6 +360,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
 
   /** Only newly reserved rows receive dispatch rights. A stale wake-up is a read of the winning ledger. */
   async claimStandaloneItems(input: StandaloneItemClaimRequest) {
+    this.standaloneShutdown?.throwIfAborted();
     const host = this.itemHost;
     const batchHost = this.batchHost;
     if (!host || !batchHost) throw new Error('缺少逐项执行宿主授权');
@@ -360,7 +369,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const { locked, grant } = await this.prepareStandaloneItemMutation(request);
     const { ledger, claims } = await locked(async (current, parent) => {
       const next = reserveStandaloneItems(current, parent, request, this.hostId, host.toolName, this.clock(), this.claimTtlMs);
-      if (next.ledger !== current) await this.replaceStandaloneRunLedger(next.ledger);
+      if (next.ledger !== current) await this.replaceStandaloneRunLedger(next.ledger, this.standaloneShutdown);
       return next;
     });
     // Never derive dispatch rights from a persisted attempt, even on another store with the same host ID.
@@ -531,6 +540,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     leaseMs?: number;
     requireNewClaim?: boolean;
   }): Promise<StandaloneRunLedger> {
+    this.standaloneShutdown?.throwIfAborted();
     identifier(input.operationId, 'operationId');
     nonEmpty(input.payloadHash, 'payloadHash');
     const leaseMs = input.leaseMs ?? 300_000;
@@ -578,7 +588,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
           payloadHash: input.payloadHash, recordedAt: now.toISOString(),
         }],
       };
-      await this.replaceStandaloneRunLedger(next);
+      await this.replaceStandaloneRunLedger(next, this.standaloneShutdown);
       return next;
     });
   }

@@ -506,3 +506,62 @@ describe('协作目录和主任务', () => {
     expect(screen.getByText('准备报告')).toBeVisible();
   });
 });
+
+describe('ACB.9 后台批次', () => {
+  const batch = { data: { ...ledger.data, scope: { ...ledger.data.scope, kind: 'agent-collaboration' },
+    workItems: [{ execution: { mode: 'forEach', maxConcurrency: 4 } }] } };
+  const accepted = { status: 'accepted', ...ref, definitionVersion: 1 };
+  const host = window as Window & { electron?: unknown };
+  afterEach(() => { delete host.electron; vi.useRealTimers(); });
+
+  it('Web 受理后不重复推进，手动继续仍可发送命令', async () => {
+    const pending = { ...run, tasks: [{ ...task, status: 'pending' }] };
+    mockBoard(empty, (url, init) => {
+      if (init?.method === 'POST') { return reply(batch); }
+      if (url.includes('runId=')) { return reply({ ...detail, standaloneRuns: [pending] }); }
+      return undefined;
+    });
+    render(<SupervisorTaskBoardWindow />); await compose('逐项制图'); click('发送');
+    await screen.findByText('继续执行');
+    expect(requests).toHaveLength(1);
+    click('继续执行');
+    await waitFor(() => expect(requests[1]).toEqual({ action: 'advance', ...ref }));
+  });
+
+  it('首屏早于后台认领时只刷新投影，不定时发命令', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let prepared = true;
+    const waiting = { ...run, status: 'prepared', tasks: [{ ...task, status: 'pending' }] };
+    mockBoard(empty, (url, init) => {
+      if (init?.method === 'POST') { return reply(batch); }
+      if (url.includes('runId=')) { return reply({ ...detail, standaloneRuns: [prepared ? waiting : run] }); }
+      return undefined;
+    });
+    render(<SupervisorTaskBoardWindow />); await compose('核对进度'); click('发送');
+    await screen.findByText('继续执行');
+    prepared = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText('查看证据')).toBeVisible();
+    expect(requests).toHaveLength(1);
+  });
+
+  it('桌面已受理后，核对时遇到 404 仍保留原请求，重开核对不发送第二条命令', async () => {
+    const dispatch = vi.fn(async () => accepted);
+    host.electron = { collaboration: { dispatchStandaloneBatch: dispatch } };
+    let readable = false;
+    mockBoard(empty, url => url.includes('?requestId=') ? reply(batch, readable ? 200 : 404) : undefined);
+    const first = render(<SupervisorTaskBoardWindow />);
+    await compose('保留原请求'); click('发送');
+    await screen.findByText('核对发送结果');
+    first.unmount();
+    render(<SupervisorTaskBoardWindow />); click('发起任务');
+    fireEvent.click(await screen.findByText('核对发送结果'));
+    await screen.findByText('暂时无法确认是否已发送，请先核对结果。');
+    expect(screen.queryByText('重新发送')).toBeNull();
+    readable = true;
+    click('核对发送结果');
+    await screen.findByText('查看证据');
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(requests).toEqual([]);
+  });
+});

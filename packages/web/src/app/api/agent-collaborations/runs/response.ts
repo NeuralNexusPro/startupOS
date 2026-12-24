@@ -4,6 +4,13 @@ import { publicWorkerError } from '@/services/agent-collaboration/worker-error';
 
 import type { StandaloneRunLedger, StandaloneWorkItemState } from '@originos/core/modules/collaboration-runtime/facade';
 
+// Parser diagnostics may quote ledger bytes. Filesystem errors include private paths.
+export function runError(error: unknown, fallback: string): string {
+  if (!(error instanceof Error) || error instanceof SyntaxError || error instanceof TypeError
+      || error.name === 'ZodError' || 'path' in error || 'syscall' in error) { return fallback; }
+  return publicWorkerError(error.message);
+}
+
 // A frozen plan may include the static execution settings of a batch-capable host.
 type StaticExecution = { mode: 'once' } | { mode: 'forEach'; maxConcurrency: number };
 
@@ -48,7 +55,8 @@ export function runResponse(value: StandaloneRunLedger | StandaloneRunLedger[], 
         leaseExpiresAt: item.leaseExpiresAt,
         failureReason: item.failureReason && publicWorkerError(item.failureReason),
         machineReceipt: machineReceipt && {
-          status: machineReceipt.status, checkedAt: machineReceipt.checkedAt, reason: machineReceipt.reason,
+          status: machineReceipt.status, checkedAt: machineReceipt.checkedAt,
+          reason: machineReceipt.reason && publicWorkerError(machineReceipt.reason),
         },
         approvalReceipt: approvalReceipt && {
           operationId: approvalReceipt.operationId, approverName: approvalReceipt.approverName,

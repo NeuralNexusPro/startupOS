@@ -1,6 +1,6 @@
 # ACB.10 逐项更新汇总工作台与整批交付
 
-**状态** Planning　 **优先级** P0　 **Owner** 协作运行时组
+**状态** In Progress　 **优先级** P0　 **Owner** 协作运行时组
 
 [构建 Agent 协作](../README.md) · [批量执行路线](../batch-execution.md) · 依赖 [ACB.6](../story-ACB.6/README.md)、[ACB.8](../story-ACB.8/README.md)、[ACB.9](../story-ACB.9/README.md)
 
@@ -17,5 +17,7 @@
 [需求和验收标准](requirements.md) · [交互](interaction.md) · [架构](architecture.md) · [实施任务](implementation.md) · [测试矩阵](testing.md)
 
 ## 变更历史
+
+- 2026-12-25　开始 ACB10-T1。已核对现有看板的清单、产物引用和汇总节点状态，受信观察入口尚待接入。
 
 - 2026-12-24　两项独立提案均已通过严格校验。两项均获批，按前置依赖顺序实施。

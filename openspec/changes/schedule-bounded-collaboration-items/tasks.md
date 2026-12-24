@@ -9,8 +9,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.9 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)中本任务的 AC1–4、AC6–7 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate schedule-bounded-collaboration-items --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.9 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)中本任务的 AC1–4、AC6–7 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate schedule-bounded-collaboration-items --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -19,3 +19,5 @@
 - 1.2　提交 `66fb3263` 合入 `d7a88d18`。新增 15 项账本测试，Core 168 项、Web 96 项通过。双宿主竞争同一份 20 项清单，峰值为 4，18 项已提交，2 项单独记录异常。补位和异常分类由测试宿主触发，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)。
 - 1.3　任务提交 `9b9d37c9` 合入 `0866f8cb`。新增 18 项执行器测试，Core 186 项、Web 96 项通过。20 项峰值 4，明确缺料和失败各一项，18 项成功，失联时保留容量。补位由测试程序触发，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)。
 - 2.1　已逐包审查和集成。功能分支 `0866f8cb` 通过 Core 418 项、Web 456 项、桌面 230 项。三包类型诊断与基线相同，已更新执行契约、Story 和两处变更记录。正式后台唤醒与关窗验收随 ACB9-T2 联调。
+- 2.2　在本地功能分支 `c51f3fd1` 联合验收“通过 ACB.9 中定义的测试 case”，目标已完成。macOS arm64、Node.js 24.22.2、pnpm 9.15.9，执行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)中的两条命令，Core 215 项、Web 105 项通过。AC1–4、AC6–7 均通过。双进程各有 3 个名额时节点峰值仍为 4，20 项各启动一次。受控工具验证调度，未使用真实 CAD。
+- 2.3　联合验收后严格校验通过。Web lint 无错误，保留 3526 条警告。架构扫描覆盖 1144 个生产文件，无诊断。检查器自测 51 个导入用例在两个工作目录通过，Core 导出白名单校验通过。仅本地集成，发布和归档未执行。

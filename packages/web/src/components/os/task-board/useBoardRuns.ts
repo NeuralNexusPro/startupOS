@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { boardApi, BoardRequestError, type BoardRun, type BoardTask, type RunRef } from '@/services/agent-collaboration/board';
+import { boardApi, BoardRequestError, takeBatchReceipt, type BoardRun, type BoardTask, type RunRef } from '@/services/agent-collaboration/board';
 
 export const runKey = ({ definitionId, runId }: RunRef): string => JSON.stringify([definitionId, runId]);
 export const problem = (reason: unknown): string => reason instanceof Error ? reason.message : '读取失败，请重试';
@@ -25,6 +25,7 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
   const [accessLost, setAccessLost] = useState(false);
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
   const [active, setActive] = useState<string[]>([]);
+  const [acceptedBatch, setAcceptedBatch] = useState<string>();
   const executing = useRef(new Set<string>());
   const current = useRef(initialRun);
   const request = useRef(0);
@@ -46,21 +47,29 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
   function select(ref?: RunRef): void {
     ++request.current;
     current.current = ref;
-    setSelected(ref); setDetail(undefined); setError(''); setAccessLost(false);
+    setAcceptedBatch(undefined); setSelected(ref); setDetail(undefined); setError(''); setAccessLost(false);
     if (ref) {void refresh();}
   }
   useEffect(() => {
     void refresh();
     return () => { ++request.current; };
   }, [refresh]);
-  const polling = detail?.tasks.some(task => task.status === 'running') || Boolean(selected && active.includes(runKey(selected)));
+  // The first read may precede the dispatcher's claim. Poll projections only.
+  const polling = detail?.tasks.some(task => task.status === 'running') || Boolean(selected && active.includes(runKey(selected)))
+    || (detail?.status === 'prepared' && acceptedBatch === runKey(detail));
   useEffect(() => {
     if (!polling) {return;}
     const interval = window.setInterval(() => { if (!document.hidden) {void refresh();} }, 3000);
     return () => window.clearInterval(interval);
   }, [polling, refresh]);
-  async function advance(ref: RunRef): Promise<void> {
+  async function advance(ref: RunRef, afterDelivery = false): Promise<void> {
+    // The launch/lookup callback supplies a bare ref. Manual continue supplies
+    // the full run. A batch is already registered and lookup must stay read-only.
     const key = runKey(ref);
+    if (!afterDelivery && !('tasks' in ref) && takeBatchReceipt(ref)) {
+      if (current.current && runKey(current.current) === key) {setAcceptedBatch(key);}
+      return;
+    }
     if (executing.current.has(key)) {return;}
     executing.current.add(key);
     setActive([...executing.current]);
@@ -80,7 +89,7 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
     try {
       await boardApi.deliver(task, decision, note);
       const boardLaunch = task.standalone.requestId || (detail && runKey(detail) === runKey(ref) && detail.requestId);
-      if (boardLaunch && (!decision || decision === 'approve')) {void advance(ref);}
+      if (boardLaunch && (!decision || decision === 'approve')) {void advance(ref, true);}
     } finally {
       if (current.current && runKey(current.current) === runKey(ref)) {void refresh();}
       void reload();

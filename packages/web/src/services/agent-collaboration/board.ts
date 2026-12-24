@@ -1,3 +1,5 @@
+import { dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
+
 import type { WorkerSessionSelection } from './worker-session';
 import type { BoardLaunchRequest, listLaunchableAgentCollaborations } from '@originos/core/lib/features/agent-collaboration';
 import type { StandaloneRunLedger, StandaloneTaskBoardRun, SupervisorTaskBoardProjection } from '@originos/core/modules/collaboration-runtime/facade';
@@ -60,6 +62,66 @@ async function command(method: 'POST' | 'PATCH', body: object): Promise<Standalo
   return result.data;
 }
 
+const rejected = {
+  400: '协作运行请求无效', 403: '无权执行这次协作', 409: '发起请求与已有协作任务冲突', 503: '后台执行服务暂不可用',
+};
+const uncertain = (): BoardRequestError => new BoardRequestError('暂时无法确认协作运行，请核对进度', 503);
+const sending = new Set<string>();
+
+// TaskConversation passes a fresh RunRef to its immediate advance callback. Consume
+// the receipt once there, without suppressing a later user command or a decision.
+const batchReceipts = new Set<string>();
+const isBatch = (ledger: StandaloneRunLedger): boolean =>
+  Array.isArray(ledger?.workItems) && ledger.workItems.some(item => item?.execution?.mode === 'forEach');
+
+function received(ledger: StandaloneRunLedger): StandaloneRunLedger {
+  if (isBatch(ledger)) {
+    // A sender can unmount before consuming its receipt. Retain no ledger or message.
+    if (batchReceipts.size >= 64) { batchReceipts.delete(batchReceipts.values().next().value!); }
+    batchReceipts.add(JSON.stringify([ledger.scope.definitionId, ledger.runId]));
+  }
+  return ledger;
+}
+
+export function takeBatchReceipt({ definitionId, runId }: RunRef): boolean {
+  return batchReceipts.delete(JSON.stringify([definitionId, runId]));
+}
+
+async function inspect(query: Record<string, string>, accepted?: BatchAcceptance): Promise<StandaloneRunLedger> {
+  let ledger: StandaloneRunLedger;
+  try {
+    ledger = (await read<{ data: StandaloneRunLedger }>(`${runs}?${new URLSearchParams(query)}`)).data;
+  } catch (error) {
+    // Even a 404 while reflecting an accepted IPC launch must not unlock a resend.
+    if (accepted) { throw uncertain(); }
+    throw error;
+  }
+  if (accepted && (ledger?.scope?.kind !== 'agent-collaboration' || ledger.scope.definitionId !== accepted.definitionId
+      || ledger.runId !== accepted.runId || ledger.definitionVersion !== accepted.definitionVersion || !isBatch(ledger))) { throw uncertain(); }
+  return ledger;
+}
+
+async function lookup(requestId: string): Promise<StandaloneRunLedger> {
+  const accepted = pendingAcceptance(requestId);
+  const ledger = await inspect({ requestId }, accepted);
+  if (accepted) { rememberAcceptance(requestId, undefined); }
+  return ledger;
+}
+
+async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
+  const reply = await dispatchBatch(input);
+  if (reply.status === 'ordinary') { return command(input.action === 'launch' ? 'POST' : 'PATCH', input); }
+  if (reply.status === 'rejected') { throw new BoardRequestError(rejected[reply.code], reply.code); }
+  if (reply.status !== 'accepted' || reply.definitionId !== input.definitionId) { throw uncertain(); }
+  if (input.action === 'launch') {
+    if (reply.definitionVersion !== input.version) { throw uncertain(); }
+    rememberAcceptance(input.requestId, reply);
+    return lookup(input.requestId);
+  }
+  if (reply.runId !== input.runId) { throw uncertain(); }
+  return inspect({ definitionId: input.definitionId, runId: input.runId }, reply);
+}
+
 export const boardApi = {
   projection(query: Record<string, string> = {}): Promise<BoardProjection> {
     const search = new URLSearchParams(query).toString();
@@ -68,11 +130,18 @@ export const boardApi = {
   async targets(): Promise<LaunchTarget[]> {
     return (await read<{ data: LaunchTarget[] }>('/api/agent-collaborations?view=launchable')).data;
   },
-  launch: (request: LaunchRequest) => command('POST', { action: 'launch', ...request }),
-  async lookup(requestId: string): Promise<StandaloneRunLedger> {
-    return (await read<{ data: StandaloneRunLedger }>(`${runs}?${new URLSearchParams({ requestId })}`)).data;
+  async launch({ definitionId, version, requestId, message }: LaunchRequest): Promise<StandaloneRunLedger> {
+    if (sending.has(requestId) || pendingAcceptance(requestId)) { throw uncertain(); }
+    sending.add(requestId);
+    try {
+      return received(await dispatch({ action: 'launch', definitionId, version, requestId, message }));
+    } finally { sending.delete(requestId); }
   },
-  advance: ({ definitionId, runId }: RunRef) => command('PATCH', { action: 'advance', definitionId, runId }),
+  async lookup(requestId: string): Promise<StandaloneRunLedger> {
+    if (sending.has(requestId)) { throw uncertain(); }
+    return received(await lookup(requestId));
+  },
+  advance: ({ definitionId, runId }: RunRef): Promise<StandaloneRunLedger> => dispatch({ action: 'advance', definitionId, runId }),
   deliver(task: BoardTask, decision?: 'approve' | 'reject' | 'revise', note?: string): Promise<StandaloneRunLedger> {
     const item = task.standalone;
     if (!item || !task.runId) { throw new Error('无法定位交付任务'); }

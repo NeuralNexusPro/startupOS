@@ -1,6 +1,6 @@
 # Epic ACB：构建 Agent 协作
 
-**状态：** In Progress（独立协作可从看板发起和验收，ACB.6–8 已通过本地联合验收，ACB.9 实施中，ACB.10–11 待接入）
+**状态：** In Progress（独立协作可从看板发起和验收，ACB.6–9 已通过本地联合验收，ACB.10–11 正在接入）
 **优先级：** High  
 **基线：** `origin/dev` `7b893d4`（2026-12-09）  
 **负责人：** 待分配
@@ -46,8 +46,8 @@
 | [ACB.6](story-ACB.6/README.md) | 从任务看板查看执行会话与模型 | Review · 在任务详情打开真实执行记录和受信工作台 | ACB.3、ACB.5 |
 | [ACB.7](story-ACB.7/README.md) | 在 Flow 节点配置按需并发 | Review · 冻结执行方式与最大并发数 | ACB.1、ACB.2、ACB.3 |
 | [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | Review · 一份有效清单生成可追溯的子项 | ACB.7 |
-| [ACB.9](story-ACB.9/README.md) | 限流调度、滚动补位与单项异常隔离 | In Progress · 后台按空位补入，异常仅影响当前项 | ACB.7、ACB.8 |
-| [ACB.10](story-ACB.10/README.md) | 逐项更新汇总工作台与整批交付 | Planning · 先看全部条目，按项更新，通过验收后正式交付 | ACB.6、ACB.8、ACB.9 |
+| [ACB.9](story-ACB.9/README.md) | 限流调度、滚动补位与单项异常隔离 | Review · 后台按空位补入，异常仅影响当前项 | ACB.7、ACB.8 |
+| [ACB.10](story-ACB.10/README.md) | 逐项更新汇总工作台与整批交付 | In Progress · 先看全部条目，按项更新，通过验收后正式交付 | ACB.6、ACB.8、ACB.9 |
 | [ACB.11](story-ACB.11/README.md) | 单项补料重试与中断恢复 | Planning · 续租、重启核对、定向补料和重试 | ACB.6、ACB.9、ACB.10 |
 
 ## 批量执行规划 · 2026-12-24

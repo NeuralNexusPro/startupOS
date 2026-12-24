@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -8,7 +9,7 @@ import {
   getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
 } from '../../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
-import { originOSStandaloneWorker } from '../standalone-agent-worker';
+import { originOSStandaloneWorker, type StandaloneWorkerRequest } from '../standalone-agent-worker';
 import { findStandaloneBoardRun, launchStandaloneBoardRun } from '../standalone-board';
 import { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from '../standalone-board-host';
 import type { StandaloneItemToolParameters } from '../standalone-item-tool';
@@ -278,9 +279,8 @@ describe('独立协作长驻宿主', () => {
 });
 
 describe('命令、资源通知与退出边界', () => {
-  it('普通单次发起不登记，显式推进仍返回原先的执行结果', async () => {
-    const f = await fixture(1);
-    const definitionId = 'ordinary';
+  async function publishOrdinary() {
+    const definitionId = `ordinary-${randomUUID()}`;
     await saveAgentCollaboration({
       id: definitionId, name: '图纸', goal: '处理', finalDeliverable: '结果', status: 'draft',
       deliveries: ['one', 'two'].map((id, i) => ({
@@ -290,6 +290,12 @@ describe('命令、资源通知与退出边界', () => {
       })),
     }, root);
     await publishAgentCollaboration(definitionId, root, new Set(['dispatcher']));
+    return definitionId;
+  }
+
+  it('普通单次发起不登记，显式推进仍返回原先的执行结果', async () => {
+    const f = await fixture(1);
+    const definitionId = await publishOrdinary();
     const resolveIdentity = vi.fn(async (item: StandaloneWorkItemState) => {
       await installAgent(item.workerAttempts!.at(-1)!.expectedSessionId, 'text');
       return f.ports.resolveIdentity!(item);
@@ -472,6 +478,203 @@ describe('命令、资源通知与退出边界', () => {
     await f.finish(3);
     expect(rows(await f.drain()).map(row => row.status)).toEqual(['running', 'running', 'submitted']);
     expect(f.starts).toEqual([3]);
+    expect(pool.available).toBe(1);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
+  it.each(['once', 'dispatch'])('%s 在认领入口等待时关停，恢复后不写账、不派发', async mode => {
+    const f = await fixture(1);
+    const definitionId = mode === 'once' ? await publishOrdinary() : 'flow';
+    const onError = vi.fn();
+    const resolveIdentity = vi.fn(f.ports.resolveIdentity!);
+    const host = service(f, { onError, ports: { resolveIdentity, worker: originOSStandaloneWorker } });
+    const claim = host.store.claimStandaloneWorkItem.bind(host.store);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(host.store, 'claimStandaloneWorkItem').mockImplementationOnce(async request => {
+      entered.resolve();
+      await resume.promise;
+      return claim(request);
+    });
+    const { ledger } = await host.launch({ definitionId, requestId: randomUUID(), version: 1, message: '处理' }, agents);
+    const advancing = mode === 'once' ? host.advance({ definitionId, runId: ledger.runId }) : undefined;
+    await entered.promise;
+    host.close();
+    resume.resolve();
+    await advancing;
+    await host.drain();
+    expect(await host.store.inspectStandaloneRun(definitionId, ledger.runId)).toEqual(ledger);
+    expect(resolveIdentity).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each(['identity', 'launch', 'prompt', 'running'])('单次执行在 %s 关停，未启动的保留认领，已启动的正常写回', async phase => {
+    const f = await fixture(1);
+    const definitionId = await publishOrdinary();
+    const started = Promise.withResolvers<void>();
+    const execute = vi.fn((request: StandaloneWorkerRequest) => {
+      if (phase === 'launch') host.close();
+      return originOSStandaloneWorker.execute(request);
+    });
+    const { launcherRegistry } = await import('../../../../lib/features/services/launcher');
+    const launch = vi.spyOn(launcherRegistry, 'launch');
+    let worker: Awaited<ReturnType<typeof installAgent>>;
+    const host: StandaloneBoardHost = service(f, { ports: {
+      worker: { execute },
+      resolveIdentity: async item => {
+        worker = await installAgent(item.workerAttempts!.at(-1)!.expectedSessionId, 'text');
+        if (phase === 'identity') host.close();
+        if (phase === 'prompt') {
+          const state = worker.session.getSessionState;
+          vi.spyOn(worker.session, 'getSessionState').mockImplementationOnce(async () => {
+            host.close();
+            return state();
+          });
+        }
+        if (phase === 'running') worker.session.prompt.mockImplementationOnce(async prompt => {
+          host.close();
+          started.resolve();
+          await worker.pi.prompt(prompt);
+        });
+        return f.ports.resolveIdentity!(item);
+      },
+    } });
+    const { ledger } = await host.launch({ definitionId, requestId: randomUUID(), version: 1, message: '处理' }, agents);
+    const submit = vi.spyOn(host.store, 'submitStandaloneDelivery');
+    const advancing = host.advance({ definitionId, runId: ledger.runId });
+    if (phase === 'running') {
+      await started.promise;
+      await host.drain();
+      expect(submit).toHaveBeenCalledOnce();
+    }
+    const after = await advancing;
+    const launched = phase === 'prompt' || phase === 'running';
+    expect(execute).toHaveBeenCalledTimes(phase === 'identity' ? 0 : 1);
+    expect(launch).toHaveBeenCalledTimes(launched ? 1 : 0);
+    expect(worker!.session.prompt).toHaveBeenCalledTimes(phase === 'running' ? 1 : 0);
+    expect(after.operations.map(op => op.kind)).toEqual(!launched ? ['claim']
+      : phase === 'prompt' ? ['claim', 'confirm'] : ['claim', 'confirm', 'submit']);
+    expect(after.workItems[0]!.status).toBe(phase === 'running' ? 'waiting_hitl' : 'running');
+    expect(JSON.stringify(after)).not.toMatch(/shutdown/i);
+  });
+
+  it.each(['prepare', 'prepared', 'running'])('分发工具在 %s 关停，只有已调用的工具能提交清单', async phase => {
+    const f = await fixture(2);
+    const onError = vi.fn();
+    let worker: Awaited<ReturnType<typeof installAgent>>;
+    const host = service(f, { onError, ports: {
+      worker: originOSStandaloneWorker,
+      resolveIdentity: async item => {
+        worker = await installAgent(item.workerAttempts!.at(-1)!.expectedSessionId);
+        const execute = worker.execute.getMockImplementation()!;
+        worker.execute.mockImplementationOnce(async (call, params) => {
+          host.close();
+          return execute(call, params);
+        });
+        return f.ports.resolveIdentity!(item);
+      },
+    } });
+    const list = f.listInputs.getMockImplementation()!;
+    if (phase === 'prepare') f.listInputs.mockImplementationOnce(async () => {
+      host.close();
+      return list();
+    });
+    if (phase === 'prepared') {
+      // Close in Pi's await gap after the grant and parameters are ready but before tool.execute.
+      const server = await import('../../../../lib/features/agent/server');
+      const capture = server.captureAgentToolReceipt;
+      vi.spyOn(server, 'captureAgentToolReceipt').mockImplementationOnce((agent, options) => capture(agent, {
+        ...options,
+        async prepare(call, signal) {
+          const invocation = await options.prepare(call, signal);
+          host.close();
+          return invocation;
+        },
+      }));
+    }
+    const { ledger } = await host.launch({ definitionId: 'flow', requestId: randomUUID(), version: 1, message: '处理' }, agents);
+    await host.drain();
+    const after = await host.store.inspectStandaloneRun('flow', ledger.runId);
+    expect(worker!.execute).toHaveBeenCalledTimes(phase === 'running' ? 1 : 0);
+    expect(worker!.session.getTools()).toEqual(worker!.tools);
+    expect(after.operations.map(op => op.kind)).toEqual(phase !== 'running' ? ['claim', 'confirm']
+      : ['claim', 'confirm', 'submit', 'materialize']);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each(['entry', 'publish'])('在子项认领 %s 时关停，未写账的临时预留全部归还', async phase => {
+    const f = await controlled(3);
+    const pool = new StandaloneItemCapacity(2);
+    const host = f.create(pool, async () => { if (phase === 'entry') host.close(); });
+    if (phase === 'publish') {
+      const write = fs.writeFile;
+      vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
+        await write(file, data, options);
+        if (String(file).startsWith(path.join(f.artifacts, '../ledger.json.'))) host.close();
+      });
+    }
+    await host.advance(f.target);
+    f.releaseAll();
+    expect(await f.drain()).toEqual(f.materialized);
+    expect(f.starts).toEqual([]);
+    expect((await fs.readdir(path.dirname(f.artifacts))).filter(file => file.endsWith('.tmp'))).toEqual([]);
+    expect(pool.available).toBe(2);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
+  it('两项身份解析中关停，保留原始认领和名额，不启动 Agent 或工具', async () => {
+    const f = await controlled(3);
+    const pool = new StandaloneItemCapacity(2);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const resolve = f.ports.resolveIdentity!;
+    const identity = vi.spyOn(f.ports, 'resolveIdentity').mockImplementation(async item => {
+      if (identity.mock.calls.length === 2) entered.resolve();
+      await resume.promise;
+      return resolve(item);
+    });
+    const { launcherRegistry } = await import('../../../../lib/features/services/launcher');
+    const launch = vi.spyOn(launcherRegistry, 'launch');
+    const host = f.create(pool);
+    await host.advance(f.target);
+    await entered.promise;
+    const claimed = await f.store.inspectStandaloneRun(f.target.definitionId, f.target.runId);
+    host.close();
+    resume.resolve();
+    f.releaseAll();
+    expect(await f.drain()).toEqual(claimed);
+    expect(launch).not.toHaveBeenCalled();
+    expect(f.starts).toEqual([]);
+    expect(rows(claimed).map(row => row.status)).toEqual(['running', 'running', 'pending']);
+    expect(pool.available).toBe(0);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
+  it('子项工具授权中关停，保留已确认的占位，只允许已在执行的兄弟项写回', async () => {
+    const f = await controlled(3);
+    const pool = new StandaloneItemCapacity(2);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const authorize = f.authorize.getMockImplementation()!;
+    f.authorize.mockImplementation(async scope => {
+      if (scope.itemId === rows(f.materialized)[0]!.itemId) {
+        entered.resolve();
+        await resume.promise;
+      }
+      return authorize(scope);
+    });
+    const host = f.create(pool);
+    await host.advance(f.target);
+    await Promise.all([entered.promise, f.start(2)]);
+    host.close();
+    resume.resolve();
+    f.releaseAll();
+    const after = await f.drain();
+    expect(f.starts).toEqual([2]);
+    expect(rows(after).map(row => row.status)).toEqual(['running', 'submitted', 'pending']);
+    const attempt = rows(after)[0]!.workerAttempts![0]!;
+    expect(attempt.confirmedAt).toBeTruthy();
+    expect(attempt.issue).toBeUndefined();
     expect(pool.available).toBe(1);
     expect(f.errors).not.toHaveBeenCalled();
   });

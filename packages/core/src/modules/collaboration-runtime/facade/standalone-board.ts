@@ -38,7 +38,7 @@ export async function findStandaloneBoardRun(
 /** Drive only unattempted, ready work. Failure, rework and lease recovery require explicit intervention. */
 export async function advanceStandaloneBoardRun(
   store: CollaborationExecutionStore, input: { definitionId: string; runId: string },
-  root = getDataRoot(), ports?: StandaloneRunExecutionPorts, shutdown?: AbortSignal,
+  root = getDataRoot(), ports?: StandaloneRunExecutionPorts, shutdown = store.standaloneShutdown,
 ): Promise<StandaloneRunLedger> {
   const { definitionId, runId } = input;
   while (true) {
@@ -53,10 +53,12 @@ export async function advanceStandaloneBoardRun(
     try {
       const after = await executeStandaloneWorkItem(store, {
         definitionId, runId, workItemId: ready.id, operationId, pendingRevision: ready.revision,
-      }, root, ports);
+      }, root, ports, shutdown);
+      if (shutdown?.aborted) return after;
       if (after.revision === ledger.revision) throw new Error('协作任务未推进，请核对执行记录');
     } catch (error) {
       const current = await store.inspectStandaloneRun(definitionId, runId);
+      if (shutdown?.aborted && error === shutdown.reason) return current;
       // A failed delivery is recorded as revision. Continue other independent branches.
       if (current.revision === ledger.revision) throw error;
     }

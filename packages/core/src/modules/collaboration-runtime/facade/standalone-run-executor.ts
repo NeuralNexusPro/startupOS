@@ -68,13 +68,14 @@ export function executeStandaloneWorkItem(
   input: StandaloneExecutionInput,
   root = getDataRoot(),
   ports: StandaloneRunExecutionPorts = defaultPorts,
+  shutdown = store.standaloneShutdown,
 ): Promise<StandaloneRunLedger> {
   const key = `${root}\0${input.definitionId}\0${input.runId}\0${input.workItemId}\0${input.operationId}`;
   const activeExecutions = executionsByStore.get(store) ?? new Map<string, Promise<StandaloneRunLedger>>();
   executionsByStore.set(store, activeExecutions);
   const active = activeExecutions.get(key);
   if (active) return active;
-  const execution = runStandaloneWorkItem(store, { ...input }, root, ports);
+  const execution = runStandaloneWorkItem(store, { ...input }, root, ports, shutdown);
   activeExecutions.set(key, execution);
   void execution.finally(() => {
     if (activeExecutions.get(key) === execution) activeExecutions.delete(key);
@@ -87,8 +88,10 @@ async function runStandaloneWorkItem(
   input: StandaloneExecutionInput,
   root: string,
   ports: StandaloneRunExecutionPorts,
+  shutdown?: AbortSignal,
 ): Promise<StandaloneRunLedger> {
   const { binding, ledger: before, batchWorker } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
+  shutdown?.throwIfAborted();
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
   if (item.execution?.mode === 'forEach') throw new Error('不能将逐项父任务交给普通 Worker');
@@ -112,10 +115,13 @@ async function runStandaloneWorkItem(
     ...input, payloadHash, requireNewClaim: true, expectedRunRevision: before.revision,
     expectedWorkItemRevision: item.revision,
   });
+  shutdown?.throwIfAborted();
   const active = claimed.workItems.find((candidate) => candidate.id === item.id)!;
   if (active.status !== 'running' || active.claimOperationId !== input.operationId) return claimed;
+  let dispatched = false;
   try {
     const identity = await ports.resolveIdentity(active);
+    shutdown?.throwIfAborted();
     if (identity.entryId !== item.assignedAgentId
       || identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')) {
       throw new Error('Worker 身份与冻结计划不一致');
@@ -129,11 +135,13 @@ async function runStandaloneWorkItem(
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
     }));
+    shutdown?.throwIfAborted();
+    dispatched = true;
     const result = await dispatchWorker(store, input, worker, {
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
       ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
-      artifactRoot, upstreamArtifacts, identity,
+      artifactRoot, upstreamArtifacts, identity, shutdown,
     });
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
     const currentItem = current.workItems.find((candidate) => candidate.id === item.id);
@@ -165,6 +173,7 @@ async function runStandaloneWorkItem(
     }
     return submitted;
   } catch (error) {
+    if (shutdown?.aborted && (!dispatched || error === shutdown.reason)) throw shutdown.reason;
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
     const failed = current.workItems.find((candidate) => candidate.id === item.id);
     if (failed?.status === 'running' && failed.claimOperationId === input.operationId) {
@@ -223,6 +232,7 @@ export function startStandaloneItems(
   root = getDataRoot(),
   options: Pick<StandaloneItemExecutionPorts, 'resolveIdentity' | 'inspectIssue'> = {},
 ): readonly StandaloneItemExecution[] {
+  if (store.standaloneShutdown?.aborted) return [];
   const ports: StandaloneItemExecutionPorts = {
     ...reservation.ports, resolveIdentity: options.resolveIdentity ?? defaultPorts.resolveIdentity,
     inspectIssue: options.inspectIssue,
@@ -252,13 +262,15 @@ const dispatchedClaims = new WeakSet<StandaloneItemClaim>();
 
 /** ACB.9 owns claim/lease transitions. The caller must still fence submission in the ledger lock. */
 export async function executeStandaloneBatchItem(
-  store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution'>,
+  store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution' | 'standaloneShutdown'>,
   input: StandaloneItemClaim, ports: StandaloneItemExecutionPorts, root = getDataRoot(),
 ) {
   const claim = Object.freeze({ ...input });
   const sessionId = standaloneItemSessionId(claim);
   const { definitionId, runId, workItemId, itemId } = claim;
+  const shutdown = store.standaloneShutdown;
   const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
+  shutdown?.throwIfAborted();
   const parent = ledger.workItems.find(item => item.id === workItemId);
   const row = parent?.batch?.items.find(item => item.itemId === itemId);
   const step = binding.plan.levels.flat().find(candidate => candidate.deliveryId === parent?.deliveryId);
@@ -276,6 +288,7 @@ export async function executeStandaloneBatchItem(
   }
   const attempt = standaloneItemAttempt(ledger, claim, sessionId, host.toolName);
   const current = await ports.currentClaim(claim);
+  shutdown?.throwIfAborted();
   if (!current || !isDeepStrictEqual(current, claim) || dispatchedClaims.has(current)) {
     throw new Error('逐项认领无效或已启动');
   }
@@ -284,9 +297,12 @@ export async function executeStandaloneBatchItem(
   try {
     identity = await (ports.resolveIdentity ?? defaultPorts.resolveIdentity)(parent);
   } catch {
+    shutdown?.throwIfAborted();
     throw new StandaloneItemWorkerIssue({ status: 'failed', stopped: true, reason: '逐项 Worker 启动前身份检查失败' });
   }
+  shutdown?.throwIfAborted();
   if (!isDeepStrictEqual(await ports.currentClaim(claim), claim)) throw new Error('逐项认领已失效');
+  shutdown?.throwIfAborted();
   // Pi sanitizes preparation errors. Preserve the original grant/ledger error outside the tool and model.
   let fenceFailure: { error: unknown } | undefined;
   async function fenced(check: () => Promise<void>) {
@@ -300,7 +316,7 @@ export async function executeStandaloneBatchItem(
   let outcome: Awaited<ReturnType<typeof executeStandaloneItemWorker>>;
   try {
     outcome = await executeStandaloneItemWorker({
-      root, identity, attempt, host, inspectIssue: ports.inspectIssue,
+      root, identity, attempt, host, inspectIssue: ports.inspectIssue, shutdown,
       item: { assignedAgentId: step.agentId, agentType: step.agentType },
       confirmSession: actual => fenced(() => writeItem(() => ports.confirmSession(claim, actual))),
       assertCurrent: () => fenced(async () => {
@@ -309,8 +325,9 @@ export async function executeStandaloneBatchItem(
         }
       }),
     });
-  } catch {
+  } catch (error) {
     if (fenceFailure) throw fenceFailure.error;
+    if (shutdown?.aborted && error === shutdown.reason) throw error;
     throw new StandaloneItemWorkerIssue({ status: 'unknown', stopped: false, reason: '逐项 Worker 执行状态待核对' });
   }
   if ('status' in outcome) throw new StandaloneItemWorkerIssue(outcome);

@@ -104,7 +104,7 @@ export class StandaloneBoardHost {
   private readonly capabilities: CollaborationExecutionCapabilities;
   private readonly runs = new Map<string, Run>();
   private readonly shutdown = new AbortController();
-  private readonly tasks = new Set<Promise<void>>();
+  private readonly tasks = new Set<Promise<unknown>>();
 
   constructor(contracts: SolutionExecutionContractPort, private readonly options: StandaloneBoardHostOptions) {
     this.root = options.root ?? getDataRoot();
@@ -115,7 +115,7 @@ export class StandaloneBoardHost {
     }
     // The store's execution guard also protects direct calls outside launch/advance.
     this.store = new CollaborationExecutionStore(contracts, this.root,
-      this.capabilities.supportsForEach ? options.dependencies : ordinary);
+      this.capabilities.supportsForEach ? options.dependencies : ordinary, this.shutdown.signal);
   }
 
   private ensureOpen(): void {
@@ -136,7 +136,11 @@ export class StandaloneBoardHost {
     const { ledger, binding } = await this.store.inspectStandaloneRunForExecution(definitionId, runId);
     if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
     if (this.register(ledger)) return ledger;
-    return advanceStandaloneBoardRun(this.store, { definitionId, runId }, this.root, this.options.ports, this.shutdown.signal);
+    // A foreground once command also owns in-flight writes that drain must wait for.
+    const work = advanceStandaloneBoardRun(this.store, { definitionId, runId }, this.root, this.options.ports);
+    this.tasks.add(work);
+    try { return await work; }
+    finally { this.tasks.delete(work); }
   }
 
   /** Stop accepting work immediately. Already dispatched items still have their independent write handlers. */
@@ -147,7 +151,7 @@ export class StandaloneBoardHost {
 
   /** Optional graceful drain for service shutdown/tests. Does not drive the queue or wait for resource changes. */
   async drain(): Promise<void> {
-    while (this.tasks.size) await Promise.all(this.tasks);
+    while (this.tasks.size) await Promise.allSettled(this.tasks);
   }
 
   private register(ledger: StandaloneRunLedger): boolean {
@@ -182,6 +186,7 @@ export class StandaloneBoardHost {
   private track(run: Run, work: Promise<void>): void {
     const task = work.catch(async error => {
       this.remove(run);
+      if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason) return;
       // Keep private error details inside the trusted service. Reporting must not cause redispatch.
       try { await this.options.onError(run.target, error); } catch { /* The run remains stopped. */ }
     }).finally(() => this.tasks.delete(task));
@@ -193,9 +198,7 @@ export class StandaloneBoardHost {
       run.again = false;
       run.waiting = false;
       this.options.capacity?.cancel(run.wake);
-      const ledger = await advanceStandaloneBoardRun(
-        this.store, run.target, this.root, this.options.ports, this.shutdown.signal,
-      );
+      const ledger = await advanceStandaloneBoardRun(this.store, run.target, this.root, this.options.ports);
       if (ledger.status === 'running' && ledger.stopRequestedAt === undefined) await this.fill(run, ledger);
       // No await between the last signal check and going idle.
     } while (run.again && this.runs.get(run.key) === run);
@@ -245,6 +248,7 @@ export class StandaloneBoardHost {
         this.track(run, this.observe(run, execution));
       }
       for (const execution of executions) {
+        if (this.shutdown.signal.aborted) return;
         const supervision = this.options.onItemStarted?.(execution, this.shutdown.signal);
         if (supervision) this.track(run, supervision);
       }
