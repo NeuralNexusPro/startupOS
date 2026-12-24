@@ -1,5 +1,4 @@
 import { readFile, realpath } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 import type { TSchema } from '@sinclair/typebox';
@@ -33,7 +32,8 @@ export async function loadAssetTools(agentBaseDir?: string, agentsDir = getAgent
   if (path.isAbsolute(relativeEntry) || path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) {
     throw new Error('Agent tool module must stay inside its asset directory');
   }
-  const hostRequire = createRequire(__filename);
+  // 运行时资产不在 Webpack 依赖图中。通过 Node 获取原生加载器，保留宿主的依赖解析基准。
+  const hostRequire = process.getBuiltinModule('module').createRequire(__filename);
   const runtime = hostRequire(entry) as AssetToolRuntime;
   if (typeof runtime.createTools !== 'function') throw new Error('Invalid Agent tool runtime');
   const registry = new ToolRegistry();

@@ -8,7 +8,9 @@ import { IPC_CHANNELS } from '../../ipc-protocol';
 const { handlers, mocks } = vi.hoisted(() => ({ handlers: new Map<string, (...args: unknown[]) => Promise<unknown>>(), mocks: { getSession: vi.fn(), addMessage: vi.fn(), prepare: vi.fn(), prompt: vi.fn(), subscribe: vi.fn(), state: vi.fn() } }));
 vi.mock('electron', () => ({ ipcMain: { handle: (name: string, fn: (...args: unknown[]) => Promise<unknown>) => handlers.set(name, fn) } }));
 vi.mock('@originos/core/lib/features/agent', () => ({ agentSessionService: { getSession: mocks.getSession, addMessage: mocks.addMessage } }));
-vi.mock('@originos/core/lib/features/agent/server', () => ({ agentManager: { getOrRestoreAgentRuntime: async () => ({ prepareChatImages: mocks.prepare, prompt: mocks.prompt, subscribe: mocks.subscribe, getSessionState: mocks.state, getContextTokenEstimate: () => undefined }) } }));
+vi.mock('@originos/core/lib/features/agent/server', () => ({
+  assistantWindowService: { acquireLegacy: () => () => undefined, isManaged: () => false },
+  agentManager: { getOrRestoreAgentRuntime: async () => ({ prepareChatImages: mocks.prepare, prompt: mocks.prompt, subscribe: mocks.subscribe, getSessionState: mocks.state, getContextTokenEstimate: () => undefined }) } }));
 vi.mock('@originos/core/lib/integrations/pi-agent/session-restore', () => ({ assertSessionMessageOwnership: vi.fn(), toRestoreAgentSessionError: () => ({ code: "RESTORE_FAILED" }) }));
 vi.mock('../agent-task-runtime-ipc', () => ({ AgentTaskRuntimeIpcController: class { registerHandlers() {} rememberSession() {} setUserMessagePending() {} setActiveStream() {} }, routeAgentSessionUserMessage: ({ promptChat }: { promptChat: () => Promise<void> }) => promptChat() }));
 import { AgentSessionService } from '../agent-session-service';

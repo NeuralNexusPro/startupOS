@@ -98,6 +98,7 @@ export type ClientHookMessage = {
 	historyDisplay?: HistoryDisplay;
 	timestamp?: number;
 	isStreaming?: boolean;
+	stopped?: true;
 	usage?: AgentTokenUsage;
 	contextTokenEstimate?: AgentContextTokenEstimate;
 };

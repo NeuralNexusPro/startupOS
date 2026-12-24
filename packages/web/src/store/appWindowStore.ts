@@ -2,8 +2,7 @@
  * OS.9: 应用窗口状态管理
  */
 
-import { create } from 'zustand';
-import { subscribeWithSelector } from 'zustand/middleware';
+import { closeNativeWindow } from '@originos/core/lib/integrations/electron/window';
 import {
   AppWindowConfig,
   AppWindowData,
@@ -15,6 +14,8 @@ import {
   WINDOW_ZINDEX_BASE,
   WINDOW_ZINDEX_STEP,
 } from '@originos/core/types';
+import { create } from 'zustand';
+import { subscribeWithSelector } from 'zustand/middleware';
 
 const generateId = () => `window-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
@@ -28,7 +29,32 @@ const getCenteredPosition = (width: number, height: number): { x: number; y: num
   };
 };
 
-export const useAppWindowStore = create<AppWindowStoreState>()(
+// Native close requests and Web assistant preflight are not close receipts.
+interface WindowLifecycle extends AppWindowStoreState {
+  cancelClose(windowId: string): void;
+  commitClose(windowId: string): void;
+}
+
+export function isAssistantType(value: unknown): boolean {
+  return value === 'agent' || value === 'assistant' || value === 'unknown' || !value;
+}
+
+export function isAssistantDialog({ content, metadata, id }: AppWindowConfig): boolean {
+  if (content.type !== 'component') {
+    return false;
+  }
+  const type = content.props?.['agentType'];
+  const entry = metadata?.['entryType'];
+  if (!isAssistantType(type) || !isAssistantType(entry)) {
+    return false;
+  }
+  return Boolean(id?.startsWith('agent-dialog-')) ||
+    (typeof content.props?.['agentId'] === 'string' && Boolean(type || entry));
+}
+
+const closingNative = new WeakSet<AppWindowData['content']>();
+
+export const useAppWindowStore = create<WindowLifecycle>()(
   subscribeWithSelector((set, get) => ({
     windows: {},
     windowOrder: [],
@@ -124,12 +150,53 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
     },
 
     closeWindow: (windowId: string) => {
+      const current = get().windows[windowId];
+      if (!current) {
+        return;
+      }
+      if (current.metadata?.['renderMode'] === 'native') {
+        if (closingNative.has(current.content)) {
+          return;
+        }
+        closingNative.add(current.content);
+        void closeNativeWindow(windowId)
+          .catch(() => console.error('[appWindowStore] native window close failed'))
+          .finally(() => closingNative.delete(current.content));
+        return;
+      }
+      if (isAssistantDialog(current)) {
+        if (!current.isFocused || current.state === 'minimized') {
+          get().focusWindow(windowId);
+        }
+        if (current.metadata?.['closeRequested']) {
+          return;
+        }
+        set(state => ({
+          windows: { ...state.windows, [windowId]: {
+            ...state.windows[windowId]!, metadata: { ...current.metadata, closeRequested: true },
+          } },
+        }));
+        return;
+      }
+      get().commitClose(windowId);
+    },
+
+    cancelClose: (windowId) => {
+      const current = get().windows[windowId];
+      if (!current?.metadata?.['closeRequested']) {
+        return;
+      }
+      set(state => ({
+        windows: { ...state.windows, [windowId]: {
+          ...current, metadata: { ...current.metadata, closeRequested: false },
+        } },
+      }));
+    },
+
+    commitClose: (windowId) => {
       const closingWindow = get().windows[windowId];
-      console.log('[appWindowStore] closeWindow:', windowId, 'hasOnClose:', !!closingWindow?.onClose);
-      try {
-        closingWindow?.onClose?.();
-      } catch (error) {
-        console.error('[appWindowStore] window onClose failed:', windowId, error);
+      if (!closingWindow) {
+        return;
       }
       set((state) => {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -154,15 +221,21 @@ export const useAppWindowStore = create<AppWindowStoreState>()(
           focusedWindowId: newFocusedId,
         };
       });
+      // Remove first. Re-entrant handlers and duplicate WINDOW_CLOSED events are harmless.
+      try {
+        closingWindow.onClose?.();
+      } catch {
+        console.error('[appWindowStore] window onClose failed');
+      }
     },
 
     closeAllWindows: () => {
-      set(() => ({
-        windows: {},
-        windowOrder: [],
-        focusedWindowId: null,
-        maxZIndex: WINDOW_ZINDEX_BASE,
-      }));
+      for (const id of get().windowOrder) {
+        get().closeWindow(id);
+      }
+      if (!get().windowOrder.length) {
+        set({ maxZIndex: WINDOW_ZINDEX_BASE });
+      }
     },
 
     minimizeWindow: (windowId: string) => {

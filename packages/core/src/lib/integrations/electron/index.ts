@@ -18,7 +18,38 @@
  */
 
 export { isElectron, getElectronBridge, getIpcRenderer } from './env';
-export type { ElectronBridge } from './env';
+export type { AssistantWindowBridge, ElectronBridge } from './env';
+
+export {
+  ASSISTANT_WINDOW_VERSION,
+  assistantTurnRef,
+  assistantWindowFailure,
+  assistantWindowSuccess,
+  parseAssistantWindowDetach,
+  parseAssistantWindowRequest,
+  isAssistantWindowErrorCode,
+} from '../pi-agent/assistant-window';
+export type {
+  AssistantWindowScopeV1,
+  AssistantWindowIdentityV1,
+  AssistantWindowDetachV1,
+  AssistantTurnV1,
+  AssistantWindowOperation,
+  AssistantWindowRequestV1,
+  AssistantWindowErrorCode,
+  AssistantWindowErrorV1,
+  AssistantExecutionV1,
+  AssistantClosePreviewV1,
+  AssistantCloseResultV1,
+  AssistantWindowSessionV1,
+  AssistantWindowDataV1,
+  AssistantWindowFailureV1,
+  AssistantWindowResponseV1,
+  AssistantStreamItemV1,
+  AssistantStreamEventV1,
+  AssistantStreamFrameV1,
+  AssistantTaskEventV1,
+} from '../pi-agent/assistant-window';
 
 export {
   IPC_CHANNELS,
@@ -112,3 +143,13 @@ export {
   subscribeToLocalAgentEvents,
 } from './local-agent';
 export type { LocalAgentConfig, LocalAgentEventEnvelope } from './local-agent';
+
+export {
+  ASSISTANT_WINDOW_ENDPOINT,
+  detachAssistantWindowDocument,
+  requestAssistantWindow,
+  sendAssistantWindowStream,
+  watchAssistantWindowTask,
+} from './services/assistant-window';
+export type { AssistantStreamHandlers } from './services/assistant-window';
+export type { AssistantWindowCallV1 } from './services/agent-session';

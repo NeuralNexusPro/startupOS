@@ -38,6 +38,8 @@ export interface RestoreDisplayMessage {
   content: string;
   images?: ChatImageReference[];
   historyDisplay?: HistoryDisplay;
+  /** 首字前标记原提问，有可见片段时只标记该回复。提示由界面生成。 */
+  stopped?: true;
   timestamp?: number;
   usage?: AgentTokenUsage;
   contextTokenEstimate?: AgentContextTokenEstimate;
@@ -135,6 +137,27 @@ function isInternalMessage(message: UnknownRecord, content: string): boolean {
     || metadata['visibility'] === 'internal';
 }
 
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** 无可见回复时也可把已确认的用量保存在提问上，过滤提供方的额外字段。 */
+export function projectSessionMessageUsage(
+  rawUsage: unknown,
+  estimate: unknown,
+): Pick<RestoreDisplayMessage, 'usage' | 'contextTokenEstimate'> {
+  const usage = normalizeAgentTokenUsage(rawUsage);
+  const result = usage ? { usage } : {};
+  if (!isRecord(estimate) || estimate['estimated'] !== true) return result;
+  const { stableSystem, sessionContext, turnRecall, history, total } = estimate;
+  if (!isTokenCount(stableSystem) || !isTokenCount(sessionContext) || !isTokenCount(turnRecall)
+    || !isTokenCount(history) || !isTokenCount(total)) return result;
+  return {
+    ...result,
+    contextTokenEstimate: { stableSystem, sessionContext, turnRecall, history, total, estimated: true },
+  };
+}
+
 function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
   if (!isRecord(message)) {
     throw new RestoreAgentSessionError(
@@ -162,7 +185,9 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
     );
   }
 
-  const content = extractDisplayContent(rawContent);
+  // 停止时可能还没收到推理块的闭合标签。仅保留它之前的可见正文。
+  const text = extractDisplayContent(rawContent);
+  const content = role === 'assistant' ? text.replace(/<think(?:ing)?\b[\s\S]*$/i, '').trimEnd() : text;
   const metadata = isRecord(message['metadata']) ? message['metadata'] : undefined;
   let images: ChatImageReference[] = [];
   let historyDisplay: HistoryDisplay | undefined;
@@ -196,27 +221,16 @@ function mapDisplayMessage(message: unknown): RestoreDisplayMessage | null {
     );
   }
   const normalizedId = typeof id === 'string' ? id : undefined;
-  const usage = normalizeAgentTokenUsage(message['usage']);
-  const contextTokenEstimate = message['contextTokenEstimate'];
-  const normalizedContextTokenEstimate = isRecord(contextTokenEstimate)
-    && contextTokenEstimate['estimated'] === true
-    && ['stableSystem', 'sessionContext', 'turnRecall', 'history', 'total'].every(
-      (field) => typeof contextTokenEstimate[field] === 'number'
-        && Number.isFinite(contextTokenEstimate[field])
-        && (contextTokenEstimate[field] as number) >= 0,
-    )
-      ? contextTokenEstimate as unknown as AgentContextTokenEstimate
-      : undefined;
-
   return {
     ...(normalizedId ? { id: normalizedId } : {}),
     role: role as RestoreDisplayMessage['role'],
     content,
+    ...((role === 'user' || role === 'assistant') && metadata?.['assistantTurnState'] === 'stopped'
+      ? { stopped: true as const } : {}),
     ...(images.length ? { images } : {}),
     ...(historyDisplay ? { historyDisplay } : {}),
     ...(typeof timestamp === 'number' ? { timestamp } : {}),
-    ...(usage ? { usage } : {}),
-    ...(normalizedContextTokenEstimate ? { contextTokenEstimate: normalizedContextTokenEstimate } : {}),
+    ...projectSessionMessageUsage(message['usage'], message['contextTokenEstimate']),
   };
 }
 
@@ -246,7 +260,8 @@ export function mapSessionToolExecutions(messages: unknown): RestoreToolExecutio
     if (executions.length >= 50) break;
     if (!isRecord(message) || message['role'] !== 'toolResult') continue;
     const metadata = message['metadata'];
-    if (!isRecord(metadata) || metadata['presentationReceipt'] !== true) continue;
+    if (!isRecord(metadata) || metadata['presentationReceipt'] !== true
+      || isInternalMessage(message, extractDisplayContent(message['content']))) continue;
     const toolCallId = message['toolCallId'];
     const toolName = message['toolName'];
     const toolResult = message['toolResult'];

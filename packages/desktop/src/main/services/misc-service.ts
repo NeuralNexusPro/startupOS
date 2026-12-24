@@ -9,6 +9,7 @@ import { getSessionService } from '@originos/core/lib/features/culture/services/
 import { getDetectionService } from '@originos/core/lib/features/culture/services/CultureDetectionService';
 import { listSandboxApps } from '@originos/core/lib/features/sandbox/app-scanner';
 import { readUserConfigWithProductDefaults, updateUserConfig } from '@originos/core/lib/features/user-config';
+import { handleLegacySession } from './legacy-session-ipc';
 import { showNativeSystemNotification } from './native-notification-service';
 
 export class MiscService {
@@ -179,10 +180,9 @@ export class MiscService {
 
     // ── Launch ──────────────────────────────────────────────────
 
-    ipcMain.handle(
+    handleLegacySession(
       IPC_CHANNELS.LAUNCH,
       async (_event, context: { entryType: EntryType; entryId: string; sessionId?: string }): Promise<IpcResponse<unknown>> => {
-        console.log('[IPC] LAUNCH', context);
         try {
           const launchContext: LaunchContext = {
             entryType: context.entryType,
@@ -190,12 +190,6 @@ export class MiscService {
             sessionId: context.sessionId,
           };
           const result = await launch(launchContext);
-          console.log('[IPC] LAUNCH result', {
-            success: result.success,
-            sessionId: result.sessionId,
-            baseDir: result.baseDir,
-            error: result.error,
-          });
           return {
             success: true,
             data: result,

@@ -5,42 +5,13 @@
 'use client';
 
 import { useMemo, useCallback, useEffect } from 'react';
-import { useAppWindowStore } from '@/store/appWindowStore';
-import { AppWindowConfig, AppWindowData, ComponentContent } from '@originos/core/types';
-import { useElectronWindow } from '@/hooks/useElectronWindow';
+
 import { isElectron } from '@originos/core/lib/integrations/electron';
-import { createNativeWindow } from '@originos/core/lib/integrations/electron/window';
-import { destroyAgentSession, consolidateMemory } from '@originos/core/lib/integrations/electron/services/agent-session';
-import {
-  MEMORY_ENTRY_TYPES,
-  resolveNativeWindowType,
-} from '@/services/AppWindowManager';
+import { AppWindowConfig, AppWindowData, ComponentContent } from '@originos/core/types';
 
-function withAgentLifecycleOnClose(config: AppWindowConfig): AppWindowConfig {
-  const metadata = config.metadata;
-  const entryType = metadata?.['entryType'] as string | undefined;
-  const entryId = metadata?.['entryId'] as string | undefined;
-  const sessionId = metadata?.['sessionId'] as string | undefined;
-  const projectId = metadata?.['projectId'] as string | undefined;
-
-  if (!entryType || !entryId || !MEMORY_ENTRY_TYPES.has(entryType)) {
-    return config;
-  }
-
-  const originalOnClose = config.onClose;
-  return {
-    ...config,
-    onClose: () => {
-      originalOnClose?.();
-      destroyAgentSession({ sessionId, projectId, entryType }).catch((error: unknown) => {
-        console.error('[useAppWindowManager] agent destroy failed:', error);
-      });
-      consolidateMemory(entryType, entryId).catch((error: unknown) => {
-        console.error('[useAppWindowManager] memory consolidation failed:', error);
-      });
-    },
-  };
-}
+import { useElectronWindow } from '@/hooks/useElectronWindow';
+import { AppWindowManager } from '@/services/AppWindowManager';
+import { useAppWindowStore } from '@/store/appWindowStore';
 
 export interface UseAppWindowManagerReturn {
   // 状态
@@ -67,7 +38,7 @@ export interface UseAppWindowManagerReturn {
   openComponentWindow: (
     id: string,
     title: string,
-    component: React.ComponentType<any>,
+    component: ComponentContent['component'],
     props?: Record<string, unknown>,
     options?: Partial<AppWindowConfig>
   ) => string;
@@ -93,72 +64,15 @@ export function useAppWindowManager(): UseAppWindowManagerReturn {
   );
 
   const openWindow = useCallback(
-    (config: AppWindowConfig) => {
-      config = withAgentLifecycleOnClose(config);
-      const metadata = config.metadata;
-
-      if (config.content.type === 'component' && typeof window !== 'undefined' && isElectron()) {
-        const windowId = config.id ?? `native-${Date.now()}`;
-        const entryType = metadata?.['entryType'] as string | undefined;
-        const props = (config.content as ComponentContent).props ?? {};
-
-        const windowType = resolveNativeWindowType(entryType, windowId);
-
-        const query: Record<string, string> = { windowType, title: config.title };
-        for (const [k, v] of Object.entries(props)) {
-          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-            query[k] = String(v);
-          }
-        }
-        const metaKeys = ['entryType', 'entryId', 'sessionId', 'projectId'];
-        for (const k of metaKeys) {
-          const v = metadata?.[k];
-          if (typeof v === 'string') query[k] = v;
-        }
-
-        void createNativeWindow({
-          id: windowId,
-          title: config.title,
-          width: config.position?.width,
-          height: config.position?.height,
-          x: config.position?.x,
-          y: config.position?.y,
-          minWidth: config.constraints?.minWidth,
-          minHeight: config.constraints?.minHeight,
-          route: '/window',
-          query,
-        }).catch((error: unknown) => {
-          console.error('[useAppWindowManager] native window creation failed:', error);
-        });
-
-        return store.openWindow({
-          ...config,
-          id: windowId,
-          metadata: { ...metadata, renderMode: 'native' },
-        });
-      }
-
-      return store.openWindow(config);
-    },
-    [store]
+    (config: AppWindowConfig) => AppWindowManager.getInstance().openWindow(config),
+    []
   );
 
-  const closeWindow = useCallback(
-    (windowId: string) => {
-      const windowData = store.windows[windowId];
-      if (windowData?.metadata?.['renderMode'] === 'native' && isElectron()) {
-        void electronWindow.closeWindow(windowId).catch((error: unknown) => {
-          console.error('[useAppWindowManager] native window close failed:', error);
-        });
-      }
-      store.closeWindow(windowId);
-    },
-    [electronWindow, store]
-  );
+  const closeWindow = useCallback((windowId: string) => AppWindowManager.getInstance().closeWindow(windowId), []);
 
   const closeAllWindows = useCallback(
-    () => store.closeAllWindows(),
-    [store]
+    () => AppWindowManager.getInstance().closeAllWindows(),
+    []
   );
 
   const minimizeWindow = useCallback(
@@ -209,7 +123,7 @@ export function useAppWindowManager(): UseAppWindowManagerReturn {
     return electronWindow.subscribeToClosed((windowId) => {
       const current = useAppWindowStore.getState().windows[windowId];
       if (current) {
-        useAppWindowStore.getState().closeWindow(windowId);
+        AppWindowManager.getInstance().handleNativeWindowClosed(windowId);
       }
     });
   }, [electronWindow]);
@@ -234,7 +148,7 @@ export function useAppWindowManager(): UseAppWindowManagerReturn {
     (
       id: string,
       title: string,
-      component: React.ComponentType<any>,
+      component: ComponentContent['component'],
       props?: Record<string, unknown>,
       options?: Partial<AppWindowConfig>
     ) => {

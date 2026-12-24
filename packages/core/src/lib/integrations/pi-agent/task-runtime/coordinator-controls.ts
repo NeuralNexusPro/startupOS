@@ -33,13 +33,13 @@ export interface CoordinatorControlsCtx {
 	resetRunningPromise(): void;
 }
 
-export async function runPauseTask(ctx: CoordinatorControlsCtx): Promise<void> {
+export async function runPauseTask(ctx: CoordinatorControlsCtx, abort = true): Promise<void> {
 	if (ctx.state.execution.mode !== "task_running" || !isActiveExecution(ctx.state.execution.status)) {
 		throw new AgentTaskRuntimeConflictError("只有活动任务可以停止");
 	}
 	ctx.bumpContinuationGeneration();
 	ctx.resetRunningPromise();
-	ctx.options.agent.abort();
+	if (abort) ctx.options.agent.abort();
 	ctx.state.execution.status = "paused";
 	ctx.state.execution.lastError = {
 		code: "TASK_PAUSED_BY_USER",
@@ -51,10 +51,10 @@ export async function runPauseTask(ctx: CoordinatorControlsCtx): Promise<void> {
 	await ctx.publishState();
 }
 
-export async function runCancelTask(ctx: CoordinatorControlsCtx, requestId: string): Promise<void> {
+export async function runCancelTask(ctx: CoordinatorControlsCtx, requestId: string, abort = true): Promise<void> {
 	ctx.bumpContinuationGeneration();
 	ctx.resetRunningPromise();
-	ctx.options.agent.abort();
+	if (abort) ctx.options.agent.abort();
 	const projection = ctx.state.execution.projection;
 	if (projection && projection.status !== "done" && projection.status !== "cancelled") {
 		const scope = ctx.requireHost().getScope();
@@ -92,7 +92,7 @@ export function runResumeTask(ctx: CoordinatorControlsCtx): void {
 	ctx.state.execution.lastError = undefined;
 	ctx.state.execution.updatedAt = new Date().toISOString();
 	ctx.installTaskTools();
-	void ctx.publishState();
+	void ctx.publishState().catch(() => undefined);
 	ctx.startContinuationLoop();
 }
 

@@ -166,6 +166,7 @@ const OpenFileTool: ToolRegistration = {
 				throw new Error("open_file 仅支持 Electron 桌面环境");
 			}
 			const electron = await import("electron");
+			checkAbort(ctx.signal);
 			const error = await electron.shell.openPath(resolved.fullPath);
 			if (error) throw new Error(error);
 			const result = { success: true, filePath: resolved.displayPath, openedWithSystem: true };

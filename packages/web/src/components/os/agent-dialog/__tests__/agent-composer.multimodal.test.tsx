@@ -1,5 +1,9 @@
+import { assistantWindowFailure } from '@originos/core/lib/integrations/electron';
+import { getElectronBridge } from '@originos/core/lib/integrations/electron/env';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+import { assistantHost, historyItem, receipt as turnReceipt } from './assistant-window-host';
 
 import type { UseClientPiAgentState } from '@originos/core/lib/integrations/pi-agent/hooks';
 
@@ -9,11 +13,14 @@ const mocks = vi.hoisted(() => ({
   sessionId: null as string | null,
   restore: vi.fn(), initialize: vi.fn(), subscribe: vi.fn(() => () => {}), setStatus: vi.fn(), upload: vi.fn(),
 }));
-vi.mock('@originos/core/lib/integrations/pi-agent/hooks', () => ({ usePiAgent: () => ({
-  initialize: mocks.initialize, sendMessageStream: mocks.send, isInitialized: true, isRunning: false, isThinking: false, isRestoring: false,
-  workingDirectory: '/actual/agent', modelCapability: { provider: 'openai-compatible', model: 'vision', supportsVision: true },
-  uiState: {}, messages: mocks.messages, sessionId: mocks.sessionId, abort: vi.fn(), subscribe: mocks.subscribe, restoreSession: mocks.restore,
-}) }));
+vi.mock('@originos/core/lib/integrations/pi-agent/hooks', async (original) => ({
+  ...await original<typeof import('@originos/core/lib/integrations/pi-agent/hooks')>(),
+  usePiAgent: () => ({
+    initialize: mocks.initialize, sendMessageStream: mocks.send, isInitialized: true, isRunning: false, isThinking: false, isRestoring: false,
+    workingDirectory: '/actual/agent', modelCapability: { provider: 'openai-compatible', model: 'vision', supportsVision: true },
+    uiState: {}, messages: mocks.messages, sessionId: mocks.sessionId, abort: vi.fn(), subscribe: mocks.subscribe, restoreSession: mocks.restore,
+  }),
+}));
 vi.mock('@/store/agentRegistry', () => ({ useAgentRegistryStore: (selector: (state: object) => unknown) => selector({ agents: {}, setAgentStatus: mocks.setStatus }) }));
 vi.mock('@/store/settingsStore', () => {
   const settings = { getEffectiveConfig: () => ({}), loadFromServer: async () => true };
@@ -25,7 +32,7 @@ vi.mock('@/store/settingsStore', () => {
 vi.mock('@originos/core/lib/integrations/pi-agent/client', () => ({ normalizeRuntimeLLMConfig: () => ({}) }));
 vi.mock('@originos/core/lib/integrations/electron/services/misc', () => ({ launchEntry: async () => ({ success: true, data: { baseDir: '/actual/agent' } }) }));
 vi.mock('@originos/core/lib/integrations/electron/services/agent-session', () => ({
-  getAgentContent: vi.fn().mockResolvedValue({ success: true, data: { content: '' } }),
+  getAgentContent: vi.fn().mockResolvedValue({ success: true, data: { content: '## 欢迎语\n\n准备好了' } }),
   bindAgentWindowSession: vi.fn().mockResolvedValue({ success: true }),
   deleteAgentSession: vi.fn(),
   listAgentSessions: async () => ({ success: true, data: { sessions: [
@@ -59,8 +66,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function openDialog(): Promise<void> {
+async function openAssistant(): Promise<void> {
   render(<AgentDialogContent agentId="agent" agentType="agent" />);
+  await waitFor(() => expect(screen.getByRole('textbox')).toBeEnabled());
+}
+
+async function openRoleDialog(): Promise<void> {
+  render(<AgentDialogContent agentId="agent" agentType="role-agent" />);
   await waitFor(() => expect(mocks.initialize).toHaveBeenCalled());
 }
 
@@ -77,12 +89,19 @@ async function selectFiles(files: File[]): Promise<void> {
 }
 
 it('uses the actual agent working directory, submits pure images and retains attachments on failure', async () => {
-  await openDialog();
+  const host = assistantHost([historyItem('s')]);
+  host.hooks.set('send', request => {
+    if (request.op !== 'send') {
+      return;
+    }
+    return host.requests('send').length === 1 ? assistantWindowFailure('VISION_NOT_SUPPORTED')
+      : host.result(request, turnReceipt(request, 'accepted', false));
+  });
+  await openAssistant();
   const file = localFile('a.png', 'image/png');
   mocks.upload.mockResolvedValueOnce({ success: true, data: { files: [{ name: 'a.png', path: '/actual/agent/a.png', size: 1 }] } });
   fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] } });
   await waitFor(() => expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled());
-  mocks.send.mockRejectedValueOnce(new Error('当前模型不支持图片识别'));
   fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
   expect(await screen.findByText('当前模型不支持图片识别')).toBeInTheDocument();
   expect(screen.getByText('a.png')).toBeInTheDocument();
@@ -92,22 +111,26 @@ it('uses the actual agent working directory, submits pure images and retains att
   expect(screen.queryByText(/\[图片:/)).toBeNull();
   expect(screen.queryByRole('button', { name: '移除附件 a.png' })).toBeNull();
   const reference = { path: 'a.png', name: 'a.png', mimeType: 'image/png' };
-  expect(mocks.send).toHaveBeenLastCalledWith('', [reference], { text: '', files: [{ ...reference, size: 1, source: file }] });
+  const request = host.requests('send').at(-1)!;
+  expect(request).toMatchObject({ sessionId: 's', content: '', images: [reference] });
+  expect(request.chatFiles).toStrictEqual([{ ...reference, size: 1 }]);
+  expect(request).not.toHaveProperty('display');
 });
 
 it('sends a document alone and opens its renamed receipt in Electron, reporting open failures', async () => {
   const invoke = vi.fn().mockRejectedValueOnce(new Error('open failed'));
-  vi.stubGlobal('electron', { isElectron: true, ipcRenderer: { invoke } });
-  await openDialog();
+  const host = assistantHost([historyItem('s')]);
+  vi.stubGlobal('electron', { ...getElectronBridge(), ipcRenderer: { invoke } });
+  await openAssistant();
   const file = localFile('设计图纸.pdf', 'application/pdf');
   const receipt = { name: '设计图纸 (1).pdf', path: '设计图纸 (1).pdf', size: 1 };
   mocks.upload.mockResolvedValueOnce({ success: true, data: { files: [receipt] } });
   await selectFiles([file]);
   fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
   const card = await screen.findByRole('button', { name: '打开 设计图纸 (1).pdf' });
-  expect(mocks.send).toHaveBeenCalledWith('[附件: 设计图纸 (1).pdf (设计图纸 (1).pdf)]\n', [], {
-    text: '', files: [{ ...receipt, mimeType: file.type, source: file }],
-  });
+  const [request] = host.requests('send');
+  expect(request).toMatchObject({ content: '[附件: 设计图纸 (1).pdf (设计图纸 (1).pdf)]\n', images: [] });
+  expect(request?.chatFiles).toStrictEqual([{ ...receipt, mimeType: file.type }]);
   expect(screen.queryByText(/\[附件:/)).toBeNull();
   expect(invoke).not.toHaveBeenCalled();
   fireEvent.click(card);
@@ -116,7 +139,7 @@ it('sends a document alone and opens its renamed receipt in Electron, reporting 
 });
 
 it('keeps the raw caption and Web previews for mixed uploads even when the caption resembles a system trigger', async () => {
-  await openDialog();
+  await openRoleDialog();
   const image = localFile('a.png', 'image/png');
   const doc = localFile('说明.pdf', 'application/pdf');
   const files = [image, doc].map(source => ({ name: source.name, path: source.name, size: source.size, mimeType: source.type }));
@@ -144,7 +167,7 @@ it('leaves plain text, restored references and assistant messages untouched', as
     { role: 'assistant', content: '原回复', display: { text: '忽略', files: [{ ...image, source, size: 1 }] } },
     { role: 'user', content: '你好！请根据你的人设做自我介绍。' },
   );
-  await openDialog();
+  await openRoleDialog();
   const text = '[附件: 手写.pdf (手写.pdf)]';
   fireEvent.change(screen.getByRole('textbox'), { target: { value: text } });
   fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
@@ -163,6 +186,35 @@ const imageResponse = (): Response => new Response('png', {
   headers: { 'content-type': picture.mimeType, 'content-length': '3' },
 });
 
+it('keeps a sent image in its running session when another session has a stopped file card', async () => {
+  vi.stubGlobal('innerWidth', 1300);
+  const host = assistantHost([historyItem('s', 0, '新对话'), historyItem('past', 1, '历史对话')]);
+  const invoke = vi.fn().mockResolvedValue({ success: true, data: { size: 32 } });
+  vi.stubGlobal('electron', { ...getElectronBridge(), ipcRenderer: { invoke } });
+  host.snapshots.set('past', { messages: [{
+    id: 'u1', role: 'user', content: '[附件: 报告 (1).pdf (报告 (1).pdf)]', stopped: true,
+    historyDisplay: { text: '', files: [documentFile] },
+  }] });
+  await openAssistant();
+  const file = localFile(picture.name, picture.mimeType);
+  mocks.upload.mockResolvedValueOnce({ success: true, data: { files: [{ ...picture, size: 1 }] } });
+  await selectFiles([file]);
+  fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+  expect(await screen.findByRole('img', { name: picture.name })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: '历史对话' }));
+  expect(await screen.findByRole('button', { name: '打开 报告 (1).pdf' })).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith('workspace:session-attachment:stat', {
+    sessionId: 'past', projectId: 'agent', entryId: 'agent', entryType: 'agent', messageId: 'u1', index: 0,
+  });
+  expect(screen.getByText('（已停止）')).toBeVisible();
+  expect(screen.queryByRole('img')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /^新对话/ }));
+  expect(await screen.findByRole('img', { name: picture.name })).toBeVisible();
+  expect(screen.queryByText('（已停止）')).toBeNull();
+  expect(host.requests('send')).toHaveLength(1);
+  expect(host.requests('stop')).toHaveLength(0);
+});
+
 it('restores mixed and captionless user attachments using the selected session and actual message IDs', async () => {
   vi.stubGlobal('innerWidth', 1300);
   const fetchAttachment = vi.fn(async (_url: string, init?: RequestInit) => init?.method === 'HEAD'
@@ -179,10 +231,10 @@ it('restores mixed and captionless user attachments using the selected session a
     ];
     return { sessionId, messages: mocks.messages };
   });
-  await openDialog();
+  await openRoleDialog();
   fireEvent.click(screen.getByRole('button', { name: '历史对话' }));
   const url = (id: string, index: number): string =>
-    `/api/agent/sessions/past/attachments?projectId=agent&entryType=agent&entryId=agent&messageId=${id}&index=${index}`;
+    `/api/agent/sessions/past/attachments?projectId=agent&entryType=role-agent&entryId=agent&messageId=${id}&index=${index}`;
   const image = await screen.findByRole('img', { name: picture.name });
   expect(image).toHaveAttribute('src', 'blob:preview');
   await waitFor(() => expect(screen.getAllByRole('link')).toHaveLength(3));
@@ -213,7 +265,7 @@ it('rereads a Web image after switching away and shows an unavailable card if it
     fireEvent.click(screen.getByRole('button', { name: '展开会话列表' }));
     fireEvent.click(screen.getByRole('button', { name }));
   };
-  await openDialog();
+  await openRoleDialog();
   select('历史对话');
   expect(await screen.findByRole('img', { name: picture.name })).toHaveAttribute('src', 'blob:preview');
   select('新会话 s');
@@ -242,13 +294,13 @@ it('never reads history for stale sessions, missing IDs, assistant messages or l
     { id: 'live', role: 'user', content: '', historyDisplay,
       display: { text: '实时正文', files: [{ ...picture, source, size: source.size }] } },
   ];
-  const dialog = render(<AgentDialogContent agentId="agent" />);
+  const dialog = render(<AgentDialogContent agentId="agent" agentType="role-agent" />);
   await waitFor(() => expect(mocks.initialize).toHaveBeenCalled());
   expect(screen.getByText('原始内容')).toBeVisible();
   expect(head).not.toHaveBeenCalled();
   mocks.messages.shift();
   mocks.sessionId = 's';
-  dialog.rerender(<AgentDialogContent agentId="agent" />);
+  dialog.rerender(<AgentDialogContent agentId="agent" agentType="role-agent" />);
   expect(screen.getByText('实时正文')).toBeVisible();
   expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:preview');
   expect(screen.queryByText('历史正文')).toBeNull();

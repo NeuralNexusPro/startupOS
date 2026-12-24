@@ -18,6 +18,7 @@ import { StreamRenderScheduler } from "../stream-render-scheduler";
 import type { AgentContextTokenEstimate, AgentTokenUsage } from "../../../../types/agent";
 import { normalizeAgentTokenUsage } from "../token-usage";
 import { API_BASE, parseSSE } from "./api";
+import { chatFileReceipts } from "./chat-file-receipts";
 import type { SendMessageDeps } from "./message-send";
 import type { ClientMessageDisplay } from "./types";
 
@@ -68,17 +69,7 @@ export async function runSendMessageStream(
 			throw new Error("会话正在恢复，请稍后再发送消息。");
 		}
 
-		// 仅提取上传回执，原生 File 和展示正文始终留在当前渲染进程。
-		const receipts = display?.files.length
-			? display.files.map(({ name, path, size, mimeType }) => ({
-				name, path, size, ...(mimeType ? { mimeType } : {}),
-			}))
-			: undefined;
-		const chatFiles = parseChatFiles(
-			receipts ?? (!images?.length && message.startsWith('[附件:') ? [] : undefined),
-			message,
-			images,
-		);
+		const chatFiles = parseChatFiles(chatFileReceipts(message, images, display), message, images);
 
     if (images?.length && projectContextRef.current?.entryType && projectContextRef.current.entryId) {
       const context = projectContextRef.current;

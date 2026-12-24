@@ -7,10 +7,10 @@
  * - Reuses sessions with no user turns when opened
  * - Persistent session navigation and on-demand result views
  * - Delete session support
- * - Uses Launcher API for agent initialization
+ * - Uses window-scoped execution for assistants and Launcher for other entries
  */
 
-import { useEffect, useLayoutEffect, useRef, useCallback, useMemo, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useState } from 'react';
 
 import { isElectron } from '@originos/core/lib/integrations/electron/env';
 import { bindAgentWindowSession, deleteAgentSession, getAgentContent, listAgentSessions } from '@originos/core/lib/integrations/electron/services/agent-session';
@@ -19,7 +19,7 @@ import {
   readSessionImage, sessionAttachmentUrl, statSessionAttachment, type SessionAttachmentRequest,
 } from '@originos/core/lib/integrations/electron/services/workspace';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
-import { usePiAgent, type ClientAgentEvent } from '@originos/core/lib/integrations/pi-agent/hooks';
+import { usePiAgent, type ClientAgentEvent, type UseClientPiAgentState } from '@originos/core/lib/integrations/pi-agent/hooks';
 import { AgentStatus } from '@originos/core/types';
 
 import {
@@ -35,6 +35,7 @@ import {
   type PresentationToolEndEvent,
 } from '@/services/conversation-workbench';
 import { useAgentRegistryStore } from '@/store/agentRegistry';
+import { isAssistantType, useAppWindowStore } from '@/store/appWindowStore';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
 import { useSettingsStore, useSessionVision } from '@/store/settingsStore';
 import { toast } from '@/store/toastStore';
@@ -44,7 +45,7 @@ import { WorkspaceWindow } from '@/components/os/workspace';
 import { HistoryAttachments, SentAttachments } from '@/components/ui/chat/SentAttachments';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
 import { ChatComposerLayout } from '@/components/ui/chat-composer-layout';
-import { ChatInputBar } from '@/components/ui/chat-input-bar';
+import { ChatInputBar, type ChatInputBarProps } from '@/components/ui/chat-input-bar';
 import { WorkbenchSidebar } from '@/components/workbench';
 
 import { useChatAttachments } from '@/lib/hooks/use-file-upload';
@@ -54,6 +55,8 @@ import { shouldShowAgentTaskPanel } from './agent-task-panel-visibility';
 import { AgentSessionSidebar, getSessionTitle, type SessionHistoryItem } from './AgentSessionSidebar';
 import { AgentTaskCard } from './AgentTaskCard';
 import { AgentTaskDraftCard } from './AgentTaskDraftCard';
+import { AssistantCloseDialog } from './AssistantCloseDialog';
+import { AssistantComposer } from './AssistantComposer';
 import MessageList, { type Message } from './MessageList';
 import { openSentFile } from './open-sent-file';
 import {
@@ -74,6 +77,8 @@ import {
   supportsAgentTaskRuntime,
   useAgentTaskRuntime,
 } from './use-agent-task-runtime';
+import { useAssistantWindow } from './use-assistant-window';
+import { AppWindowIdContext } from '../window/AppWindowContext';
 
 import type { EntryType } from '@originos/core/lib/features/services/launcher/base';
 import type { RestoreAgentSessionResult } from '@originos/core/lib/integrations/pi-agent/session-restore';
@@ -133,7 +138,7 @@ function useAgentPresentation(agentId: string, agentType: string, name: string, 
   welcome: string | undefined;
   openingMessage: string | undefined;
 } {
-  const isAssistant = ['assistant', 'agent', 'unknown'].includes(agentType);
+  const isAssistant = isAssistantType(agentType);
   const isDialogAgent = isAssistant || agentType === 'role-agent';
   const [presentation, setPresentation] = useState<AgentDialogPresentation | null>(null);
   const request = useRef<Promise<AgentDialogPresentation>>();
@@ -162,28 +167,38 @@ function useAgentPresentation(agentId: string, agentType: string, name: string, 
 }
 
 // Keep requests, session guards and the one-time role introduction scoped to one agent.
-const AgentDialogContent = (props: AgentDialogContentProps): JSX.Element => (
-  <AgentDialogSession key={props.agentId} {...props} />
-);
+const AgentDialogContent = (props: AgentDialogContentProps): JSX.Element => {
+  const windowId = useContext(AppWindowIdContext);
+  const entry = useAppWindowStore(state => windowId ? state.windows[windowId]?.metadata?.['entryType'] : undefined);
+  const type = typeof entry === 'string' && !isAssistantType(entry) ? entry : props.agentType;
+  const Dialog = isAssistantType(type) ? AssistantDialog : LegacyDialog;
+  return <Dialog key={props.agentId} {...props} agentType={type} />;
+};
 export default AgentDialogContent;
 
-const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, initialMessage }: AgentDialogContentProps): JSX.Element => {
-  const agents = useAgentRegistryStore((state) => state.agents);
-  const agent = agents ? Object.values(agents).filter(Boolean).find((a) => a?.id === agentId) : undefined;
-  const setAgentStatus = useAgentRegistryStore((state) => state.setAgentStatus);
-
-  // Resolve display name and type from props or registry
+function useDialogIdentity({ agentId, agentName, agentType, initialMessage }: AgentDialogContentProps) {
+  const agent = useAgentRegistryStore(state => state.agents?.[agentId]);
   const displayName = agentName || agent?.displayName || agent?.name || agentId;
-  const resolvedAgentType = propAgentType === 'unknown' ? 'agent' : (propAgentType || agent?.type || 'agent');
-  const { workbenchMode, workbenchEnabled, welcome, openingMessage } = useAgentPresentation(
-    agentId, resolvedAgentType, displayName, initialMessage,
-  );
-  let exportEntryType: 'agent' | 'role-agent' | null = 'agent';
-  if (resolvedAgentType === 'role-agent') {
-    exportEntryType = 'role-agent';
-  } else if (resolvedAgentType === 'project' || resolvedAgentType === 'skill') {
-    exportEntryType = null;
-  }
+  const resolvedAgentType = agentType || 'agent';
+  const presentation = useAgentPresentation(agentId, resolvedAgentType, displayName, initialMessage);
+  const createWorkbenchPolicy = useCallback(() => createConversationWorkbenchPolicy({
+    currentOrigin: window.location.origin,
+    workspace: { entryType: resolvedAgentType === 'project' ? 'project' : 'agent', entryId: agentId },
+  }), [agentId, resolvedAgentType]);
+  return { agentId, agent, displayName, resolvedAgentType, createWorkbenchPolicy, ...presentation };
+}
+
+const AssistantDialog = (props: AgentDialogContentProps): JSX.Element => {
+  const identity = useDialogIdentity(props);
+  const state = useAssistantWindow(props.agentId, identity.displayName, identity.openingMessage, identity.workbenchMode);
+  return <AgentDialogView {...identity} {...state} assistant={state} />;
+}
+
+const LegacyDialog = (props: AgentDialogContentProps): JSX.Element => {
+  const identity = useDialogIdentity(props);
+  const { agentId, agent, displayName, resolvedAgentType, workbenchMode, workbenchEnabled,
+    openingMessage, createWorkbenchPolicy } = identity;
+  const setAgentStatus = useAgentRegistryStore((state) => state.setAgentStatus);
 
   // Session history state
   const [sessionHistory, setSessionHistory] = useState<SessionHistoryItem[]>([]);
@@ -200,10 +215,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
 
   // Resolved on mount: reuse the latest empty session if present, otherwise create a fresh one
   const sessionId = activeSessionId ?? '';
-  const sessionTitle = useMemo(() => {
-    const current = sessionHistory.find((item) => item.sessionId === sessionId);
-    return current ? getSessionTitle(current) : '新会话';
-  }, [sessionHistory, sessionId]);
   const taskRuntimeSupported = supportsAgentTaskRuntime(resolvedAgentType);
 
   const {
@@ -223,7 +234,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     restoreSession,
   } = usePiAgent();
 
-  const supportsVision = useSessionVision(modelCapability);
   const getEffectiveConfig = useSettingsStore((s) => s.getEffectiveConfig);
   const loadSettingsFromServer = useSettingsStore((s) => s.loadFromServer);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -235,7 +245,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     sessionId,
     enabled: taskRuntimeSupported && runtimeReady && !switching,
   });
-  const [taskDraft, setTaskDraft] = useState<AgentTaskDraftInput | null>(null);
 
   const hasAutoStartedRef = useRef(false);
 
@@ -293,7 +302,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
   const [restoredSession, setRestoredSession] = useState<RestoreAgentSessionResult | null>(null);
   const pendingToolResults = useRef<PresentationToolEndEvent[]>([]);
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([]);
-  const visibleToolExecutions = selectVisibleToolExecutions(toolExecutions);
   const toolCallIdRef = useRef(0);
 
   useEffect(() => {
@@ -301,37 +309,8 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     pendingToolResults.current = [];
   }, [sessionId]);
 
-  const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
-  const workbenchState = useConversationWorkbenchStore((state) => workbenchEnabled ? state.sessions[sessionId] : undefined);
-  const hasViews = Boolean(workbenchState?.views.length);
-  const keepWorkbenchOpenWhenEmpty = workbenchMode === 'always';
-  const canRenderWorkbench = hasViews || keepWorkbenchOpenWhenEmpty;
-  const workbenchOpen = canRenderWorkbench && Boolean(workbenchState?.isOpen);
-  const {
-    hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, workbenchDrawer, compactHeader,
-    historyOpen, toggleHistory, dismissDrawer,
-  } = useAgentDialogPanels(workbenchOpen);
-  const openWorkbench = useConversationWorkbenchStore((state) => state.open);
   const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
   const clearWorkbenchSession = useConversationWorkbenchStore((state) => state.clearSession);
-  const createWorkbenchPolicy = useCallback(() => createConversationWorkbenchPolicy({
-    currentOrigin: window.location.origin,
-    workspace: {
-      entryType: resolvedAgentType === 'project' ? 'project' : 'agent',
-      entryId: agentId,
-    },
-  }), [agentId, resolvedAgentType]);
-
-  const replayableEvents = useMemo(() => {
-    if (!workbenchEnabled || restoredSession?.sessionId !== sessionId) {
-      return [];
-    }
-    return getReplayablePresentationToolEvents({
-      host: 'agent', restoredSession, policy: createWorkbenchPolicy(),
-    });
-  }, [createWorkbenchPolicy, restoredSession, sessionId, workbenchEnabled]);
-  const hasWorkbench = canRenderWorkbench || replayableEvents.length > 0;
-
   useLayoutEffect(() => {
     if (workbenchEnabled && restoredSession?.sessionId === sessionId) {
       closeWorkbench(sessionId);
@@ -394,93 +373,8 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     setActiveSessionId(restoredId);
   }, []);
 
-  const historySessionId = runtimeReady && !switching ? sessionId : null;
-  // A desktop stat can finish after switching sessions or closing the dialog.
-  const openEpoch = useRef(0);
-  useLayoutEffect(() => (): void => { openEpoch.current += 1; }, [historySessionId]);
-
-  const desktop = isElectron();
-  const messages: Message[] = agentMessages
-    ?.map((msg, idx): Message => {
-      const { id: messageId, display, historyDisplay } = msg;
-      let caption: string | undefined;
-      let userAttachments: JSX.Element | undefined;
-      if (msg.role === 'user' && display?.files.length) {
-        caption = display.text;
-        userAttachments = (
-          <SentAttachments
-            files={display.files}
-            onOpenFile={desktop ? (file): Promise<void> => openSentFile(workingDirectory, file.path) : undefined}
-          />
-        );
-      } else if (msg.role === 'user' && historySessionId && messageId?.trim() && historyDisplay?.files.length) {
-        const { files, text } = historyDisplay;
-        const request = (index: number): SessionAttachmentRequest => ({
-          sessionId: historySessionId, projectId: agentId, entryId: agentId,
-          entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
-          messageId, index,
-        });
-        const statFile = (index: number): Promise<{ size: number }> => statSessionAttachment(request(index));
-        const openFile = async (index: number): Promise<void> => {
-          const file = files[index];
-          const epoch = openEpoch.current;
-          await statFile(index);
-          if (file && epoch === openEpoch.current) {
-            await openSentFile(workingDirectory, file.path);
-          }
-        };
-        caption = text;
-        userAttachments = (
-          <HistoryAttachments
-            files={files}
-            scopeKey={`${historySessionId}:${messageId}`}
-            statFile={statFile}
-            getUrl={desktop ? undefined : (index): string => sessionAttachmentUrl(request(index))}
-            readImage={(index) => readSessionImage(request(index))}
-            onOpenFile={desktop ? openFile : undefined}
-          />
-        );
-      }
-      return {
-        id: msg.id || `msg-${idx}`,
-        role: msg.role as Message['role'],
-        content: caption ?? [
-          msg.content, ...(msg.images ?? []).map(image => `[图片: ${image.name ?? image.path}]`),
-        ].filter(Boolean).join('\n'),
-        userAttachments,
-        timestamp: msg.timestamp,
-        isStreaming: msg.isStreaming,
-        usage: msg.usage,
-        contextTokenEstimate: msg.contextTokenEstimate,
-      };
-    })
-    // Hide only the user-side system trigger message
-    .filter(msg => !(msg.role === 'user' && !msg.userAttachments && msg.content.startsWith('你好！请根据你的人设')))
-    || [];
-
-  // Presentation only: the greeting must not create a turn or make an empty
-  // session non-reusable. Session lifecycle checks keep using real messages.
-  const [welcomedSessionId, setWelcomedSessionId] = useState<string | null>(null);
-  const showWelcome = welcome && sessionId && !switching
-    && (!agentMessages?.length || welcomedSessionId === sessionId);
-  useLayoutEffect(() => {
-    // Keep a visible greeting through the first turn, but never add one to restored history.
-    if (!switching) setWelcomedSessionId(showWelcome ? sessionId : null);
-  }, [sessionId, showWelcome, switching]);
-
-  const displayMessages: Message[] = showWelcome && welcome
-    ? [{
-      id: `assistant-welcome-${agentId}`,
-      role: 'assistant',
-      content: welcome,
-    }, ...messages]
-    : messages;
-
-  const hasUserMessages = messages.some((message) => message.role === 'user');
-
-  useEffect(() => {
-    setTaskDraft(null);
-  }, [sessionId]);
+  const hasUserMessages = agentMessages?.some(message => message.role === 'user'
+    && (message.display?.files.length || message.historyDisplay?.files.length || !message.content.startsWith('你好！请根据你的人设')));
 
   // Resolve initial session on mount: reuse latest empty session if available
   useEffect(() => {
@@ -545,7 +439,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
 
   // Select an existing session
   const selectSession = useCallback(async (selectedSessionId: string) => {
-    dismissDrawer();
     if (selectedSessionId === activeSessionId) {
       return;
     }
@@ -584,11 +477,10 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     } finally {
       setSwitchingSessionId((current) => current === selectedSessionId ? null : current);
     }
-  }, [activateRestoredSession, activeSessionId, agentId, bindWindowSession, dismissDrawer, loadSessionHistory, resolvedAgentType, restoreSession]);
+  }, [activateRestoredSession, activeSessionId, agentId, bindWindowSession, loadSessionHistory, resolvedAgentType, restoreSession]);
 
   // Create a new session, reusing an already-empty current or latest session unless forced
   const createNewSession = useCallback((options?: { force?: boolean; excludeSessionId?: string }) => {
-    dismissDrawer();
     if (!options?.force && activeSessionId && !hasUserMessages) {
       toast('当前已在新会话');
       return;
@@ -614,7 +506,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     toolCallIdRef.current = 0;
     setActiveSessionId(newId);
     hasAutoStartedRef.current = false;
-  }, [activeSessionId, agentId, dismissDrawer, hasUserMessages, selectSession, sessionHistory]);
+  }, [activeSessionId, agentId, hasUserMessages, selectSession, sessionHistory]);
 
   const deleteSession = useCallback(async (sessionIdToDelete: string): Promise<void> => {
     setDeleting(true);
@@ -654,9 +546,6 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
         // Map resolved type to entry type for launcher API
         const entryTypeMap: Record<string, EntryType> = {
           'role-agent': 'role-agent',
-          'assistant': 'agent',
-          'agent': 'agent',
-          'unknown': 'agent',
           'project': 'project',
           'skill': 'skill',
         };
@@ -758,7 +647,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
         isRestoring,
         switchingSessionId,
         hasAutoStarted: hasAutoStartedRef.current,
-        messageCount: messages.length,
+        messageCount: agentMessages?.length ?? 0,
         isThinking,
       })
     ) {
@@ -779,7 +668,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     runtimeReady,
     isRestoring,
     isThinking,
-    messages.length,
+    agentMessages?.length,
     sendMessageStream,
     switchingSessionId,
   ]);
@@ -797,18 +686,238 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     }
     return true;
   }, [runtimeReady, sendMessageStream, sessionBusy]);
+  const isLauncherBackedAgent =
+    resolvedAgentType === 'role-agent'
+    || resolvedAgentType === 'project'
+    || resolvedAgentType === 'skill';
+
+  if (!isLauncherBackedAgent && !agent) {
+    return (
+      <div className="flex items-center justify-center h-full text-gray-500">
+        Agent not found
+      </div>
+    );
+  }
+
+  return <AgentDialogView
+    {...identity}
+    {...{ activeSessionId, sessionHistory, switchingSessionId, isLoadingHistory, historyError, settingsLoadFailed,
+      retryHistory, loadSessionHistory, selectSession, createNewSession, deleteSession, sessionBusy, taskRuntime,
+      taskRuntimeSupported, handleSendMessage, runtimeReady, modelCapability, workingDirectory, isRunning,
+      isThinking, abort, agentMessages, toolExecutions, restoredSession }}
+    navigationLocked={sessionBusy}
+    errorMessage={uiState.errorMessage}
+  />;
+}
+
+type AssistantState = ReturnType<typeof useAssistantWindow>;
+type DialogViewProps = ReturnType<typeof useDialogIdentity> &
+  Pick<AssistantState, 'activeSessionId' | 'switchingSessionId' | 'isLoadingHistory' | 'historyError'
+    | 'settingsLoadFailed' | 'retryHistory' | 'sessionBusy' | 'navigationLocked' | 'taskRuntime'
+    | 'taskRuntimeSupported' | 'runtimeReady' | 'modelCapability' | 'workingDirectory' | 'isRunning'
+    | 'isThinking' | 'handleSendMessage'> & {
+    assistant?: AssistantState;
+    sessionHistory: SessionHistoryItem[];
+    loadSessionHistory(): void;
+    selectSession(id: string): void;
+    createNewSession(): void;
+    deleteSession(id: string): void;
+    abort?: () => void;
+    agentMessages: UseClientPiAgentState['messages'];
+    toolExecutions: ToolExecution[];
+    restoredSession?: RestoreAgentSessionResult | null;
+    errorMessage?: string | null;
+  };
+
+const AgentDialogView = ({
+  agentId, agent, displayName, resolvedAgentType, workbenchMode, workbenchEnabled, welcome, createWorkbenchPolicy,
+  assistant, activeSessionId, sessionHistory, switchingSessionId, isLoadingHistory, historyError, settingsLoadFailed,
+  retryHistory, loadSessionHistory, selectSession, createNewSession, deleteSession, sessionBusy, navigationLocked,
+  taskRuntime, taskRuntimeSupported, handleSendMessage, runtimeReady, modelCapability, workingDirectory, isRunning,
+  isThinking, abort, agentMessages, toolExecutions, restoredSession, errorMessage,
+}: DialogViewProps): JSX.Element => {
+  const sessionId = activeSessionId ?? '';
+  const switching = Boolean(switchingSessionId);
+  let exportEntryType: 'agent' | 'role-agent' | null = 'agent';
+  if (resolvedAgentType === 'role-agent') {
+    exportEntryType = 'role-agent';
+  } else if (resolvedAgentType === 'project' || resolvedAgentType === 'skill') {
+    exportEntryType = null;
+  }
+
+  const sessionTitle = useMemo(() => {
+    const current = sessionHistory.find((item) => item.sessionId === sessionId);
+    return current ? getSessionTitle(current) : '新会话';
+  }, [sessionHistory, sessionId]);
+  const supportsVision = useSessionVision(modelCapability);
+  const visibleToolExecutions = selectVisibleToolExecutions(toolExecutions);
+  const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
+  const workbenchState = useConversationWorkbenchStore((state) => workbenchEnabled ? state.sessions[sessionId] : undefined);
+  const hasViews = Boolean(workbenchState?.views.length);
+  const keepWorkbenchOpenWhenEmpty = workbenchMode === 'always';
+  const canRenderWorkbench = hasViews || keepWorkbenchOpenWhenEmpty;
+  const workbenchOpen = canRenderWorkbench && Boolean(workbenchState?.isOpen);
+  const {
+    hostRef, contentRef, historyTriggerRef, historyPanelRef, narrow, workbenchDrawer, compactHeader,
+    historyOpen, toggleHistory, dismissDrawer,
+  } = useAgentDialogPanels(workbenchOpen);
+  const openWorkbench = useConversationWorkbenchStore((state) => state.open);
+  const closeWorkbench = useConversationWorkbenchStore((state) => state.close);
+  const clearWorkbenchSession = useConversationWorkbenchStore((state) => state.clearSession);
+  const replayableEvents = useMemo(() => {
+    if (!workbenchEnabled || !restoredSession || restoredSession.sessionId !== sessionId) {
+      return [];
+    }
+    return getReplayablePresentationToolEvents({
+      host: 'agent', restoredSession, policy: createWorkbenchPolicy(),
+    });
+  }, [createWorkbenchPolicy, restoredSession, sessionId, workbenchEnabled]);
+  const hasWorkbench = canRenderWorkbench || replayableEvents.length > 0;
+
+  const historySessionId = runtimeReady && !switching ? sessionId : null;
+  // A desktop stat can finish after switching sessions or closing the dialog.
+  const openEpoch = useRef(0);
+  useLayoutEffect(() => (): void => { openEpoch.current += 1; }, [historySessionId]);
+
+  const desktop = isElectron();
+  const messages: Message[] = agentMessages
+    ?.map((msg, idx): Message => {
+      const { id: messageId, display, historyDisplay } = msg;
+      let caption: string | undefined;
+      let userAttachments: JSX.Element | undefined;
+      if (msg.role === 'user' && display?.files.length) {
+        caption = display.text;
+        userAttachments = (
+          <SentAttachments
+            files={display.files}
+            onOpenFile={desktop ? (file): Promise<void> => openSentFile(workingDirectory, file.path) : undefined}
+          />
+        );
+      } else if (msg.role === 'user' && historySessionId && messageId?.trim() && historyDisplay?.files.length) {
+        const { files, text } = historyDisplay;
+        const request = (index: number): SessionAttachmentRequest => ({
+          sessionId: historySessionId, projectId: agentId, entryId: agentId,
+          entryType: resolvedAgentType === 'role-agent' ? 'role-agent' : 'agent',
+          messageId, index,
+        });
+        const statFile = (index: number): Promise<{ size: number }> => statSessionAttachment(request(index));
+        const openFile = async (index: number): Promise<void> => {
+          const file = files[index];
+          const epoch = openEpoch.current;
+          await statFile(index);
+          if (file && epoch === openEpoch.current) {
+            await openSentFile(workingDirectory, file.path);
+          }
+        };
+        caption = text;
+        userAttachments = (
+          <HistoryAttachments
+            files={files}
+            scopeKey={`${historySessionId}:${messageId}`}
+            statFile={statFile}
+            getUrl={desktop ? undefined : (index): string => sessionAttachmentUrl(request(index))}
+            readImage={(index) => readSessionImage(request(index))}
+            onOpenFile={desktop ? openFile : undefined}
+          />
+        );
+      }
+      return {
+        id: msg.id || `msg-${idx}`,
+        role: msg.role as Message['role'],
+        content: [
+          caption ?? msg.content,
+          ...(caption === undefined ? msg.images ?? [] : []).map(image => `[图片: ${image.name ?? image.path}]`),
+          msg.stopped ? '（已停止）' : '',
+        ].filter(Boolean).join('\n'),
+        userAttachments,
+        timestamp: msg.timestamp,
+        isStreaming: msg.isStreaming,
+        usage: msg.usage,
+        contextTokenEstimate: msg.contextTokenEstimate,
+      };
+    })
+    // Hide only the user-side system trigger message
+    .filter(msg => assistant || msg.role !== 'user' || msg.userAttachments || !msg.content.startsWith('你好！请根据你的人设'))
+    || [];
+
+  // Presentation only: the greeting must not create a turn or make an empty
+  // session non-reusable. Session lifecycle checks keep using real messages.
+  const [welcomedSessionId, setWelcomedSessionId] = useState<string | null>(null);
+  const welcomed = assistant ? assistant.welcomed : welcomedSessionId === sessionId;
+  const showWelcome = Boolean(welcome && sessionId && (assistant || !switching) && (!agentMessages?.length || welcomed));
+  const manager = assistant?.runtime.manager;
+  const visible = assistant?.foreground && !(narrow && historyOpen) && !(workbenchDrawer && workbenchOpen)
+    && !navigationLocked;
+  const blurred = useRef(false);
+  useLayoutEffect(() => {
+    if (!manager) {
+      return;
+    }
+    const update = (event?: Event): void => {
+      if (event?.type === 'blur') {
+        blurred.current = true;
+      }
+      if (event?.type === 'focus') {
+        blurred.current = false;
+      }
+      manager.setVisible(Boolean(visible) && !document.hidden && !blurred.current);
+    };
+    update();
+    document.addEventListener('visibilitychange', update);
+    window.addEventListener('blur', update);
+    window.addEventListener('focus', update);
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      window.removeEventListener('blur', update);
+      window.removeEventListener('focus', update);
+    };
+  }, [manager, visible]);
+  const displayed = visible && assistant?.visible && !switching;
+  useLayoutEffect(() => {
+    if (manager) {
+      if (displayed && sessionId) {
+        manager.markDisplayed(sessionId, showWelcome);
+      }
+    } else if (!switching) {
+      setWelcomedSessionId(showWelcome ? sessionId : null);
+    }
+  }, [displayed, manager, sessionId, showWelcome, switching]);
+
+  const displayMessages: Message[] = showWelcome && welcome
+    ? [{
+      id: `assistant-welcome-${agentId}`,
+      role: 'assistant',
+      content: welcome,
+    }, ...messages]
+    : messages;
+
+  const [drafts, setDrafts] = useState(new Map<string, AgentTaskDraftInput>());
+  const taskDraft = drafts.get(sessionId);
+  const setTaskDraft = useCallback((draft: AgentTaskDraftInput | null) => {
+    setDrafts(previous => {
+      const next = new Map(previous);
+      if (draft) {
+        next.set(sessionId, draft);
+      } else {
+        next.delete(sessionId);
+      }
+      return next;
+    });
+  }, [sessionId]);
 
   const attachments = useChatAttachments(workingDirectory ?? '', sessionId || agentId);
-
-  const [answeredQuestions, setAnsweredQuestions] = useState<Set<number | string>>(new Set());
-
-  const handleQuestionAnswer = useCallback((messageIndex: number | string, selectedLabels: string[]) => {
+  const [answers, setAnswers] = useState(new Map<string, Set<number | string>>());
+  const answeredQuestions = answers.get(sessionId);
+  const handleQuestionAnswer = async (key: number | string, labels: string[]): Promise<void> => {
     if (sessionBusy) {
       return;
     }
-    setAnsweredQuestions(prev => new Set([...prev, messageIndex]));
-    void handleSendMessage(`已回答上一个问题：${selectedLabels.join('、')}。请基于这个选择继续执行，不要重复提问。`).catch(console.error);
-  }, [handleSendMessage, sessionBusy]);
+    const content = `已回答上一个问题：${labels.join('、')}。请基于这个选择继续执行，不要重复提问。`;
+    const accepted = assistant ? await assistant.answer(key, content) : await handleSendMessage(content);
+    if (accepted) {
+      setAnswers(previous => new Map(previous).set(sessionId, new Set(previous.get(sessionId)).add(key)));
+    }
+  };
 
   const wrappedSendMessage = (text: string): Promise<boolean> => attachments.submit(text, (content, images) => {
     const files = attachments.sentFiles;
@@ -889,7 +998,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
       objective: '',
       acceptanceCriteria: [''],
     });
-  }, [taskDraft, taskRuntime, taskRuntimeSupported]);
+  }, [setTaskDraft, taskDraft, taskRuntime, taskRuntimeSupported]);
 
   const submitTaskDraft = useCallback(async () => {
     if (!taskDraft) return;
@@ -903,9 +1012,10 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
     }
     const created = await taskRuntime.create(taskDraft);
     if (created) setTaskDraft(null);
-  }, [taskDraft, taskRuntime]);
+  }, [setTaskDraft, taskDraft, taskRuntime]);
 
-  const taskPanel = taskDraft ? (
+  const activePlan = assistant && taskRuntime.hasActiveTask && taskRuntime.snapshot?.execution.status !== 'failed';
+  const taskPanel = taskDraft && !activePlan ? (
     <AgentTaskDraftCard
       draft={taskDraft}
       submitting={taskRuntime.pendingAction === 'create'}
@@ -921,7 +1031,7 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
       <AgentTaskCard
         snapshot={taskRuntime.snapshot!}
         error={taskRuntime.error}
-        pendingAction={taskRuntime.pendingAction}
+        pendingAction={activePlan && taskRuntime.pendingAction === 'create' ? null : taskRuntime.pendingAction}
         onControl={(action) => void taskRuntime.control(action)}
       />
     ) : taskRuntime.error ? (
@@ -930,27 +1040,35 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
       </div>
     ) : null;
 
-  const isLauncherBackedAgent =
-    resolvedAgentType === 'role-agent'
-    || resolvedAgentType === 'assistant'
-    || resolvedAgentType === 'agent'
-    || resolvedAgentType === 'unknown'
-    || resolvedAgentType === 'project'
-    || resolvedAgentType === 'skill';
+  const composer: ChatInputBarProps = {
+    draftKey: sessionId || agentId,
+    allowFileOnly: true,
+    supportsVision,
+    onPasteFiles: attachments.handleUpload,
+    onSubmit: wrappedSendMessage,
+    lightBg: true,
+    disabled: !runtimeReady || isRunning || sessionBusy || taskRuntime.blocksChat,
+    placeholder: `向 ${displayName} 发送消息...`,
+    onUpload: assistant && sessionBusy ? undefined : attachments.handleUpload,
+    onStop: taskRuntime.blocksChat && !assistant ? undefined : abort,
+    isGenerating: isThinking,
+    uploadedFiles: attachments.uploadedFiles,
+    onRemoveFile: attachments.onRemoveFile,
+    uploadError: attachments.uploadError,
+    uploading: attachments.uploading,
+    onCreateTask: taskRuntimeSupported ? openTaskDraft : undefined,
+    createTaskDisabled: taskRuntime.loading || taskRuntime.hasActiveTask || Boolean(taskDraft) || Boolean(taskRuntime.pendingAction),
+  };
 
-  if (!isLauncherBackedAgent && !agent) {
-    return (
-      <div className="flex items-center justify-center h-full text-gray-500">
-        Agent not found
-      </div>
-    );
-  }
-
+  const choose = useCallback((id: string) => {
+    dismissDrawer();
+    selectSession(id);
+  }, [dismissDrawer, selectSession]);
   const historyLabel = historyOpen ? '收起会话列表' : '展开会话列表';
   const workbenchLabel = workbenchOpen ? '收起工作台' : '展开工作台';
 
-  return (
-    <div ref={hostRef} className="flex h-full min-h-0 min-w-0 flex-col text-gray-800 dark:text-gray-200">
+  const content = (
+    <div ref={hostRef} className="relative flex h-full min-h-0 min-w-0 flex-col text-gray-800 dark:text-gray-200">
       <header className={`native-drag-region relative z-50 flex h-12 shrink-0 items-center whitespace-nowrap border-b border-black/5 bg-white/30 backdrop-blur-acrylic dark:border-white/10 dark:bg-gray-900/30 ${compactHeader ? 'gap-1 px-2' : 'gap-2 px-3'}`}>
         <div className="flex shrink-0 items-center gap-1">
           <button
@@ -966,8 +1084,8 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
           </button>
           <button
             type="button"
-            onClick={() => createNewSession()}
-            disabled={sessionBusy}
+            onClick={() => { dismissDrawer(); createNewSession(); }}
+            disabled={assistant ? navigationLocked || !sessionId : sessionBusy}
             aria-label="新建会话"
             title="新建会话"
             className={`${headerButton} w-8`}
@@ -1029,10 +1147,11 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
               activeSessionId={activeSessionId}
               switchingSessionId={switchingSessionId}
               loading={isLoadingHistory}
-              disabled={sessionBusy}
+              disabled={navigationLocked}
+              assistantStore={assistant?.runtime.store}
               error={historyError}
               onRetry={retryHistory}
-              onSelect={selectSession}
+              onSelect={choose}
               onDelete={deleteSession}
               onOpenWorkspace={handleOpenWorkspace}
             />
@@ -1041,44 +1160,34 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
         <div ref={contentRef} className="relative flex min-w-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
             <ChatComposerLayout composer={
-              <ChatInputBar
-                draftKey={sessionId || agentId}
-                allowFileOnly
-                supportsVision={supportsVision}
-                onPasteFiles={attachments.handleUpload}
-                onSubmit={wrappedSendMessage}
-                lightBg
-                disabled={!runtimeReady || isRunning || sessionBusy || taskRuntime.blocksChat}
-                placeholder={`向 ${displayName} 发送消息...`}
-                onUpload={attachments.handleUpload}
-                onStop={taskRuntime.blocksChat ? undefined : abort}
-                isGenerating={isThinking}
-                uploadedFiles={attachments.uploadedFiles}
-                onRemoveFile={attachments.onRemoveFile}
-                uploadError={attachments.uploadError}
-                uploading={attachments.uploading}
-                onCreateTask={taskRuntimeSupported ? openTaskDraft : undefined}
-                createTaskDisabled={
-                  taskRuntime.loading
-                  || taskRuntime.hasActiveTask
-                  || Boolean(taskDraft)
-                  || Boolean(taskRuntime.pendingAction)
-                }
-              />
+              assistant
+                ? <AssistantComposer sessionId={sessionId} history={sessionHistory} composer={composer} />
+                : <ChatInputBar {...composer} />
             }>
               <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
                 <MessageList
+                  key={sessionId}
                   messages={displayMessages}
                   isLoading={isThinking}
                   toolExecutions={visibleToolExecutions}
-                  onQuestionAnswer={handleQuestionAnswer}
+                  onQuestionAnswer={(key, labels) => { void handleQuestionAnswer(key, labels).catch(() => toast('回答失败，请重试。')); }}
                   answeredQuestions={answeredQuestions}
                   taskContent={taskPanel}
                 />
               </div>
             </ChatComposerLayout>
             {settingsLoadFailed && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">无法加载当前模型配置，会话未启动。请检查设置服务后重新打开窗口。</div>}
-            {uiState.errorMessage && <div className="px-4 py-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20">{uiState.errorMessage}</div>}
+            {switching && !historyOpen && <div role="status" className="px-4 py-2 text-sm">切换中</div>}
+            {errorMessage && <div role="alert" className="bg-red-50 px-4 py-2 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">{errorMessage}</div>}
+            {assistant && (settingsLoadFailed || (!sessionId && errorMessage)) && (
+              <button type="button" onClick={retryHistory} className="p-2 text-sm text-blue-600">重新加载会话</button>
+            )}
+            {assistant?.session?.taskError && (
+              <button type="button" onClick={() => void manager?.refreshTask(sessionId)} className="p-2 text-sm text-blue-600">重新加载任务</button>
+            )}
+            {assistant?.session?.execution && !assistant.session.execution.saved && assistant.session.error && (
+              <button type="button" onClick={() => void manager?.queryStatus(sessionId)} className="p-2 text-sm text-blue-600">查询执行状态</button>
+            )}
           </div>
           {workbenchOpen && (
             <WorkbenchSidebar
@@ -1093,4 +1202,14 @@ const AgentDialogSession = ({ agentId, agentName, agentType: propAgentType, init
       </div>
     </div>
   );
-};
+
+  if (!assistant) {
+    return content;
+  }
+  return (
+    <div className="relative h-full min-h-0">
+      {content}
+      <AssistantCloseDialog background={hostRef} runtime={assistant.runtime} />
+    </div>
+  );
+}

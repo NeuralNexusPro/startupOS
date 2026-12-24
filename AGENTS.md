@@ -1,7 +1,7 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.10
-**日期：** 2026-12-23
+**版本：** 2.6.11
+**日期：** 2026-12-24
 **状态：** 强制执行
 
 > **单一事实源声明：** 本文件是 OriginOS 唯一的架构规约。根目录 `CLAUDE.md` 仅为工具兼容指针（内容为 `@AGENTS.md` 导入），不承载任何规约内容。历史版本（≤ 2.6.2）中与本文冲突的描述一律以本文为准。
@@ -494,6 +494,13 @@ interface OntologySkill {
 - `session-store.ts`：会话持久化
 
 Agent 私有工具由 tools/asset-runtime.ts 按当前 Agent 的 Tool.md 加载，只绑定当前会话。仅可信本地模块可作为运行时入口，模块须位于 Agent 目录内，工具须列入 allowedTools。业务资产保留在本地 data/agents/，不得提交或作为宿主构建依赖。会话产物经 agent/presentation 公共协议交给 Web 工作台展示。
+
+#### 普通助手窗口与会话执行（OS.26）
+
+- 普通助手经 `@originos/core/lib/integrations/pi-agent/hooks` 的 `SessionManager` 接入，每窗一个 Zustand 实例。选择序号只决定前台显示，每条流及其工具、任务、输入和工作台归属于独立会话。切换、新建和最小化保留在途执行。角色、技能与项目入口沿用单会话协议。
+- 桌面端核验主框架、实际窗口和入口。Web 端通过同源请求、窗口凭据和独立的 HttpOnly Cookie 绑定访问者。`@originos/core/lib/features/agent/server` 的 `assistantWindowService` 管理本进程内的预约与归属。旧入口不得接管受管会话。发送和停止须校验窗口、会话与目标轮次，禁止按项目批量中止。
+- 忙碌窗口在关闭前列出本窗活动执行，默认取消。确认后停止已确认的轮次，保留已生成的可见内容，按任务协议保存进度。保存和收尾全部成功才释放绑定和移除 Dock 项。退出应用时汇总确认一次。失败时保留窗口，允许重试未完成部分。Web 文档意外销毁只做尽力清理。
+- 服务端工具用 `AsyncLocalStorage` 隔离可信上下文，失效绑定拒绝执行。受管文件写入按目标校验版本。会话 JSON 与任务回执按会话串行更新，目录索引按路径排队且可重建。旧记录原样读取，无需迁移。窗口凭据与未读状态不写入历史。日志不得记录消息正文、提示词、工具输出或凭据。
 
 ### 2. RoleAgent 架构
 
@@ -1293,7 +1300,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-23（v2.6.10，明确提 PR 和合并前的用户确认要求）
+**最后更新：** 2026-12-24（v2.6.11，OS.26 普通助手窗口的会话归属、并发执行和关闭确认）
 
-**上次更新：** 2026-09-30（v2.6.6：AG.11 完成——`packages/service` 空壳删除、`packages/web/data` 运行数据副本移出 git、`.teamai/docs` 快照移出 git（`.gitignore` 增 `.teamai/`）、knip dead-code 基线入库（`knip.json` + story AG.11 基线报告，只记录不阻塞）；目录树与数据存储章节同步）
+**上次更新：** 2026-12-23（v2.6.10，明确提 PR 和合并前的用户确认要求）
+
+**历史更新：** 2026-09-30（v2.6.6：AG.11 完成——`packages/service` 空壳删除、`packages/web/data` 运行数据副本移出 git、`.teamai/docs` 快照移出 git（`.gitignore` 增 `.teamai/`）、knip dead-code 基线入库（`knip.json` + story AG.11 基线报告，只记录不阻塞）；目录树与数据存储章节同步）
 **下次审查：** Story AG.10 / AG.11 完成后

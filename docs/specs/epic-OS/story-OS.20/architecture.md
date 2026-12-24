@@ -97,8 +97,8 @@ type SessionSwitchState =
 ```
 
 每次选择递增 epoch。restore 完成时必须同时匹配最新 epoch、target Session 和
-当前 entry ownership 才能提交。切换前 abort 当前 stream，并取消旧订阅；新
-runtime binding 建立后再接受事件和开放输入。
+当前 entry ownership 才能提交。原单会话模式在切换前中止当前流并取消旧订阅，新绑定建立后再接受事件和开放输入。
+普通助手接入 [OS.26](../story-OS.26/architecture.md) 后，每个存活会话独立订阅，选择序号仅控制前台切换。
 
 ## 持久化与兼容
 

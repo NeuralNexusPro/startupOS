@@ -33,7 +33,7 @@
 - [ ] 增加或扩展 Session restore IPC，不复用“create 后清空消息”的语义。
 - [ ] `usePiAgent` 增加 `restoreSession()`。
 - [ ] restore 使用 epoch/AbortController，原子提交完整快照。
-- [ ] 切换前停止旧 stream、注销旧订阅，切换后按 Session ID 过滤事件。
+- [ ] 单会话模式切换前停止旧流、注销旧订阅，切换后按会话标识过滤事件。普通助手启用 [OS.26](../story-OS.26/implementation.md) 后按会话和轮次独立接收事件。
 
 ### 4. 统一窗体接线
 

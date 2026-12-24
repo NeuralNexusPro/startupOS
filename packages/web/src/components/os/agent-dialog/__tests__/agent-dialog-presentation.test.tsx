@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 
 import { getAgentContent } from '@originos/core/lib/integrations/electron/services/agent-session';
+import { launchEntry } from '@originos/core/lib/integrations/electron/services/misc';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -8,6 +9,7 @@ import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStor
 
 import { WorkspaceWindow } from '@/components/os/workspace';
 
+import { assistantHost, capturePresentation, historyItem, receipt } from './assistant-window-host';
 import AgentDialogContent from '../AgentDialogContent';
 
 import type { SessionPresentationActionInput } from '@originos/core/lib/features/agent/presentation';
@@ -22,6 +24,8 @@ const fallback = '你好，我是规划师 AI 助手，有什么可以帮你？'
 const readAgent = vi.mocked(getAgentContent);
 const openComponentWindow = vi.fn();
 const scrollTo = vi.fn();
+let host: ReturnType<typeof assistantHost>;
+let present: ReturnType<typeof capturePresentation>;
 const listeners = new Set<(event: ClientAgentEvent) => void>();
 
 type ContentResponse = Awaited<ReturnType<typeof getAgentContent>>;
@@ -51,7 +55,11 @@ function report(sessionId: string, view: SessionPresentationActionInput['view'] 
 }
 
 function emitReport(view?: SessionPresentationActionInput['view']): void {
-  act(() => listeners.forEach((listener) => listener({ type: 'tool_execution_end', ...report('draft', view) })));
+  act(() => {
+    const event = { type: 'tool_execution_end' as const, ...report('draft', view) };
+    present('draft', event);
+    listeners.forEach(listener => listener(event));
+  });
 }
 
 function seedWorkspace(): void {
@@ -78,7 +86,8 @@ const agent = {
 };
 
 // Match usePiAgent's rerender when initialization or restoration commits a session.
-vi.mock('@originos/core/lib/integrations/pi-agent/hooks', () => ({
+vi.mock('@originos/core/lib/integrations/pi-agent/hooks', async importOriginal => ({
+  ...await importOriginal<typeof import('@originos/core/lib/integrations/pi-agent/hooks')>(),
   usePiAgent(): typeof agent & {
     sessionId: string | null;
     isInitialized: boolean;
@@ -129,6 +138,16 @@ beforeEach(() => {
     Object.defineProperty(Element.prototype, 'scrollTo', { configurable: true, value: scrollTo });
   }
   agent.messages = [];
+  host = assistantHost([historyItem('draft', 0, '草稿'), historyItem('past', 1, '历史计划')]);
+  present = capturePresentation();
+  host.snapshots.set('past', { messages: [{ role: 'user', content: '上次提交的任务' }], toolExecutions: [report('past')] });
+  host.hooks.set('send', async request => {
+    if (request.op !== 'send') {
+      return;
+    }
+    await agent.sendMessageStream(request.content);
+    return host.result(request, receipt(request, 'accepted', false));
+  });
   readAgent.mockReset();
 });
 
@@ -287,7 +306,7 @@ it.each(['agent', 'assistant', 'role-agent'])('AC8 %s 只展示 Agent.md 指定�
 it('AC8 助手首条消息与流式回复保留已展示的欢迎语，恢复历史时不带入', async () => {
   readAgent.mockResolvedValue(configured('auto'));
   const props = { agentId, agentName: '规划师', agentType: 'assistant' };
-  const { rerender } = render(<AgentDialogContent {...props} />);
+  render(<AgentDialogContent {...props} />);
   expect(await screen.findByText(welcome)).toBeVisible();
   fireEvent.change(screen.getByRole('textbox'), { target: { value: '继续规划' } });
   fireEvent.click(button('发送消息'));
@@ -295,15 +314,17 @@ it('AC8 助手首条消息与流式回复保留已展示的欢迎语，恢复历
   expect(agent.sendMessageStream.mock.calls[0]?.[0]).toBe('继续规划');
 
   const user = { role: 'user', content: '继续规划' } as const;
-  agent.messages = [user];
-  rerender(<AgentDialogContent {...props} />);
+  const turn = host.requests('send')[0]!;
   expect(screen.getByText(welcome).compareDocumentPosition(screen.getByText(user.content)))
     .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   for (const isStreaming of [true, false]) {
-    agent.messages = [user, { role: 'assistant', content: '下一步', isStreaming }];
-    rerender(<AgentDialogContent {...props} />);
+    if (isStreaming) {
+      act(() => host.emit(turn, { type: 'text_delta', data: { delta: '下一步' } }));
+    } else {
+      act(() => host.finish(turn, '下一步'));
+    }
     expect(screen.getByText(welcome)).toBeVisible();
-    expect(screen.getByText('下一步')).toBeVisible();
+    expect(await screen.findByText('下一步')).toBeVisible();
   }
   await act(async () => { fireEvent.click(button('历史计划')); });
   expect(screen.getByText('上次提交的任务')).toBeVisible();
@@ -460,4 +481,13 @@ it('AC10、AC12 等待时收到模型后按工具地址预览，收起重开和�
   expect(useConversationWorkbenchStore.getState().sessions['draft']).toMatchObject({
     isOpen: true, activeViewId: 'model', views: [{ viewId: 'model', url }],
   });
+});
+
+it.each(['role-agent', 'skill', 'project'])('assistant-window T13 %s continues to launch a single session', async entryType => {
+  readAgent.mockResolvedValue(configured('off'));
+  await mount(entryType, '生成本周计划');
+  expect(launchEntry).toHaveBeenCalledOnce();
+  expect(launchEntry).toHaveBeenCalledWith(expect.objectContaining({ entryType, entryId: agentId }));
+  expect(host.calls).toHaveLength(0);
+  expect(agent.sendMessageStream).toHaveBeenCalledOnce();
 });
