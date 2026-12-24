@@ -23,6 +23,12 @@
 
 `readStandaloneBatchCandidate` 要求匹配批次标识、子项、行版本、当前尝试和文件引用。只返回核验后的定位与元数据。其他行提交不会让当前选择失效。宿主使用 `readStandaloneItemFile` 核验文件，并在消费回调内再次确认候选和权限后才交付内容。`reviewState` 仅标识有无候选，不代表审批结论。
 
+### 阶段统计和集合证据
+
+当排队、运行和待核对数量都为零，`readStandaloneBatchProgress` 的全量与增量响应附带 `stage`。其中 `roundId` 绑定冻结运行、清单和按原顺序排列的当前尝试、状态与结果摘要，`stopped` 表明批次已停止或有已取消项，`issues` 只列子项标识、序号及缺料、失败、取消三类状态。换页、重连或无关审批不改变本轮标识。当前轮仍有未决项时不提供阶段统计。
+
+仅当全部条目均已提交且未停止，`standaloneBatchCollection` 才能生成包含当前文件引用、大小及摘要的清单和证据文本。正式交接前通过 `checkStandaloneBatchCollection` 在运行锁外逐项核对授权、输入与文件，在写入或认领时对当前账本执行 `recheck`。查看统计不授予文件访问或交接权限。
+
 ### 工作台接入协议
 
 Web 宿主通过 `registerWebBatchProgress` 登记受信入口，桌面主进程调用 `StandaloneBatchProgressIpc.install`。登记关联主体、协作及版本、运行、父节点、观察节点、Agent 身份、页面标识、入口 SHA-256 与只读文件授权端口。关闭登记立即撤销未消费的票据。没有登记时工作台显示不可用，原任务详情仍可返回。

@@ -3,6 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 
 import { getDataRoot } from '../../../lib/paths';
+import {
+  summarizeStandaloneBatch, type StandaloneBatchProgressCounts, type StandaloneBatchStage,
+} from './standalone-batch-stage';
 import { digest, locatorSchema, type StandaloneItemLocator, type StandaloneItemOutput } from './standalone-item-schema';
 import { standaloneQueryStore, type StandaloneWorkerSessionAccess } from './standalone-worker-session';
 import type { StandaloneBatchItem, StandaloneItemIssue, StandaloneWorkItemState } from './standalone-work-item-plan';
@@ -73,12 +76,14 @@ export interface StandaloneBatchProgressItem {
   readonly artifacts: readonly StandaloneBatchArtifact[];
 }
 
-export type StandaloneBatchProgressCounts = Readonly<Record<'total' | 'canceled' | StandaloneBatchItem['status'], number>>;
+export type { StandaloneBatchProgressCounts, StandaloneBatchStage } from './standalone-batch-stage';
 
 export type StandaloneBatchProgress = BatchTarget & StandaloneBatchProgressCursor & {
   readonly pageId: string;
   /** Always the whole batch, even for an empty delta. */
   readonly counts: StandaloneBatchProgressCounts;
+  /** Absent while any row is pending, running or unresolved. A stage never grants delivery. */
+  readonly stage?: StandaloneBatchStage;
   readonly items: readonly StandaloneBatchProgressItem[];
 } & ({ readonly mode: 'full' } | { readonly mode: 'delta'; readonly baseRevision: number });
 
@@ -201,11 +206,9 @@ export async function readStandaloneBatchProgress(
     const { ledger, batch, target, pageId, batchKey } = view;
     const { cursor } = parsed;
     const { revision } = ledger;
-    const counts = {
-      total: batch.items.length, pending: 0, running: 0, submitted: 0, needs_input: 0, failed: 0, unknown: 0, canceled: 0,
-    };
-    for (const row of batch.items) counts[row.status]++;
-    const header = { status: 'available' as const, ...target, batchKey, pageId, revision, counts };
+    const summary = summarizeStandaloneBatch(ledger, target.workItemId);
+    if (!summary) return unavailable;
+    const header = { status: 'available' as const, ...target, batchKey, pageId, revision, ...summary };
     if (cursor?.batchKey === batchKey) {
       const delta = { ...header, mode: 'delta' as const, baseRevision: cursor.revision };
       if (cursor.revision === revision) return { ...delta, items: [] };

@@ -10,6 +10,8 @@ import {
   type StandaloneBatchProgressAccess, type StandaloneBatchProgressCursor, type StandaloneBatchWorkbench,
   type StandaloneRunLedger,
 } from '../index';
+import { checkStandaloneBatchCollection, standaloneBatchCollection } from '../standalone-batch-collection';
+import { advanceStandaloneBoardRun } from '../standalone-board';
 import { appendItemChanges, confirmItemSession, itemClaimOperation } from '../standalone-item-ledger';
 import { collect, definitionId, fixture, root, sha, userId } from './standalone-item-fixture';
 
@@ -18,8 +20,8 @@ const hostId = 'scheduler';
 const rows = (ledger: StandaloneRunLedger) => ledger.workItems[1]!.batch!.items;
 const cursorOf = ({ batchKey, revision }: StandaloneBatchProgress): StandaloneBatchProgressCursor => ({ batchKey, revision });
 
-async function setup() {
-  const f = await fixture();
+async function setup(count = 20) {
+  const f = await fixture(count);
   const { runId, workItems } = f.materialized;
   const run = { definitionId, runId };
   const target = { ...run, workItemId: workItems[1]!.id, observerWorkItemId: workItems[2]!.id };
@@ -40,6 +42,11 @@ async function setup() {
     ...run, workItemId: target.workItemId, expectedRunRevision: ledger.revision,
     expectedWorkItemRevision: ledger.workItems[1]!.revision, hostCapacity,
   });
+  const submit = async (reservation: Awaited<ReturnType<typeof claim>>, index: number) => {
+    const worker = await f.worker(reservation.claims[index]!);
+    const result = await worker.run({ ...reservation.ports, resolveIdentity: f.ports.resolveIdentity });
+    return store.submitStandaloneItemResult(worker.claim, result);
+  };
   function select(view: StandaloneBatchProgress, index: number, output = 0): StandaloneBatchCandidateQuery {
     const row = view.items[index]!;
     return {
@@ -47,7 +54,7 @@ async function setup() {
       itemId: row.itemId, attemptId: row.attemptId!, ref: row.artifactRefs[output]!,
     };
   }
-  return { ...f, run, target, registration, authorizeWorkbench, access, store, file, inspect, read, claim, select };
+  return { ...f, run, target, registration, authorizeWorkbench, access, store, file, inspect, read, claim, submit, select };
 }
 
 async function diskSnapshot() {
@@ -113,6 +120,7 @@ describe('ACB.10 授权工作台只读批次投影', () => {
       counts: { total: 20, pending: 20, running: 0, unknown: 0, needs_input: 0, failed: 0, submitted: 0, canceled: 0 },
     });
     expect(new Set(full.items.map(row => row.itemId)).size).toBe(20);
+    expect(full.stage).toBeUndefined();
     expect(full.items).toEqual(rows(f.materialized).map(({ itemId, ordinal, displayName }) => ({
       itemId, ordinal, displayName, status: 'pending', revision: 0, reviewState: 'not_ready', artifactRefs: [], artifacts: [],
     })));
@@ -253,6 +261,121 @@ describe('ACB.10 授权工作台只读批次投影', () => {
     }
     f.authorizeWorkbench.mockResolvedValue(null);
     expect(await readStandaloneBatchCandidate(f.access, current)).toEqual(unavailable);
+  });
+});
+
+describe('ACB.10 批次阶段汇总', () => {
+  it('ACB.10-C4 18 项产出、1 项缺料、1 项失败，多端并发重建同一轮，普通下游和正式汇总均未执行', async () => {
+    const f = await setup();
+    let ledger = f.materialized;
+    const open = await f.read();
+    const reason = 'PRIVATE ' + root + ' acb-' + 'a'.repeat(32);
+    for (let group = 0; group < 4; group++) {
+      const reservation = await f.claim(ledger, 4);
+      for (const index of reservation.claims.keys()) ledger = await f.submit(reservation, index);
+    }
+    const final = await f.claim(ledger, 4);
+    await f.submit(final, 0);
+    await f.submit(final, 1);
+    await f.store.recordStandaloneItemIssue(final.claims[2]!, { status: 'needs_input', reason, stopped: true });
+    const before = await f.read();
+    expect(before.stage).toBeUndefined();
+    expect(before.counts).toMatchObject({ running: 1, submitted: 18, needs_input: 1 });
+    ledger = await f.store.recordStandaloneItemIssue(final.claims[3]!, { status: 'failed', reason, stopped: true });
+    const { agentManager } = await import('../../../../lib/features/agent/server');
+    vi.mocked(agentManager.getOrCreateAgent).mockClear();
+    const claimDelivery = vi.spyOn(CollaborationExecutionStore.prototype, 'claimStandaloneWorkItem');
+    const execute = vi.fn(async () => { throw new Error('存在缺口'); });
+    f.authorize.mockClear();
+    const disk = await diskSnapshot();
+    const last = await f.read(cursorOf(before));
+    expect(last).toMatchObject({ mode: 'delta', items: [{ ordinal: 20, status: 'failed' }] });
+    const full = await f.read(cursorOf(open));
+    expect(full.mode).toBe('full');
+    expect(full.counts).toEqual({
+      total: 20, submitted: 18, needs_input: 1, failed: 1, pending: 0, running: 0, unknown: 0, canceled: 0,
+    });
+    expect(full.stage).toEqual({
+      roundId: expect.stringMatching(/^[a-f0-9]{64}$/), stopped: false,
+      issues: [{ ordinal: 19, itemId: full.items[18]!.itemId, status: 'needs_input' },
+        { ordinal: 20, itemId: full.items[19]!.itemId, status: 'failed' }],
+    });
+    expectPublic(full);
+    expect(last.stage).toEqual(full.stage);
+    const views = await Promise.all([f.read(), f.read(cursorOf(full)), f.read(cursorOf(open)), f.read()]);
+    expect(views[1]).toMatchObject({ mode: 'delta', items: [] });
+    for (const view of views) {
+      expect(view.stage).toEqual(full.stage);
+      expect(view.counts).toEqual(full.counts);
+    }
+    f.authorizeWorkbench.mockResolvedValueOnce({ ...f.registration, pageId: 'another-page' });
+    const other = await f.read();
+    expect(other.batchKey).not.toBe(full.batchKey);
+    expect(other.stage).toEqual(full.stage);
+    expect(standaloneBatchCollection(ledger, f.target.workItemId)).toBeUndefined();
+    expect(await advanceStandaloneBoardRun(f.store, f.run, root, {
+      worker: { execute }, resolveIdentity: f.ports.resolveIdentity!,
+    })).toEqual(ledger);
+    expect(ledger.workItems.map(item => item.status)).toEqual(['completed', 'running', 'pending']);
+    expect(claimDelivery).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(agentManager.getOrCreateAgent).not.toHaveBeenCalled();
+    expect(f.authorize).not.toHaveBeenCalled();
+    expect(await diskSnapshot()).toEqual(disk);
+  });
+
+  it('ACB.10-C3 新尝试期间撤下旧汇总，重连后只有新一轮，旧证据和旧引用均不可用', async () => {
+    const f = await setup(2);
+    const reservation = await f.claim(f.materialized, 2);
+    await f.submit(reservation, 0);
+    const original = await f.submit(reservation, 1);
+    const full = await f.read();
+    const { workItemId } = f.target;
+    const previous = standaloneBatchCollection(original, workItemId)!;
+    expect(full.stage).toEqual({ roundId: previous.manifest.roundId, stopped: false, issues: [] });
+    const access = {
+      dataRoot: root, workItemId, inspect: f.inspect, itemAccess: f.host,
+      batchHost: {
+        userId, toolName: f.host.toolName,
+        authorize: vi.fn(async () => null),
+      },
+    };
+    const finish = await replaceSecond(f);
+    const running = await f.read(cursorOf(full));
+    expect(running.mode).toBe('delta');
+    expect(running.stage).toBeUndefined();
+    expect(standaloneBatchCollection(await f.inspect(), workItemId)).toBeUndefined();
+    const current = await finish();
+    const connected = await f.read(cursorOf(full));
+    expect(connected).toEqual(await f.read());
+    expect(connected.counts).toEqual(full.counts);
+    expect(connected.stage?.roundId).not.toBe(full.stage?.roundId);
+    const next = standaloneBatchCollection(current, workItemId)!;
+    expect(connected.stage?.roundId).toBe(next.manifest.roundId);
+    expect(next.evidenceHash).not.toBe(previous.evidenceHash);
+    expect(next.manifest.items[0]).toEqual(previous.manifest.items[0]);
+    expect(next.manifest.items[1]!.attemptId).toBe(connected.items[1]!.attemptId);
+    expect(await readStandaloneBatchCandidate(f.access, f.select(full, 1))).toEqual(unavailable);
+    await expect(checkStandaloneBatchCollection(access, previous)).rejects.toThrow('集合');
+    expect(access.batchHost.authorize).not.toHaveBeenCalled();
+  });
+
+  it('ACB.10-C4 失联和停止未确认时不结束，确认取消后仅保留停止统计', async () => {
+    const f = await setup(1);
+    const { claims } = await f.claim(f.materialized, 1);
+    const claim = claims[0]!;
+    const lost = await f.store.recordStandaloneItemIssue(claim, { status: 'unknown', stopped: false, reason: '失联' });
+    expect((await f.read()).stage).toBeUndefined();
+    const stopped = await f.store.cancelStandaloneBatch({ ...f.run, operationId: 'stop', expectedRunRevision: lost.revision });
+    expect((await f.read()).stage).toBeUndefined();
+    expect(standaloneBatchCollection(stopped, f.target.workItemId)).toBeUndefined();
+    const recovery = f.restart({ standaloneItemHost: f.host, inspectStandaloneItemRecovery: async ({ ownerId, attempt }) =>
+      ({ ownerId, attempt, state: 'exited', proofDigest: sha('已确认退出') }) });
+    await recovery.reconcileStandaloneItem({ claim, expectedItemRevision: rows(stopped)[0]!.revision, operationId: 'exit' });
+    expect(await f.read()).toMatchObject({
+      counts: { canceled: 1 }, stage: { stopped: true, issues: [{ status: 'canceled', ordinal: 1, itemId: claim.itemId }] },
+    });
+    expect(standaloneBatchCollection(await f.inspect(), f.target.workItemId)).toBeUndefined();
   });
 });
 
