@@ -20,7 +20,10 @@ import type { StandaloneRunLedger } from '../standalone-work-item-plan';
 
 const runtime = vi.hoisted(() => ({ launch: vi.fn(), getAgent: vi.fn(), getStats: vi.fn() }));
 vi.mock('../../../../lib/features/services/launcher', () => ({ launch: runtime.launch }));
-vi.mock('../../../../lib/features/agent/server', () => ({ agentManager: runtime }));
+vi.mock('../../../../lib/features/agent/server', () => ({
+  agentSessionService: { beginWorkerHistory: async () => ({ observe: () => undefined, flush: async () => undefined }) },
+  agentManager: runtime,
+}));
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -87,7 +90,7 @@ describe('standalone Worker session reservations', () => {
       await finish.promise;
       messages.push({ role: 'assistant', content: '尺寸正确' });
     });
-    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), prompt });
+    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), subscribe: () => () => undefined, prompt });
     const result = run('first');
     await Promise.race([started.promise, result]);
     try {

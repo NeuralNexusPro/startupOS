@@ -80,6 +80,11 @@ export {
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
 export { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
+export {
+  isStandaloneWorkerSessionQuery, readStandaloneWorkerSession,
+  type StandaloneExecutionSession, type StandaloneWorkerSessionAccess, type StandaloneWorkerSessionQuery,
+  type StandaloneWorkerSessionResult, type StandaloneWorkerSessionEvent,
+} from './standalone-worker-session';
 export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 export {
   assertCollaborationArtifactIdentifier,

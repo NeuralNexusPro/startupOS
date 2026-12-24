@@ -11,7 +11,10 @@ const runtime = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../../lib/features/services/launcher', () => ({ launch: runtime.launch }));
-vi.mock('../../../../lib/features/agent/server', () => ({ agentManager: { getAgent: runtime.getAgent } }));
+vi.mock('../../../../lib/features/agent/server', () => ({
+  agentSessionService: { beginWorkerHistory: async () => ({ observe: () => undefined, flush: async () => undefined }) },
+  agentManager: { getAgent: runtime.getAgent },
+}));
 
 import { buildStandaloneWorkerPrompt, originOSStandaloneWorker, standaloneWorkerSessionId } from '../standalone-agent-worker';
 
@@ -41,7 +44,7 @@ describe('standalone Agent Worker adapter', () => {
       messages.push({ role: 'user', content }, { role: 'assistant', content: '提纲：清晨的薄雾。' });
     });
     runtime.launch.mockResolvedValue({ success: true, sessionId });
-    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), prompt });
+    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), subscribe: () => () => undefined, prompt });
 
     const first = await originOSStandaloneWorker.execute(request);
     expect(first).toEqual({ sessionId, evidenceText: '提纲：清晨的薄雾。' });

@@ -38,3 +38,19 @@ pnpm --filter @originos/web test src/components/os/task-board src/components/os/
 提案提交 `35622050` 在 Node.js 24.22.2、pnpm 9.15.9 下执行上方 Core 命令，9 个文件、60 项通过。新增 `standalone-worker-attempt.test.ts` 的 14 项测试验证 C1、C3–C5 的账本部分，包含提示发送前的确认时序、失败尝试保留、重复与迟到确认、旧回执及篡改检测。功能分支对应提交为 `5ec49a2b`。
 
 本轮使用隔离目录和模拟启动器。用户可见消息、真实历史读取、Web 与桌面查询、模型预览和切换竞态留给后续工作包。
+
+### 2026-12-24 · ACB6-T1 工作包 1.2
+
+提案提交 `3ac9cf48` 合入 `c4b812b7`，跨包类型修复为 `8bc23f05`。两次执行本页 Core 命令均为 10 个文件、65 项通过。新增的五项测试位于 `standalone-worker-session.test.ts`。使用临时数据根、真实启动器和会话存储，替换模型实例。
+
+- C1 在最后回复前读到两条事件，游标续读不重复，启动和提示各一次。读取前后隔离目录内的文件内容相同。
+- C3、C4 复核角色助手失败后重试、旧回执和会话清理。旧尝试可以单独回看。缺少可核验的历史时不回填记录。
+- C5 在 Core 拒绝错配的运行、尝试、子项和会话，剔除非法工具展示，保留合法消息。额外校验进度去重、200 条上限和裁剪后的游标。
+
+功能分支提交 `931ca9a6` 首次联编时，Web 和桌面端报告两处 TS7030。补齐无公开事件时的返回值后，`1542eefe` 上合并回归 Core 173 项、Web 297 项通过。桌面类型检查通过，Core 9 条、Web 2 条原有诊断与基线逐条一致。以下扩展回归 10 个文件、120 项通过，部分用例与主回归重叠。
+
+```bash
+pnpm --filter @originos/core exec vitest run src/lib/features/agent/__tests__/session- src/lib/features/agent/__tests__/assistant-window-storage src/lib/features/agent/server/__tests__/assistant-window-runtime src/lib/features/services/launcher/__tests__/agent-launcher src/lib/integrations/pi-agent/__tests__/session-restore src/modules/collaboration-runtime/facade/__tests__/standalone-worker-session
+```
+
+Web 来源、桌面发送者和界面切换仍需后续工作包验证。尚未使用真实模型和显卡验证预览。

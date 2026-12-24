@@ -14,6 +14,10 @@ import { getDataRoot } from '../../paths';
 import { jsonStore } from '../../storage/json-store';
 import { readUserConfigWithProductDefaults, userLLMConfigToRuntimeLLMConfig } from '../user-config';
 import { createPresentationToolReceipt } from './presentation';
+import {
+  assertWorkerOwner, createWorkerHistoryRecorder, projectWorkerHistory, validWorkerOwner,
+  type WorkerHistory, type WorkerHistoryOwner,
+} from './worker-history';
 
 import type {
   AgentSession,
@@ -66,7 +70,7 @@ interface SessionIndexFile {
 
 // 同 ID 在同一毫秒删除又重建时，createdAt 和 updatedAt 都可能相同。
 // 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
-type StoredSession = AgentSession & { storageGeneration?: string };
+type StoredSession = AgentSession & { storageGeneration?: string; workerHistory?: WorkerHistory };
 
 function sameSnapshot(current: StoredSession, previous: StoredSession): boolean {
   return current.sessionId === previous.sessionId
@@ -398,6 +402,36 @@ export class AgentSessionService {
     const sessionData = await this.store.read<AgentSession>(sessionPath);
     const session = sessionData?.data ?? null;
     return session && !options?.skipLlmConfigBackfill ? withRuntimeModel(session) : session;
+  }
+
+  private async workerSession(owner: WorkerHistoryOwner): Promise<StoredSession> {
+    if (!validWorkerOwner(owner)) sessionError('INVALID_REQUEST');
+    const root = await fs.realpath(getDataRoot());
+    const file = path.join(root, this.getSessionPath(owner.sessionId, owner.agentId));
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== file) sessionError('INVALID_REQUEST');
+    const session = await this.getSession(owner.sessionId, owner.agentId, { skipLlmConfigBackfill: true });
+    if (!session) sessionError('NOT_FOUND');
+    assertWorkerOwner(session, owner);
+    return session;
+  }
+
+  /** Only the executing Worker opens a recorder. Snapshot saves fence deletion/recreation via sameSnapshot. */
+  async beginWorkerHistory(owner: WorkerHistoryOwner) {
+    const session = await this.workerSession(owner);
+    if (session.workerHistory) sessionError('REQUEST_CONFLICT');
+    const save = async (history: WorkerHistory): Promise<void> => {
+      session.workerHistory = history;
+      await this.saveSession(session);
+    };
+    await save({ sessionId: owner.sessionId, events: [], truncated: false });
+    return createWorkerHistoryRecorder(owner, save);
+  }
+
+  /** No history enumeration, runtime lookup, hydration, model backfill or index repair. */
+  async readWorkerHistory(owner: WorkerHistoryOwner, legacy: boolean): Promise<WorkerHistory | null> {
+    const session = await this.workerSession(owner);
+    return projectWorkerHistory(owner, session.workerHistory, legacy ? session.messages : undefined);
   }
 
   /**

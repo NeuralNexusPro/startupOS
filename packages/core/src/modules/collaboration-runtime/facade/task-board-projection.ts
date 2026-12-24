@@ -3,9 +3,8 @@ import path from "node:path";
 
 import { getDataRoot } from "../../../lib/paths";
 import { getPublishedAgentCollaboration } from '../../../lib/features/agent-collaboration';
-import { SolutionExecutionContractStore } from '../../../lib/features/solution';
 import { resolveCollaborationRunLedgerPath } from './contract-execution-ledger';
-import { CollaborationExecutionStore } from './contract-execution';
+import { currentExecutionSession, standaloneQueryStore, type StandaloneExecutionSession } from './standalone-worker-session';
 
 import { Blackboard } from "../session/blackboard";
 import type { BlackboardArtifact, CollaborationSession, RuntimeEvent, TaskItem } from "../session/types";
@@ -47,6 +46,7 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
   agentName?: string;
   source: "supervisor" | "contract" | "standalone";
   runId?: string;
+  executionSession?: StandaloneExecutionSession;
   standalone?: {
     definitionId: string;
     requestId?: string;
@@ -156,11 +156,7 @@ interface ProjectMetadata {
 async function standaloneGroup(
   dataRoot: string, definitionId: string, runId: string, detail: boolean, projectName?: string,
 ): Promise<StandaloneTaskBoardRun> {
-  const contracts = new SolutionExecutionContractStore(dataRoot);
-  const store = new CollaborationExecutionStore({
-    load: (input) => contracts.load(input),
-    verifyIntegrity: async (contract) => contracts.verifyIntegrity(contract),
-  }, dataRoot);
+  const store = standaloneQueryStore(dataRoot);
   const { binding, ledger: run } = await store.inspectStandaloneRunWithBinding(definitionId, runId);
   const request = binding.boardRequest;
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
@@ -168,6 +164,7 @@ async function standaloneGroup(
   const name = projectName ?? definition.name;
   const completedIds = new Set(run.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
   const tasks: StandaloneTaskBoardRun['tasks'] = await Promise.all(run.workItems.map(async (item) => {
+    const executionSession = detail ? await currentExecutionSession(run, item, dataRoot) : undefined;
     const delivery = definition.deliveries.find((entry) => entry.id === item.deliveryId);
     const upstream = item.dependsOn.map((id) => {
       const source = run.workItems.find((entry) => entry.id === id);
@@ -191,6 +188,7 @@ async function standaloneGroup(
       ...(item.approvalReceipt?.decidedAt ? { completedAt: item.approvalReceipt.decidedAt } : {}),
       projectName: name, sessionId: runId, sessionGoal: definition.goal,
       agentName: item.assignedAgentId, source: 'standalone' as const, runId,
+      ...(executionSession ? { executionSession } : {}),
       standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
         ...(request ? { requestId: request.requestId } : {}),
         ...(item.leaseExpiresAt ? { leaseExpiresAt: item.leaseExpiresAt } : {}),

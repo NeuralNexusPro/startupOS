@@ -87,7 +87,7 @@ export const originOSStandaloneWorker: StandaloneWorkerPort = {
     await fs.mkdir(request.artifactRoot, { recursive: true });
     const sessionId = standaloneWorkerSessionId(request);
     const { launch } = await import('../../../lib/features/services/launcher');
-    const { agentManager } = await import('../../../lib/features/agent/server');
+    const { agentManager, agentSessionService } = await import('../../../lib/features/agent/server');
     const launched = await launch({
       entryId: request.identity.entryId,
       entryType: request.identity.entryType,
@@ -113,8 +113,18 @@ export const originOSStandaloneWorker: StandaloneWorkerPort = {
       throw new Error('Worker 上一轮执行尚无可恢复结果，请检查会话后重试');
     }
     const before = prior.length;
-    await agent.prompt(prompt);
-    const messages = (await agent.getSessionState()).messages.slice(before);
+    const recorder = await agentSessionService.beginWorkerHistory({
+      sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: 'default',
+    });
+    const unsubscribe = agent.subscribe(recorder.observe);
+    let messages: typeof prior = [];
+    try {
+      await agent.prompt(prompt);
+      messages = (await agent.getSessionState()).messages.slice(before);
+    } finally {
+      unsubscribe();
+      await recorder.flush(messages);
+    }
     const evidenceText = [...messages].reverse()
       .filter((message) => message && typeof message === 'object' && 'role' in message && message.role === 'assistant')
       .map(messageText).find((text) => text.trim())?.trim() ?? '';
