@@ -8,11 +8,14 @@
 import { formatCommunicationSource, type CognitiveProvider, type TurnCognitiveData } from '../../../lib/shared/cognitive';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import type { RecallEntry } from '../recall/history-store';
 import { MemoryCore } from '../core/memory-core';
-import { MemoryConsolidator, type ConsolidationResult, type MemoryConsolidatorDeps } from '../core/consolidator';
+import {
+  MemoryConsolidator, RECENT_TURN_LIMIT, turnEvidence,
+  type ConsolidationResult, type MemoryConsolidatorDeps, type PreparedConsolidation,
+} from '../core/consolidator';
 import { CognitionCandidateRouter, MentalModelStore, ObservationEngine } from '../bank';
-import type { CognitionCandidateConsumers, ObservationContext } from '../bank';
+import type { BankInput, CognitionCandidateConsumers, ObservationContext } from '../bank';
 
 export interface MemoryQueryResult {
   recent_history: string[];
@@ -25,10 +28,15 @@ export interface MemoryQueryResult {
 import type { KnowledgeCandidateBatch } from '../../../lib/shared/cognitive/cognition-types';
 export type { KnowledgeCandidateBatch } from '../../../lib/shared/cognitive/cognition-types';
 
-interface PersistedKnowledgeCandidate {
+interface PersistedKnowledgeCandidate extends KnowledgeCandidateBatch {
   savedAt: number;
-  entities: Array<{ name: string; type: string; attributes: Record<string, unknown> }>;
-  facts: string[];
+  observedAt?: number;
+}
+
+interface PendingConsolidation {
+  through: RecallEntry;
+  batch: PreparedConsolidation;
+  knowledgeSent: boolean;
 }
 
 export interface MemoryCognitionRouting {
@@ -47,6 +55,10 @@ export class MemoryProvider implements CognitiveProvider {
   private knowledgeCandidatesPath: string;
   private knowledgeConsumer?: { ingestCandidates(candidates: KnowledgeCandidateBatch[]): Promise<void> };
   private mentalModels = new MentalModelStore();
+  private readonly pending: RecallEntry[] = [];
+  private readonly recorded = new Set<string>();
+  private endQueue: Promise<void> = Promise.resolve();
+  private retry?: PendingConsolidation;
 
   /**
    * 构造 MemoryProvider。
@@ -103,7 +115,11 @@ export class MemoryProvider implements CognitiveProvider {
   }
 
   async sync_turn(data: TurnCognitiveData): Promise<void> {
-    this.core.recall.recordTurn({
+    const identity = JSON.stringify([
+      data.source?.sessionId || this.sessionId, data.source?.messageId || data.timestamp, data.turnNumber,
+    ]);
+    if (this.recorded.has(identity)) return;
+    const entry = this.core.recall.recordTurn({
       turnNumber: data.turnNumber,
       userMessage: data.userMessage,
       assistantMessage: data.assistantMessage,
@@ -111,6 +127,8 @@ export class MemoryProvider implements CognitiveProvider {
       timestamp: data.timestamp,
       source: data.source,
     });
+    this.recorded.add(identity);
+    this.pending.push(entry);
   }
 
   async system_prompt_block(): Promise<string> {
@@ -127,56 +145,87 @@ export class MemoryProvider implements CognitiveProvider {
     return sections.join('\n\n');
   }
 
-  async on_session_end(_messages: unknown[]): Promise<ConsolidationResult | null> {
-    const result = await this.consolidator.consolidate();
-    const hasMaterializedOutput =
-      result.consolidated
-      || result.knowledgeCandidates.length > 0
-      || result.stableMemory.length > 0
-      || result.patterns.length > 0;
-    this.lastConsolidation = hasMaterializedOutput ? result : null;
-    if (this.lastConsolidation && this.lastConsolidation.knowledgeCandidates.length > 0) {
-      this.persistKnowledgeCandidates(this.lastConsolidation.knowledgeCandidates);
-      await this.knowledgeConsumer?.ingestCandidates(this.lastConsolidation.knowledgeCandidates);
-    }
-    this.retainStableUserMemory(result.stableMemoryEvidence);
-    this.refreshMentalModels();
-    if (this.cognitionRouting && this.core.ownerCognition) {
-      await new CognitionCandidateRouter(this.cognitionRouting.consumers)
-        .route(this.core.ownerCognition.list(), this.cognitionRouting.context);
-    }
-    return this.lastConsolidation;
+  on_session_end(_messages: unknown[], options?: { incremental?: boolean }): Promise<ConsolidationResult | null> {
+    const through = this.pending.at(-1);
+    const incremental = options?.incremental === true;
+    if (incremental && !through) return Promise.resolve(null);
+
+    // Capture the boundary before queuing. Only a successful batch acknowledges its own prefix.
+    const work = this.endQueue.then(async () => {
+      if (incremental && through) return this.flushThrough(through);
+      const result = await this.consolidator.consolidate();
+      await this.commit(result);
+      if (through) this.pending.splice(0, this.pending.indexOf(through) + 1);
+      this.retry = undefined;
+      return this.lastConsolidation;
+    });
+    this.endQueue = work.then(() => undefined, () => undefined);
+    return work;
   }
 
-  private refreshMentalModels(): void {
-    if (this.core.userCognition) this.mentalModels.refreshUserProfile(this.core.userCognition);
-    if (this.core.ownerCognition) this.mentalModels.refreshWorldModel(this.core.ownerCognition);
+  private async flushThrough(through: RecallEntry): Promise<ConsolidationResult | null> {
+    const end = this.pending.indexOf(through);
+    if (end < 0) return null;
+    if (!this.retry) {
+      const turns = this.pending.slice(0, end + 1);
+      const context = this.core.recall.recentBefore(turns[0]!, RECENT_TURN_LIMIT - turns.length);
+      const batch = await this.consolidator.prepare({ turns, context });
+      this.retry = { through, batch, knowledgeSent: false };
+    }
+    const current = this.retry;
+    await this.commit(current.batch.result, current);
+    this.pending.splice(0, this.pending.indexOf(current.through) + 1);
+    this.retry = undefined;
+    return current.through === through ? this.lastConsolidation : this.flushThrough(through);
   }
 
-  private retainStableUserMemory(memories: ConsolidationResult['stableMemoryEvidence']): void {
-    const bank = this.core.userCognition;
-    const context = this.cognitionRouting?.context;
-    if (!bank || !context) return;
-    const observations = new ObservationEngine();
-    for (const memory of memories) {
-      const content = memory.content;
-      const sourceId = memory.source?.sessionId ?? this.sessionId;
-      const observedAt = memory.source?.observedAt ?? new Date(memory.timestamp).toISOString();
-      observations.fold(bank, {
-        kind: 'observation',
-        content,
-        confidence: 0.9,
-        tags: ['user-profile', 'explicit-preference'],
-        evidence: {
-          id: createHash('sha256').update(`${sourceId}\0${memory.source?.messageId ?? memory.turnNumber}\0user-preference\0${content}`).digest('hex'),
-          source: 'user_confirmation',
-          sourceId,
-          excerpt: content,
-          observedAt,
-          communicationSource: memory.source,
-        },
-      }, context.policy);
+  private async commit(result: ConsolidationResult, increment?: PendingConsolidation): Promise<void> {
+    if (result.knowledgeCandidates.length > 0 && !increment?.knowledgeSent) {
+      this.persistKnowledgeCandidates(result.knowledgeCandidates, increment?.batch.candidateTimes);
+      await this.knowledgeConsumer?.ingestCandidates(result.knowledgeCandidates);
+      if (increment) increment.knowledgeSent = true;
     }
+
+    const userBank = this.core.userCognition;
+    const ownerBank = this.core.ownerCognition;
+    const policy = this.cognitionRouting?.context.policy;
+    const preferences = policy ? this.preferenceInputs(result.stableMemoryEvidence) : [];
+    const observations = [...(increment?.batch.user ?? []), ...preferences];
+    if (userBank && observations.length > 0) {
+      const engine = new ObservationEngine();
+      userBank.retainMany(observations, {
+        promote: (record, input) => !!policy && input.evidence.source === 'user_confirmation'
+          && engine.shouldPromote(record, policy),
+        onCommit: (records) => this.mentalModels.refreshUserProfile(userBank, records),
+      });
+    } else if (userBank && !increment) {
+      this.mentalModels.refreshUserProfile(userBank);
+    }
+    if (ownerBank && (!increment || increment.batch.owner.length)) {
+      const records = increment
+        ? ownerBank.retainMany(increment.batch.owner, {
+            onCommit: (all) => this.mentalModels.refreshWorldModel(ownerBank, all),
+          })
+        : ownerBank.list();
+      if (!increment) this.mentalModels.refreshWorldModel(ownerBank, records);
+      if (this.cognitionRouting) {
+        await new CognitionCandidateRouter(this.cognitionRouting.consumers)
+          .route([...new Set(records)], this.cognitionRouting.context);
+      }
+    }
+    const materialized = result.consolidated || result.knowledgeCandidates.length > 0
+      || result.stableMemory.length > 0 || result.patterns.length > 0;
+    this.lastConsolidation = materialized ? result : null;
+  }
+
+  private preferenceInputs(memories: ConsolidationResult['stableMemoryEvidence']): BankInput[] {
+    return memories.map((memory) => ({
+      kind: 'observation',
+      content: memory.content,
+      confidence: 0.9,
+      tags: ['user-profile', 'explicit-preference'],
+      ...turnEvidence(memory, this.sessionId, `user-preference\0${memory.content}`, 'user_confirmation', memory.content),
+    }));
   }
 
   getLastConsolidation(): ConsolidationResult | null {
@@ -216,25 +265,28 @@ export class MemoryProvider implements CognitiveProvider {
     };
   }
 
-  private persistKnowledgeCandidates(
-    candidates: Array<{
-      entities: Array<{ name: string; type: string; attributes: Record<string, unknown> }>;
-      facts: string[];
-    }>,
-  ): void {
-    const persisted: PersistedKnowledgeCandidate[] = candidates.map((candidate) => ({
-      savedAt: Date.now(),
-      entities: candidate.entities,
-      facts: candidate.facts,
+  private persistKnowledgeCandidates(candidates: KnowledgeCandidateBatch[], times?: number[]): void {
+    let persisted: PersistedKnowledgeCandidate[] = candidates.map((candidate, index) => ({
+      ...candidate, savedAt: Date.now(), observedAt: times?.[index],
     }));
+    if (times) {
+      // A late batch must not evict newer candidates from the bounded cache.
+      const key = (item: KnowledgeCandidateBatch) => JSON.stringify([item.entities, item.facts]);
+      const time = (item: PersistedKnowledgeCandidate) => item.observedAt ?? item.savedAt;
+      const merged = [...this.readPersistedKnowledgeCandidates(), ...persisted].sort((a, b) => time(a) - time(b));
+      const unique = new Map<string, PersistedKnowledgeCandidate>();
+      for (const item of merged) {
+        const id = key(item);
+        unique.delete(id);
+        unique.set(id, item);
+      }
+      persisted = [...unique.values()].slice(-RECENT_TURN_LIMIT);
+    }
     fs.mkdirSync(path.dirname(this.knowledgeCandidatesPath), { recursive: true });
     fs.writeFileSync(this.knowledgeCandidatesPath, JSON.stringify(persisted, null, 2), 'utf-8');
   }
 
-  private readPersistedKnowledgeCandidates(): Array<{
-    entities: Array<{ name: string; type: string; attributes: Record<string, unknown> }>;
-    facts: string[];
-  }> {
+  private readPersistedKnowledgeCandidates(): PersistedKnowledgeCandidate[] {
     if (!fs.existsSync(this.knowledgeCandidatesPath)) {
       return [];
     }
@@ -242,10 +294,7 @@ export class MemoryProvider implements CognitiveProvider {
     try {
       const raw = fs.readFileSync(this.knowledgeCandidatesPath, 'utf-8');
       const parsed = JSON.parse(raw) as PersistedKnowledgeCandidate[];
-      return parsed.map((item) => ({
-        entities: item.entities,
-        facts: item.facts,
-      }));
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }

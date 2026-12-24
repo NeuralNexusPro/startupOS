@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { cosineSimilarity, embeddingEngine } from '../archival/embedding';
 import type {
   CognitionBankData,
@@ -63,11 +63,29 @@ function redactSensitiveContent(content: string): string {
 }
 
 function recordKey(kind: RetainInput['kind'], content: string): string {
-  return createHash('sha256').update(`${kind}\0${normalizeContent(content)}`).digest('hex');
+  return `${kind}\0${normalizeContent(content)}`;
 }
 
 function clampConfidence(value: number): number {
   return Math.max(0, Math.min(1, value));
+}
+
+/** Compatibility keys are used for matching only and never persisted. */
+export interface BankInput extends RetainInput {
+  legacyEvidenceId?: string;
+}
+
+interface RetainOptions {
+  promote?: (record: CognitionRecord, input: BankInput) => boolean;
+  onCommit?: (records: CognitionRecord[]) => void;
+}
+
+function prepareInput(input: BankInput): BankInput {
+  const content = redactSensitiveContent(input.content).trim();
+  if (!content) throw new Error('Cognition content must not be empty');
+  const evidence = { ...input.evidence, excerpt: redactSensitiveContent(input.evidence.excerpt) };
+  if (evidence.excerpt.length > 4096) throw new Error('Evidence excerpt exceeds 4096 characters');
+  return { ...input, content, evidence };
 }
 
 export class CognitionBank {
@@ -76,6 +94,7 @@ export class CognitionBank {
   readonly scope: CognitionBankLocation['scope'];
   readonly ownerId: string;
   private readonly location: CognitionBankLocation;
+  private versionPending = false;
 
   constructor(location: CognitionBankLocation) {
     this.location = location;
@@ -129,52 +148,80 @@ export class CognitionBank {
   }
 
   retain(input: RetainInput): CognitionRecord {
-    const content = redactSensitiveContent(input.content).trim();
-    if (!content) throw new Error('Cognition content must not be empty');
-    const evidence = {
-      ...input.evidence,
-      excerpt: redactSensitiveContent(input.evidence.excerpt),
-    };
-    if (evidence.excerpt.length > 4096) throw new Error('Evidence excerpt exceeds 4096 characters');
+    return this.retainMany([input])[0]!;
+  }
 
+  /** One synchronous read/modify/replace. Results follow input order, including duplicates. */
+  retainMany(inputs: readonly BankInput[], options: RetainOptions = {}): CognitionRecord[] {
+    if (inputs.length === 0) return [];
+    const prepared = inputs.map(prepareInput);
     const file = this.read();
-    const key = recordKey(input.kind, content);
-    const existing = file.data.records.find(
-      (record) => recordKey(record.kind, record.content) === key && record.status !== 'retracted',
-    );
-    const now = new Date().toISOString();
-
-    if (existing) {
-      if (!existing.evidence.some((existingEvidence) => existingEvidence.id === evidence.id)) {
-        existing.evidence.push(evidence);
-      }
-      existing.proofCount = existing.evidence.length;
-      existing.confidence = clampConfidence(Math.max(existing.confidence, input.confidence ?? 0.5));
-      existing.tags = [...new Set([...existing.tags, ...(input.tags ?? [])])];
-      existing.updatedAt = now;
-      this.write(file);
-      return existing;
+    const records = file.data.records;
+    const active = new Map<string, CognitionRecord>();
+    for (const record of records) {
+      if (record.status === 'retracted') continue;
+      const key = recordKey(record.kind, record.content);
+      if (!active.has(key)) active.set(key, record);
     }
 
-    const record: CognitionRecord = {
-      id: randomUUID(),
-      scope: this.location.scope,
-      ownerId: this.location.ownerId,
-      kind: input.kind,
-      content,
-      confidence: clampConfidence(input.confidence ?? 0.5),
-      status: input.status ?? 'candidate',
-      evidence: [evidence],
-      proofCount: 1,
-      tags: [...new Set(input.tags ?? [])],
-      validFrom: input.validFrom,
-      validTo: input.validTo,
-      createdAt: now,
-      updatedAt: now,
-    };
-    file.data.records.push(record);
-    this.write(file);
-    return record;
+    let changed = false;
+    const retained = prepared.map((input) => {
+      const { content, evidence } = input;
+      const key = recordKey(input.kind, content);
+      let record = active.get(key);
+      const now = new Date().toISOString();
+      if (!record) {
+        record = {
+          id: randomUUID(),
+          scope: this.scope,
+          ownerId: this.ownerId,
+          kind: input.kind,
+          content,
+          confidence: clampConfidence(input.confidence ?? 0.5),
+          status: input.status ?? 'candidate',
+          evidence: [evidence],
+          proofCount: 1,
+          tags: [...new Set(input.tags ?? [])],
+          validFrom: input.validFrom,
+          validTo: input.validTo,
+          createdAt: now,
+          updatedAt: now,
+        };
+        records.push(record);
+        if (record.status !== 'retracted') active.set(key, record);
+        changed = true;
+      } else {
+        const duplicate = record.evidence.some((prior) =>
+          prior.id === evidence.id ||
+          (prior.id === input.legacyEvidenceId && prior.observedAt === evidence.observedAt)
+        );
+        if (!duplicate) record.evidence.push(evidence);
+        const confidence = clampConfidence(Math.max(record.confidence, input.confidence ?? 0.5));
+        const tags = [...new Set([...record.tags, ...(input.tags ?? [])])];
+        if (!duplicate || record.proofCount !== record.evidence.length ||
+          record.confidence !== confidence || record.tags.length !== tags.length) {
+          record.confidence = confidence;
+          record.proofCount = record.evidence.length;
+          record.tags = tags;
+          record.updatedAt = now;
+          changed = true;
+        }
+      }
+      if (record.status === 'candidate' && options.promote?.(record, input)) {
+        record.status = 'active';
+        record.updatedAt = now;
+        changed = true;
+      }
+      return record;
+    });
+    if (changed) {
+      this.write(file);
+    } else if (this.versionPending) {
+      // The previous replacement succeeded but its version failed. Retry from the latest file.
+      this.writeVersion(file, `${JSON.stringify(file, null, 2)}\n`);
+    }
+    options.onCommit?.(records);
+    return retained;
   }
 
   private read(): CognitionDataFile<CognitionBankData> {
@@ -203,9 +250,11 @@ export class CognitionBank {
     fs.mkdirSync(this.directory, { recursive: true });
     file.updatedAt = new Date().toISOString();
     const temporaryPath = `${this.filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(temporaryPath, `${JSON.stringify(file, null, 2)}\n`, 'utf8');
+    const serialized = `${JSON.stringify(file, null, 2)}\n`;
+    fs.writeFileSync(temporaryPath, serialized, 'utf8');
     fs.renameSync(temporaryPath, this.filePath);
-    this.writeVersion(file);
+    this.versionPending = true;
+    this.writeVersion(file, serialized);
   }
 
   private filterRecords(options: CognitionRecallOptions): CognitionRecord[] {
@@ -239,11 +288,12 @@ export class CognitionBank {
     return path.join(this.directory, 'versions');
   }
 
-  private writeVersion(file: CognitionDataFile<CognitionBankData>): void {
+  private writeVersion(file: CognitionDataFile<CognitionBankData>, serialized: string): void {
     const directory = this.versionsDirectory();
     fs.mkdirSync(directory, { recursive: true });
     const versionPath = path.join(directory, `records.${file.updatedAt.replace(/[:.]/g, '-')}.${randomUUID()}.json`);
-    fs.writeFileSync(versionPath, `${JSON.stringify(file, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(versionPath, serialized, 'utf8');
+    this.versionPending = false;
     const versions = fs.readdirSync(directory).filter((name) => name.endsWith('.json')).sort().reverse();
     for (const stale of versions.slice(MAX_VERSIONS)) fs.unlinkSync(path.join(directory, stale));
   }

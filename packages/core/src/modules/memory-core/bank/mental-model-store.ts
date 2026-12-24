@@ -15,12 +15,12 @@ export function readGlobalUserProfileSnapshot(dataRoot: string, userId = 'defaul
 export class MentalModelStore {
   constructor(private readonly characterBudget = DEFAULT_CHARACTER_BUDGET) {}
 
-  refreshUserProfile(bank: CognitionBank): CognitionDataFile<MentalModelSnapshotData> {
-    return this.refresh(bank, 'user-profile');
+  refreshUserProfile(bank: CognitionBank, records?: CognitionRecord[]): CognitionDataFile<MentalModelSnapshotData> {
+    return this.refresh(bank, 'user-profile', records);
   }
 
-  refreshWorldModel(bank: CognitionBank): CognitionDataFile<MentalModelSnapshotData> {
-    return this.refresh(bank, 'world-model');
+  refreshWorldModel(bank: CognitionBank, records?: CognitionRecord[]): CognitionDataFile<MentalModelSnapshotData> {
+    return this.refresh(bank, 'world-model', records);
   }
 
   read(bank: CognitionBank, model: MentalModelSnapshotData['model']): CognitionDataFile<MentalModelSnapshotData> | null {
@@ -35,8 +35,9 @@ export class MentalModelStore {
     }
   }
 
-  private refresh(bank: CognitionBank, model: MentalModelSnapshotData['model']): CognitionDataFile<MentalModelSnapshotData> {
-    const records = bank.list().filter((record) =>
+  private refresh(bank: CognitionBank, model: MentalModelSnapshotData['model'], source = bank.list()): CognitionDataFile<MentalModelSnapshotData> {
+    const records = source.filter((record) =>
+      record.scope === bank.scope && record.ownerId === bank.ownerId &&
       record.status === 'active' &&
       (model === 'user-profile'
         ? record.kind === 'observation' || record.kind === 'mental_model'

@@ -11,12 +11,13 @@ import { Memory } from './memory';
 import { HistoryStore, type RecallEntry } from '../recall/history-store';
 import { ArchivalMemory } from '../archival/archival-memory';
 import { ingestReflectionToArchival } from '../archival/pattern-ingest';
-import type { CognitionBank, CognitionKind, EvidenceRef } from '../bank';
+import type { BankInput, CognitionBank, CognitionKind, EvidenceRef } from '../bank';
 import type { Model } from '@originos/pi-agent-adapter/ai';
 import { formatCommunicationSource, type CommunicationSource } from '../../../lib/shared/cognitive';
 
 type ConsolidationModel = Model<'anthropic-messages' | 'openai-completions' | 'google' | 'azure-openai-responses'>;
 const MIN_REFLECT_TURNS = 5;
+export const RECENT_TURN_LIMIT = 50;
 
 export interface MemoryConsolidatorDeps {
   createAutoModel(): ConsolidationModel;
@@ -47,74 +48,103 @@ export interface CognitionRouting {
   ownerBank: CognitionBank | null;
 }
 
+interface EvidenceBatch {
+  user: BankInput[];
+  owner: BankInput[];
+}
+
+export interface PreparedConsolidation extends EvidenceBatch {
+  result: ConsolidationResult;
+  candidateTimes: number[];
+}
+
+/** Local turn numbers restart on restore. Match old hashes only at the original observed time. */
+export function turnEvidence(
+  turn: Pick<RecallEntry, 'source' | 'turnNumber' | 'timestamp'>,
+  sessionId: string,
+  key: string,
+  source: EvidenceRef['source'],
+  excerpt: string,
+  legacyKey = key,
+): Pick<BankInput, 'evidence' | 'legacyEvidenceId'> {
+  const sourceId = turn.source?.sessionId ?? sessionId;
+  const observedAt = turn.source?.observedAt ?? new Date(turn.timestamp).toISOString();
+  const idFor = (identity: string | number, suffix: string) =>
+    createHash('sha256').update(`${sourceId}\0${identity}\0${suffix}`).digest('hex');
+  const id = idFor(turn.source?.messageId || `${turn.turnNumber}@${turn.timestamp}`, key);
+  const legacyEvidenceId = idFor(turn.source?.messageId ?? turn.turnNumber, legacyKey);
+  return {
+    evidence: { id, source, sourceId, excerpt, observedAt, communicationSource: turn.source },
+    legacyEvidenceId: legacyEvidenceId === id ? undefined : legacyEvidenceId,
+  };
+}
+
 export class MemoryConsolidator {
-  private memory: Memory;
   private history: HistoryStore;
-  private archival: ArchivalMemory;
   constructor(
-    agentDir: string,
+    private readonly agentDir: string,
     private readonly sessionId: string = 'default',
     private readonly deps?: MemoryConsolidatorDeps,
     private readonly cognition?: CognitionRouting,
   ) {
-    this.memory = new Memory(agentDir);
     this.history = new HistoryStore(path.join(agentDir, 'memory', 'history'), sessionId);
-    this.archival = new ArchivalMemory(agentDir);
   }
 
   async consolidate(): Promise<ConsolidationResult> {
-    const entries = this.history.readAll();
-    const recentTurns = entries.slice(-50);
-    const stableMemoryTurns = this.extractStableMemoryTurns(recentTurns);
-    const stableMemoryEvidence = stableMemoryTurns.map((turn) => ({
-      content: turn.userMessage.trim(), source: turn.source, turnNumber: turn.turnNumber, timestamp: turn.timestamp,
-    }));
-
-    if (recentTurns.length < MIN_REFLECT_TURNS) {
-      return {
-        consolidated: false,
-        changes: [],
-        reason: 'too few turns',
-        stableMemory: stableMemoryEvidence.map((item) => item.content),
-        stableMemoryEvidence,
-        patterns: [],
-        knowledgeCandidates: [],
-      };
-    }
-
-    const instructions = await this.analyzeRecentHistory(recentTurns);
-    const reflectionTurns = recentTurns.filter((turn) => this.shouldCreateReflection(turn));
-    const sourcedKnowledgeCandidates = this.extractKnowledgeCandidates(recentTurns);
-    const knowledgeCandidates = sourcedKnowledgeCandidates.map(({ turn: _turn, ...candidate }) => candidate);
-    const reflectionChanges = await this.ingestReflections(reflectionTurns);
-    const changes = this.applyInstructions(instructions, recentTurns);
-    changes.push(...this.retainOwnerEvidence(recentTurns, sourcedKnowledgeCandidates));
-    if (changes.length === 0 && reflectionChanges.length === 0) {
-      return {
-        consolidated: false,
-        changes: [],
-        reason: 'no instructions',
-        stableMemory: stableMemoryEvidence.map((item) => item.content),
-        stableMemoryEvidence,
-        patterns: reflectionChanges,
-        knowledgeCandidates,
-      };
-    }
-
-    this.memory.save();
-
-    return {
-      consolidated: true,
-      changes: [...changes, ...reflectionChanges],
-      stableMemory: stableMemoryEvidence.map((item) => item.content),
-      stableMemoryEvidence,
-      patterns: reflectionChanges,
-      knowledgeCandidates,
-    };
+    const batch = await this.prepare();
+    this.cognition?.userBank?.retainMany(batch.user);
+    this.cognition?.ownerBank?.retainMany(batch.owner);
+    return batch.result;
   }
 
-  private async analyzeRecentHistory(turns: RecallEntry[]): Promise<ConsolidationInstruction[]> {
-    const existingMemory = this.memory.compile({ format: 'xml' });
+  /** No bank snapshots here. The caller commits each bank synchronously after analysis. */
+  async prepare(increment?: { turns: RecallEntry[]; context: RecallEntry[] }): Promise<PreparedConsolidation> {
+    const turns = increment?.turns ?? this.history.readAll().slice(-RECENT_TURN_LIMIT);
+    const batch: EvidenceBatch = { user: [], owner: [] };
+    const stableTurns = turns.filter((turn) => this.looksLikeStableMemory(turn.userMessage.trim()));
+    const stableMemoryEvidence = (increment ? stableTurns : stableTurns.slice(-10)).map((turn) => ({
+      content: turn.userMessage.trim(), source: turn.source, turnNumber: turn.turnNumber, timestamp: turn.timestamp,
+    }));
+    const result: ConsolidationResult = {
+      consolidated: false,
+      changes: [],
+      stableMemory: stableMemoryEvidence.map((item) => item.content),
+      stableMemoryEvidence,
+      patterns: [],
+      knowledgeCandidates: [],
+    };
+
+    const recent = turns.slice(-RECENT_TURN_LIMIT);
+    const context = increment && recent.length < RECENT_TURN_LIMIT
+      ? increment.context.slice(recent.length - RECENT_TURN_LIMIT)
+      : [];
+    const reflect = recent.length + context.length >= MIN_REFLECT_TURNS;
+    if (!reflect && !increment) {
+      return { ...batch, result: { ...result, reason: 'too few turns' }, candidateTimes: [] };
+    }
+
+    // Incremental turns won't be replayed when the next session reaches the model threshold.
+    const instructions = reflect ? await this.analyzeRecentHistory(recent, context, !!increment) : [];
+    const candidates = this.extractKnowledgeCandidates(turns);
+    result.knowledgeCandidates = candidates.map(({ turn: _turn, ...candidate }) => candidate);
+    result.patterns = await this.ingestReflections(turns.filter((turn) => this.shouldCreateReflection(turn)));
+    result.changes = this.applyInstructions(instructions, recent, batch, !!increment);
+    result.changes.push(...this.collectOwnerEvidence(turns, candidates, batch.owner), ...result.patterns);
+    result.consolidated = result.changes.length > 0;
+    if (!result.consolidated) result.reason = reflect ? 'no instructions' : 'too few turns';
+    return { ...batch, result, candidateTimes: candidates.map(({ turn }) => turn.timestamp) };
+  }
+
+  private async analyzeRecentHistory(
+    turns: RecallEntry[],
+    context: RecallEntry[],
+    incremental: boolean,
+  ): Promise<ConsolidationInstruction[]> {
+    if (!this.deps) return [];
+    const existingMemory = new Memory(this.agentDir).compile({ format: 'xml' });
+    const background = context.map((entry, index) =>
+      `[C${index + 1}] Source ${formatCommunicationSource(entry.source)}\nUser: ${entry.userMessage}\nAssistant: ${entry.assistantMessage ?? ''}`
+    ).join('\n\n');
     const conversation = turns
       .map(
         (e, index) =>
@@ -127,7 +157,7 @@ export class MemoryConsolidator {
 Current Memory Blocks:
 ${existingMemory}
 
-Conversation History (last ${turns.length} turns):
+${incremental ? `Read-only context. Never cite C labels or extract facts from these turns:\n${background}\n\n` : ''}Conversation History (last ${turns.length} turns):
 ${conversation}
 
 Output format (one per line, specify block label and supporting source labels):
@@ -148,17 +178,15 @@ Rules:
 Respond in the same language as the conversation (Chinese if conversation is in Chinese).`;
 
     try {
-      if (!this.deps) return [];
       const model = this.deps.createAutoModel();
       const { complete } = await import('@originos/pi-agent-adapter/ai');
       const result = await complete(model, {
         messages: [{ role: 'user', content: prompt, timestamp: Date.now() }],
       });
       const text = extractText(result.content);
-      console.log(`[Consolidator] LLM output (${text.length} chars): ${text.slice(0, 200)}...`);
       return this.parseInstructions(text);
-    } catch (err) {
-      console.error('[Consolidator] LLM analysis failed:', err);
+    } catch {
+      console.warn('[Consolidator] LLM analysis failed');
       return [];
     }
   }
@@ -188,70 +216,76 @@ Respond in the same language as the conversation (Chinese if conversation is in 
     return instructions;
   }
 
-  private applyInstructions(instructions: ConsolidationInstruction[], turns: RecallEntry[]): string[] {
+  private applyInstructions(
+    instructions: ConsolidationInstruction[],
+    turns: RecallEntry[],
+    batch: EvidenceBatch,
+    incremental: boolean,
+  ): string[] {
     const changes: string[] = [];
-
+    // Reopen only after model/embedding awaits. appendBlock persists each successful change.
+    let memory: Memory | undefined;
     for (const inst of instructions) {
-      const routed = this.routeInstruction(inst, turns);
-      if (routed) {
-        changes.push(routed);
+      const sources = inst.sourceKeys.map((key) => {
+        const match = key.match(/^S(\d+)$/);
+        return match ? turns[Number(match[1]) - 1] : undefined;
+      });
+      const valid = sources.length > 0 && sources.every((turn) => !!turn);
+      if (incremental && !valid) continue;
+      if (valid && this.routeInstruction(inst, sources, batch)) {
+        changes.push(`[COGNITION:${inst.label}] ${inst.content.slice(0, 80)}...`);
         continue;
       }
-      const block = this.memory.getBlock(inst.label);
-      if (!block) {
-        console.warn(`[Consolidator] Block '${inst.label}' not found, skipping`);
-        continue;
-      }
-
+      memory ??= new Memory(this.agentDir);
+      const block = memory.getBlock(inst.label);
+      if (!block || (incremental && block.value.split('\n').includes(inst.content))) continue;
       try {
-        this.memory.appendBlock(inst.label, inst.content);
+        memory.appendBlock(inst.label, inst.content);
         changes.push(`[${inst.action}:${inst.label}] ${inst.content.slice(0, 80)}...`);
-      } catch (err) {
-        console.warn(`[Consolidator] Failed to ${inst.action} block '${inst.label}':`, err);
+      } catch {
+        console.warn('[Consolidator] Block update failed');
       }
     }
-
     return changes;
   }
 
-  private routeInstruction(instruction: ConsolidationInstruction, turns: RecallEntry[]): string | null {
-    const bank = instruction.label === 'human'
-      ? this.cognition?.userBank
-      : instruction.label === 'project'
-        ? this.cognition?.ownerBank
+  private routeInstruction(
+    instruction: ConsolidationInstruction,
+    sources: Array<RecallEntry | undefined>,
+    batch: EvidenceBatch,
+  ): boolean {
+    const target = instruction.label === 'human' && this.cognition?.userBank
+      ? batch.user
+      : instruction.label === 'project' && this.cognition?.ownerBank
+        ? batch.owner
         : null;
-    if (!bank) return null;
-    const sources = instruction.sourceKeys.map((key) => {
-      const match = key.match(/^S(\d+)$/);
-      return match ? turns[Number(match[1]) - 1] : undefined;
-    });
-    if (sources.length === 0 || sources.some((turn) => !turn)) return null;
+    if (!target) return false;
     const kind: CognitionKind = instruction.label === 'human' ? 'observation' : 'world_fact';
     for (const turn of sources) {
       if (!turn) continue;
-      bank.retain({
+      target.push({
         kind,
         content: instruction.content,
-        evidence: this.evidence(turn, `instruction:${instruction.label}:${instruction.content}`, 'conversation', instruction.content),
+        ...turnEvidence(turn, this.sessionId, `instruction:${instruction.label}:${instruction.content}`, 'conversation', instruction.content),
         tags: [instruction.label === 'human' ? 'user-profile' : 'project-memory'],
       });
     }
-    return `[COGNITION:${instruction.label}] ${instruction.content.slice(0, 80)}...`;
+    return true;
   }
 
-  private retainOwnerEvidence(
+  private collectOwnerEvidence(
     turns: RecallEntry[],
     candidates: Array<ConsolidationResult['knowledgeCandidates'][number] & { turn: RecallEntry }>,
+    target: BankInput[],
   ): string[] {
-    const bank = this.cognition?.ownerBank;
-    if (!bank) return [];
+    if (!this.cognition?.ownerBank) return [];
     const changes: string[] = [];
     for (const [candidateIndex, candidate] of candidates.entries()) {
       for (const fact of candidate.facts) {
-        bank.retain({
+        target.push({
           kind: 'world_fact',
           content: fact,
-          evidence: this.evidence(candidate.turn, `fact:${candidateIndex}:${fact}`, 'conversation', fact),
+          ...turnEvidence(candidate.turn, this.sessionId, `fact:${fact}`, 'conversation', fact, `fact:${candidateIndex}:${fact}`),
           tags: ['knowledge-candidate'],
         });
         changes.push(`[COGNITION:world_fact] ${fact.slice(0, 80)}...`);
@@ -259,10 +293,10 @@ Respond in the same language as the conversation (Chinese if conversation is in 
     }
     for (const turn of turns) {
       for (const [toolIndex, toolCall] of (turn.toolCalls ?? []).entries()) {
-        bank.retain({
+        target.push({
           kind: 'experience',
           content: `${toolCall.name}: ${toolCall.success ? 'success' : 'failure'} — ${toolCall.result.slice(0, 500)}`,
-          evidence: this.evidence(turn,
+          ...turnEvidence(turn, this.sessionId,
             `turn:${turn.turnNumber}:tool:${toolIndex}:${toolCall.name}`,
             'tool',
             toolCall.result.slice(0, 4096),
@@ -273,25 +307,6 @@ Respond in the same language as the conversation (Chinese if conversation is in 
       }
     }
     return changes;
-  }
-
-  private evidence(turn: RecallEntry, key: string, source: EvidenceRef['source'], excerpt: string): EvidenceRef {
-    const sourceId = turn.source?.sessionId ?? this.sessionId;
-    const observedAt = turn.source?.observedAt ?? new Date(turn.timestamp).toISOString();
-    return {
-      id: createHash('sha256').update(`${sourceId}\0${turn.source?.messageId ?? turn.turnNumber}\0${key}`).digest('hex'),
-      source,
-      sourceId,
-      excerpt,
-      observedAt,
-      communicationSource: turn.source,
-    };
-  }
-
-  private extractStableMemoryTurns(turns: RecallEntry[]): RecallEntry[] {
-    return turns
-      .filter((turn) => this.looksLikeStableMemory(turn.userMessage.trim()))
-      .slice(-10);
   }
 
   private looksLikeStableMemory(message: string): boolean {
@@ -320,19 +335,22 @@ Respond in the same language as the conversation (Chinese if conversation is in 
   private async ingestReflections(turns: RecallEntry[]): Promise<string[]> {
     const changes: string[] = [];
 
+    if (turns.length === 0) return changes;
+    const archival = new ArchivalMemory(this.agentDir);
     for (const turn of turns) {
       const failedCalls = (turn.toolCalls ?? []).filter((toolCall) => !toolCall.success);
       if (failedCalls.length === 0) {
         continue;
       }
 
-      await ingestReflectionToArchival(this.archival, {
+      const { evidence } = turnEvidence(turn, this.sessionId, `reflection:${turn.turnNumber}`, 'tool', '');
+      await ingestReflectionToArchival(archival, {
         scene: turn.userMessage,
         toolChain: (turn.toolCalls ?? []).map((toolCall) => toolCall.name),
         failureReason: failedCalls.map((toolCall) => `${toolCall.name}: ${toolCall.result}`).join('; '),
         lesson: '该工具链在当前场景下未稳定收敛，不应直接重复。',
         tryNextTime: '保留最近失败原因，优先尝试替代路径或请求补充信息。',
-      });
+      }, `arch-reflection-${evidence.id}`);
       changes.push(`[REFLECTION] ${turn.userMessage.slice(0, 80)}${turn.userMessage.length > 80 ? '...' : ''}`);
     }
 
