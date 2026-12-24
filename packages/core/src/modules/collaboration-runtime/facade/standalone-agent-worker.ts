@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
@@ -11,7 +12,7 @@ import {
 import { checkStandaloneItemFiles, prepareStandaloneItemTool, type StandaloneItemHost } from './standalone-item-tool';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
-import type { StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { StandaloneItemIssue, StandaloneWorkItemState } from './standalone-work-item-plan';
 import type { LaunchResult } from '../../../lib/features/services/launcher';
 
 export { standaloneWorkerSessionId };
@@ -95,6 +96,8 @@ function verifyWorkerOwner(request: WorkerOwner, launched: LaunchResult, runtime
   }
 }
 
+class WorkerLaunchRejected extends Error {}
+
 async function launchWorker(request: WorkerOwner, sessionId: string, userId?: string) {
   const { launch } = await import('../../../lib/features/services/launcher');
   const server = await import('../../../lib/features/agent/server');
@@ -106,6 +109,9 @@ async function launchWorker(request: WorkerOwner, sessionId: string, userId?: st
     sessionId,
     isWindowBound: false,
   });
+  if (launched.success === false && !launched.sessionId) {
+    throw new WorkerLaunchRejected(launched.error || '独立协作 Worker 启动失败');
+  }
   if (!launched.success || launched.sessionId !== sessionId) {
     throw new Error(launched.error || '独立协作 Worker 启动失败');
   }
@@ -235,10 +241,31 @@ export function verifyCapturedStandaloneItemResult(
   return receipt;
 }
 
+/** The host can attest a failed tool's actual exit, including when the tool threw instead of returning details. */
+export type InspectStandaloneItemIssue = (attempt: StandaloneItemAttempt) => Promise<{
+  readonly attempt: StandaloneItemAttempt;
+  readonly issue: StandaloneItemIssue;
+} | null>;
+
+const unknownExit = Object.freeze({ status: 'unknown', stopped: false, reason: '逐项执行状态待核对' } as const);
+
+function checkedIssue(value: unknown): StandaloneItemIssue {
+  if (!value || typeof value !== 'object' || !('status' in value) || !('stopped' in value)
+    || !('reason' in value)) return unknownExit;
+  const { status, stopped, reason } = value;
+  if (stopped !== true || (status !== 'failed' && status !== 'needs_input') || typeof reason !== 'string'
+    || !isDeepStrictEqual(value, { status, stopped, reason })) return unknownExit;
+  // Only a short, public diagnostic may leave the private tool/host. Drop paths and reserved identifiers.
+  const safe = reason.trim() && reason.length <= 256
+    && !/[\\/:\p{Cc}]|acb-[a-f0-9]{32}/iu.test(reason);
+  return { status, stopped, reason: safe ? reason.trim() : status === 'failed' ? '逐项工具执行失败' : '请补充本项资料' };
+}
+
 interface StandaloneItemWorkerRequest extends WorkerOwner {
   readonly root: string;
   readonly attempt: StandaloneItemAttempt;
   readonly host: StandaloneItemHost;
+  readonly inspectIssue?: InspectStandaloneItemIssue;
   confirmSession(sessionId: string): Promise<void>;
   assertCurrent(): Promise<void>;
 }
@@ -246,15 +273,22 @@ interface StandaloneItemWorkerRequest extends WorkerOwner {
 /** Dedicated session. Neither the task text, the dispatcher evidence nor sibling files are tool arguments. */
 export async function executeStandaloneItemWorker(
   request: StandaloneItemWorkerRequest,
-): Promise<StandaloneItemWorkerResult> {
+): Promise<StandaloneItemWorkerResult | StandaloneItemIssue> {
   const { attempt, root, host, identity, item } = request;
   const { userId, assignedAgentId, sessionId, toolName } = attempt;
   if (identity.entryId !== assignedAgentId || item.assignedAgentId !== assignedAgentId
     || identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')
     || userId !== host.userId || toolName !== host.toolName || typeof host.isIsolatedTool !== 'function') {
-    throw new Error('逐项 Worker 身份或隔离授权不匹配');
+    return { status: 'failed', stopped: true, reason: '逐项 Worker 身份或隔离授权不匹配' };
   }
-  const { server, agent, launched } = await launchWorker(request, sessionId, userId);
+  let runtime: Awaited<ReturnType<typeof launchWorker>>;
+  try {
+    runtime = await launchWorker(request, sessionId, userId);
+  } catch (error) {
+    if (error instanceof WorkerLaunchRejected) return { status: 'failed', stopped: true, reason: '逐项 Worker 启动失败' };
+    throw error;
+  }
+  const { server, agent, launched } = runtime;
   const state = await agent.getSessionState();
   if (state.sessionId !== sessionId || state.messages.length || agent.isBusy()
     || state.projectContext?.userId !== undefined && state.projectContext.userId !== userId) {
@@ -269,17 +303,21 @@ export async function executeStandaloneItemWorker(
   const selected = original.filter(tool => tool.name === toolName);
   const tool = selected[0];
   const execute = tool?.execute;
-  if (selected.length !== 1 || !tool || agent.isBusy() || !execute || host.isIsolatedTool(execute) !== true) {
-    throw new Error('逐项工具缺少隔离能力');
+  if (agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent) return unknownExit;
+  if (selected.length !== 1 || !tool || !execute || host.isIsolatedTool(execute) !== true) {
+    return { status: 'failed', stopped: true, reason: '逐项工具缺少隔离能力' };
   }
   let invocation: Awaited<ReturnType<typeof prepareStandaloneItemTool>> | undefined;
-  let receipt: StandaloneItemReceipt;
+  let ended = false;
+  let invoked = false;
+  let outcome: StandaloneItemReceipt | StandaloneItemIssue | undefined;
   try {
     // Pin the attested implementation. The capture wrapper exposes only an empty parameter schema.
     agent.setTools([{ ...tool, name: toolName, label: toolName, execute }]);
-    receipt = await server.captureAgentToolReceipt(agent, {
+    outcome = await server.captureAgentToolReceipt<StandaloneItemReceipt | StandaloneItemIssue>(agent, {
       toolName, prompt: `仅调用一次 ${toolName} 处理本项已授权的输入并提交全部文件，无需参数。`,
       observe(event) {
+        if (event.type === 'agent_end') ended = true;
         if ((event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
           && event.toolName === toolName && !/acb-[a-f0-9]{32}/i.test(event.toolCallId)) {
           recorder.observe(event.type === 'tool_execution_end'
@@ -289,26 +327,55 @@ export async function executeStandaloneItemWorker(
       async prepare(toolCallId, signal) {
         try {
           await request.assertCurrent();
-          invocation = await prepareStandaloneItemTool(root, host, standaloneItemScope(attempt, toolCallId), signal);
+          const source = standaloneItemScope(attempt, toolCallId);
+          const prepared = await prepareStandaloneItemTool(root, host, source, signal);
+          invocation = prepared;
           await request.assertCurrent();
-          return invocation;
+          invoked = true;
+          return {
+            parameters: prepared.parameters,
+            accept(details: unknown) {
+              // The same Pi capture checks the sole invocation and real end event for either kind of receipt.
+              if (details && typeof details === 'object' && 'issue' in details) {
+                if (!isDeepStrictEqual(details, { source, issue: details.issue })) return unknownExit;
+                return checkedIssue(details.issue);
+              }
+              return prepared.accept(details);
+            },
+          };
         } catch {
           throw new Error('未获准读取本次输入或写入本次产物');
         }
       },
     });
+  } catch {
+    // Neither a model error nor a rejected tool proves exit. Check the live session and host below.
+    outcome = undefined;
   } finally {
     agent.setTools(original);
     await invocation?.close();
     // Never publish free-form model text, private tool results or the reserved session ID.
     await recorder.flush([]);
   }
-  if (server.agentManager.getAgent(sessionId) !== agent || (await agent.getSessionState()).sessionId !== sessionId) {
-    throw new Error('逐项 Worker 实际会话已变更');
-  }
   await request.assertCurrent();
-  const checked = await checkStandaloneItemFiles(root, host, receipt, attempt, receipt.evidenceHash);
-  await checked.recheck();
+  if (!ended || server.agentManager.getAgent(sessionId) !== agent
+    || (await agent.getSessionState()).sessionId !== sessionId || agent.isBusy()) {
+    return unknownExit;
+  }
+  if (!outcome) {
+    // End of the local Pi turn cannot prove that an external operation stopped after a lost response.
+    const report = await request.inspectIssue?.(attempt);
+    if (report) return isDeepStrictEqual(report.attempt, attempt) ? checkedIssue(report.issue) : unknownExit;
+    return invoked ? unknownExit : { status: 'failed', stopped: true, reason: '逐项工具未启动，请核对输入和授权' };
+  }
+  if ('status' in outcome) return outcome;
+  const receipt = outcome;
+  try {
+    const checked = await checkStandaloneItemFiles(root, host, receipt, attempt, receipt.evidenceHash);
+    await checked.recheck();
+  } catch {
+    return { status: 'failed', stopped: true, reason: '逐项文件核验失败' };
+  }
   await request.assertCurrent();
   capturedItems.add(receipt);
   return Object.freeze({ sessionId, receipt, evidenceText: standaloneItemEvidence(receipt) });

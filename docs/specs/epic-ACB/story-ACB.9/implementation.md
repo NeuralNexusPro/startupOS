@@ -4,7 +4,7 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB9-T1 | 按账本容量认领并安全合并结果 | [`schedule-bounded-collaboration-items`](../../../../openspec/changes/schedule-bounded-collaboration-items/proposal.md) | [实施中](../../../../openspec/changes/schedule-bounded-collaboration-items/tasks.md) | AC1–4、AC6–7 |
+| ACB9-T1 | 按账本容量认领并安全合并结果 | [`schedule-bounded-collaboration-items`](../../../../openspec/changes/schedule-bounded-collaboration-items/proposal.md) | [代码已集成，待联合验收](../../../../openspec/changes/schedule-bounded-collaboration-items/tasks.md) | AC1–4、AC6–7 |
 | ACB9-T2 | 后台持续推进并滚动补位 | [`drive-standalone-batches-in-background`](../../../../openspec/changes/drive-standalone-batches-in-background/proposal.md) | [已批准，待实施](../../../../openspec/changes/drive-standalone-batches-in-background/tasks.md) | AC1–7 |
 
 ## ACB9-T1 按账本容量认领并安全合并结果

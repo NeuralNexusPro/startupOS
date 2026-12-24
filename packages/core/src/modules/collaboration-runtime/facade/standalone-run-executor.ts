@@ -6,15 +6,16 @@ import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-c
 import { getDataRoot } from '../../../lib/paths';
 import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
+import { CollaborationMutationConflictError } from './contract-execution-shared';
 import {
-  executeStandaloneItemWorker, originOSStandaloneWorker,
+  executeStandaloneItemWorker, originOSStandaloneWorker, type InspectStandaloneItemIssue,
   type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
 } from './standalone-agent-worker';
 import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
 import type { StandaloneItemHost } from './standalone-item-tool';
 import { isBatchDispatcher } from './standalone-batch-ledger';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
-import type { StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
+import type { StandaloneItemIssue, StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
 
 export interface StandaloneRunExecutionPorts {
   readonly worker: StandaloneWorkerPort;
@@ -182,10 +183,72 @@ async function runStandaloneWorkItem(
 export interface StandaloneItemExecutionPorts {
   readonly host: StandaloneItemHost;
   readonly resolveIdentity?: StandaloneRunExecutionPorts['resolveIdentity'];
+  readonly inspectIssue?: InspectStandaloneItemIssue;
   /** Return just the live claim and, after durable confirmation, its actual session. Expired claims return null. */
   currentClaim(target: StandaloneItemClaim): Promise<(StandaloneItemClaim & { readonly sessionId?: string }) | null>;
   confirmSession(claim: StandaloneItemClaim, sessionId: string): Promise<void>;
 }
+
+export interface StandaloneItemExecution {
+  readonly claim: StandaloneItemClaim;
+  readonly completion: Promise<StandaloneRunLedger>;
+}
+
+/** Keep the capture-only API's rejection contract. Never classify foreign exceptions as proof of exit. */
+class StandaloneItemWorkerIssue extends Error {
+  constructor(readonly issue: StandaloneItemIssue) {
+    super(issue.reason);
+  }
+}
+
+// Each reservation creates its own currentClaim closure. Keep no process-wide history of finished runs.
+const startedByGrant = new WeakMap<StandaloneItemExecutionPorts['currentClaim'], Set<string>>();
+
+/** A lock conflict can retry the same immutable write once. Never retry the Worker or a rejected payload. */
+async function writeItem<T>(write: () => Promise<T>): Promise<T> {
+  try { return await write(); }
+  catch (error) {
+    if (!(error instanceof CollaborationMutationConflictError)) throw error;
+    return write();
+  }
+}
+
+/**
+ * Called after claimStandaloneItems releases the run lock. Attach a wake-up/error handler to each completion
+ * immediately. A fulfilled promise means the result/issue is durable, including unknown (still occupied).
+ */
+export function startStandaloneItems(
+  store: CollaborationExecutionStore,
+  reservation: Pick<Awaited<ReturnType<CollaborationExecutionStore['claimStandaloneItems']>>, 'claims' | 'ports'>,
+  root = getDataRoot(),
+  options: Pick<StandaloneItemExecutionPorts, 'resolveIdentity' | 'inspectIssue'> = {},
+): readonly StandaloneItemExecution[] {
+  const ports: StandaloneItemExecutionPorts = {
+    ...reservation.ports, resolveIdentity: options.resolveIdentity ?? defaultPorts.resolveIdentity,
+    inspectIssue: options.inspectIssue,
+  };
+  const started = startedByGrant.get(ports.currentClaim) ?? new Set<string>();
+  startedByGrant.set(ports.currentClaim, started);
+  const executions: StandaloneItemExecution[] = [];
+  for (const input of reservation.claims) {
+    const claim = Object.freeze({ ...input });
+    if (started.has(claim.claimOperationId)) continue;
+    started.add(claim.claimOperationId);
+    const completion = executeStandaloneBatchItem(store, claim, ports, root).then(
+      result => writeItem(() => store.submitStandaloneItemResult(claim, result)),
+      (error: unknown) => {
+        if (!(error instanceof StandaloneItemWorkerIssue)) throw error;
+        return writeItem(() => store.recordStandaloneItemIssue(claim, error.issue));
+      },
+    );
+    executions.push({ claim, completion });
+  }
+  return executions;
+}
+
+// The claim port returns the original granted object before confirmation, even for a copied request.
+// Fence concurrent calls through the lower-level, capture-only API as well as the scheduler.
+const dispatchedClaims = new WeakSet<StandaloneItemClaim>();
 
 /** ACB.9 owns claim/lease transitions. The caller must still fence submission in the ledger lock. */
 export async function executeStandaloneBatchItem(
@@ -212,20 +275,44 @@ export async function executeStandaloneBatchItem(
     throw new Error('逐项执行缺少有效认领或隔离授权');
   }
   const attempt = standaloneItemAttempt(ledger, claim, sessionId, host.toolName);
+  const current = await ports.currentClaim(claim);
+  if (!current || !isDeepStrictEqual(current, claim) || dispatchedClaims.has(current)) {
+    throw new Error('逐项认领无效或已启动');
+  }
+  dispatchedClaims.add(current);
+  let identity: StandaloneWorkerIdentity;
   try {
-    if (!isDeepStrictEqual(await ports.currentClaim(claim), claim)) throw new Error('逐项认领无效');
-    const identity = await (ports.resolveIdentity ?? defaultPorts.resolveIdentity)(parent);
-    return await executeStandaloneItemWorker({
-      root, identity, attempt, host, item: { assignedAgentId: step.agentId, agentType: step.agentType },
-      confirmSession: actual => ports.confirmSession(claim, actual),
-      async assertCurrent() {
+    identity = await (ports.resolveIdentity ?? defaultPorts.resolveIdentity)(parent);
+  } catch {
+    throw new StandaloneItemWorkerIssue({ status: 'failed', stopped: true, reason: '逐项 Worker 启动前身份检查失败' });
+  }
+  if (!isDeepStrictEqual(await ports.currentClaim(claim), claim)) throw new Error('逐项认领已失效');
+  // Pi sanitizes preparation errors. Preserve the original grant/ledger error outside the tool and model.
+  let fenceFailure: { error: unknown } | undefined;
+  async function fenced(check: () => Promise<void>) {
+    if (fenceFailure) throw fenceFailure.error;
+    try { await check(); }
+    catch (error) {
+      fenceFailure = { error };
+      throw error;
+    }
+  }
+  let outcome: Awaited<ReturnType<typeof executeStandaloneItemWorker>>;
+  try {
+    outcome = await executeStandaloneItemWorker({
+      root, identity, attempt, host, inspectIssue: ports.inspectIssue,
+      item: { assignedAgentId: step.agentId, agentType: step.agentType },
+      confirmSession: actual => fenced(() => writeItem(() => ports.confirmSession(claim, actual))),
+      assertCurrent: () => fenced(async () => {
         if (!isDeepStrictEqual(await ports.currentClaim(claim), { ...claim, sessionId })) {
           throw new Error('逐项 Worker 已失去当前执行权');
         }
-      },
+      }),
     });
   } catch {
-    // Launcher, grant and tool failures may include private paths and session identifiers.
-    throw new Error('逐项 Worker 的认领、授权、执行尝试或文件回执无效');
+    if (fenceFailure) throw fenceFailure.error;
+    throw new StandaloneItemWorkerIssue({ status: 'unknown', stopped: false, reason: '逐项 Worker 执行状态待核对' });
   }
+  if ('status' in outcome) throw new StandaloneItemWorkerIssue(outcome);
+  return outcome;
 }

@@ -4,11 +4,11 @@
 
 - [x] 1.1 互斥代理（获批并满足前置任务后先行）。限改 Core 运行门面的 contract-execution-lock 及互斥测试。防止活锁被误删和原持有人误删继任者锁。验证并记录跨进程慢写、持有者切换、获取超时和异常释放。
 - [x] 1.2 账本代理（依赖 1.1，串行）。限改 Core 运行门面的 contract-execution、子项类型与批量状态转换模块。原子认领、核验容量、合并兄弟项结果和拒收过期提交。验证并记录ACB.9-C2、C4、C6、C7 的并发屏障及完整性断言。
-- [ ] 1.3 执行代理（依赖 1.2，串行）。限改 Core 运行门面的 standalone-run-executor 与 standalone-agent-worker。锁外处理独立调用和各类退出结果。验证并记录ACB.9-C1 至 C4、C6、C7 的启动数、失败分类和兄弟项保留。
+- [x] 1.3 执行代理（依赖 1.2，串行）。限改 Core 运行门面的 standalone-run-executor 与 standalone-agent-worker。锁外处理独立调用和各类退出结果。验证并记录ACB.9-C1 至 C4、C6、C7 的启动数、失败分类和兄弟项保留。
 
 ## 2. 集成与交付
 
-- [ ] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
+- [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
 - [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.9 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)中本任务的 AC1–4、AC6–7 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
 - [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate schedule-bounded-collaboration-items --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
@@ -17,3 +17,5 @@
 
 - 1.1　提交 `069a8530` 合入 `449d1b2d`。新增 11 项互斥测试，Core 153 项、Web 96 项通过。三进程慢写和持有者切换验证通过，6 进程 300 次写入无丢失。崩溃遗留锁保守拒绝，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)。
 - 1.2　提交 `66fb3263` 合入 `d7a88d18`。新增 15 项账本测试，Core 168 项、Web 96 项通过。双宿主竞争同一份 20 项清单，峰值为 4，18 项已提交，2 项单独记录异常。补位和异常分类由测试宿主触发，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)。
+- 1.3　任务提交 `9b9d37c9` 合入 `0866f8cb`。新增 18 项执行器测试，Core 186 项、Web 96 项通过。20 项峰值 4，明确缺料和失败各一项，18 项成功，失联时保留容量。补位由测试程序触发，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.9/testing.md)。
+- 2.1　已逐包审查和集成。功能分支 `0866f8cb` 通过 Core 418 项、Web 456 项、桌面 230 项。三包类型诊断与基线相同，已更新执行契约、Story 和两处变更记录。正式后台唤醒与关窗验收随 ACB9-T2 联调。
