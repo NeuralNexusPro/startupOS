@@ -68,7 +68,7 @@ import { runAdvanceLedger } from './contract-execution-advance';
 import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
 import {
   assertStandaloneExecutionSupported, planStandaloneWorkItems, standalonePlanFromState,
-  type StandaloneRunLedger, type StandaloneWorkItemState,
+  type StandaloneItemIssue, type StandaloneRunLedger, type StandaloneWorkItemState,
 } from './standalone-work-item-plan';
 import {
   reserveWorkerAttempt, verifyStandaloneWorkerAttempts, workerConfirmation, workerFailureHash,
@@ -78,12 +78,16 @@ import {
   type StandaloneItemWorkerResult, type StandaloneWorkerPort,
 } from './standalone-agent-worker';
 import {
-  appendStandaloneItemResult, confirmedStandaloneItem, currentStandaloneItem,
+  appendStandaloneItemResult, confirmedStandaloneItem, confirmItemSession, currentStandaloneItem, liveItemClaim,
+  recordItemIssue,
 } from './standalone-item-ledger';
+import { authorizeBatchRoot, reserveStandaloneItems, type StandaloneItemClaimRequest } from './standalone-item-claims';
 import {
   parseStandaloneItemLocator, standaloneItemEvidence, type StandaloneItemClaim, type StandaloneItemLocator,
 } from './standalone-item-receipt';
-import { checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess } from './standalone-item-tool';
+import {
+  checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess, type StandaloneItemHost,
+} from './standalone-item-tool';
 import { checkBatchFiles, checkItemEvidenceFile, type CheckedBatchDelivery } from './standalone-batch-files';
 import {
   acceptBatchSubmission, batchDecisionHash, batchWorkerReceipt, isBatchDispatcher,
@@ -97,7 +101,9 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private readonly claimTtlMs: number;
   private readonly clock: () => Date;
   private readonly batchWorker?: StandaloneWorkerPort;
+  private readonly batchHost?: StandaloneBatchHost;
   private readonly batchOwner?: Pick<StandaloneBatchHost, 'userId' | 'toolName'>;
+  private readonly itemHost?: StandaloneItemHost;
 
   constructor(
     private readonly contractPort: SolutionExecutionContractPort,
@@ -107,12 +113,24 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       readonly standaloneBatchHost?: StandaloneBatchHost;
       /** A file grant alone never enables dispatch or acquires a claim. */
       readonly standaloneItemAccess?: StandaloneItemAccess;
+      /** Trusted executor only. Requires the original batch host to recheck its local grant. */
+      readonly standaloneItemHost?: StandaloneItemHost;
     } = {},
   ) {
     const host = dependencies.standaloneBatchHost;
     if (host) {
       this.batchWorker = createStandaloneBatchWorker(host);
       this.batchOwner = Object.freeze({ userId: host.userId, toolName: host.toolName });
+      this.batchHost = Object.freeze({ ...this.batchOwner, authorize: host.authorize.bind(host) });
+    }
+    const item = dependencies.standaloneItemHost;
+    if (item) {
+      if (!host || item.userId !== host.userId || typeof item.isIsolatedTool !== 'function'
+        || typeof item.authorize !== 'function') throw new Error('逐项宿主与分发授权不一致');
+      this.itemHost = Object.freeze({
+        userId: item.userId, toolName: item.toolName, authorize: item.authorize.bind(item),
+        isIsolatedTool: item.isIsolatedTool.bind(item),
+      });
     }
     this.mutationLock =
       dependencies.mutationLock ?? new FileCollaborationMutationLock(dataRoot);
@@ -302,49 +320,116 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     finally { await fs.rm(temporary, { force: true }); }
   }
 
-  /** ACB.9 supplies a durable, confirmed claim and the captured result. No global revision precondition. */
+  /** Hash evidence up front. In the lock re-read the binding and log, and recheck the local grant and file identities. */
+  private async prepareStandaloneItemMutation({
+    definitionId, runId, workItemId,
+  }: Pick<StandaloneItemClaim, 'definitionId' | 'runId' | 'workItemId'>) {
+    const host = this.batchHost;
+    if (!host) throw new Error('缺少分发工具宿主授权');
+    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
+    const before = await this.readStandaloneLedger(binding);
+    const files = await this.checkStandaloneBatchFiles(before);
+    const original = before.workItems.find(item => item.id === workItemId);
+    const dispatcher = original?.dependsOn[0];
+    const source = dispatcher && files.get(dispatcher);
+    if (!original?.batch || !source) throw new Error('缺少已核对的分发清单');
+    const locked = <T>(apply: (current: StandaloneRunLedger, parent: StandaloneWorkItemState) => Promise<T>) =>
+      this.mutationLock.withLock(runId, async () => {
+        const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+        if (!isDeepStrictEqual(binding, frozen)) throw new Error('逐项操作的运行绑定已变更');
+        const current = await this.readStandaloneLedger(binding);
+        verifyStandaloneBatches(current, this.batchOwner);
+        const parent = current.workItems.find(item => item.id === workItemId);
+        if (!parent?.batch || !isDeepStrictEqual(current.workItems.find(item => item.id === dispatcher),
+          before.workItems.find(item => item.id === dispatcher))) throw new Error('逐项操作的原始来源已变更');
+        await authorizeBatchRoot(host, parent.batch);
+        await source.recheck();
+        return apply(current, parent);
+      });
+    const { source: batchSource, batchId } = original.batch;
+    return { before, locked, grant: { source: batchSource, batchId } };
+  }
+
+  /** Only newly reserved rows receive dispatch rights. A stale wake-up is a read of the winning ledger. */
+  async claimStandaloneItems(input: StandaloneItemClaimRequest) {
+    const host = this.itemHost;
+    const batchHost = this.batchHost;
+    if (!host || !batchHost) throw new Error('缺少逐项执行宿主授权');
+    const owner = { ownerId: this.hostId, toolName: host.toolName };
+    const request = { ...input };
+    const { locked, grant } = await this.prepareStandaloneItemMutation(request);
+    const { ledger, claims } = await locked(async (current, parent) => {
+      const next = reserveStandaloneItems(current, parent, request, this.hostId, host.toolName, this.clock(), this.claimTtlMs);
+      if (next.ledger !== current) await this.replaceStandaloneRunLedger(next.ledger);
+      return next;
+    });
+    // Never derive dispatch rights from a persisted attempt, even on another store with the same host ID.
+    const granted = new Map(claims.map(claim => [claim.itemId, claim]));
+    const ports = {
+      host,
+      currentClaim: async (target: StandaloneItemClaim) => {
+        const claim = granted.get(target.itemId);
+        if (!claim || !isDeepStrictEqual(claim, target)) return null;
+        await authorizeBatchRoot(batchHost, grant);
+        const current = await this.inspectStandaloneRun(claim.definitionId, claim.runId);
+        return liveItemClaim(current, claim, owner, this.clock());
+      },
+      confirmSession: async (target: StandaloneItemClaim, sessionId: string) => {
+        const claim = granted.get(target.itemId);
+        if (!claim || !isDeepStrictEqual(claim, target)) throw new Error('子项未获本次派发授权');
+        const mutation = await this.prepareStandaloneItemMutation(claim);
+        await mutation.locked(async current => {
+          const next = confirmItemSession(current, claim, owner, this.clock(), sessionId);
+          if (next !== current) await this.replaceStandaloneRunLedger(next);
+        });
+      },
+    };
+    return { ledger, claims, ports };
+  }
+
+  /** For host-observed exits and loss of contact, including failures before session confirmation. */
+  async recordStandaloneItemIssue(claim: StandaloneItemClaim, issue: StandaloneItemIssue): Promise<StandaloneRunLedger> {
+    if (!this.itemHost) throw new Error('缺少逐项执行宿主授权');
+    const owner = { ownerId: this.hostId, toolName: this.itemHost.toolName };
+    claim = Object.freeze({ ...claim });
+    issue = Object.freeze({ ...issue });
+    const { locked } = await this.prepareStandaloneItemMutation(claim);
+    return locked(async current => {
+      const next = recordItemIssue(current, claim, owner, this.clock(), issue);
+      if (next !== current) await this.replaceStandaloneRunLedger(next);
+      return next;
+    });
+  }
+
+  /** A durable, confirmed claim and the captured result. No global revision precondition. */
   async submitStandaloneItemResult(
     claim: StandaloneItemClaim, result: StandaloneItemWorkerResult,
   ): Promise<StandaloneRunLedger> {
     claim = Object.freeze({ ...claim });
-    const { definitionId, runId } = claim;
-    const host = this.dependencies.standaloneItemAccess;
+    const host = this.dependencies.standaloneItemAccess ?? this.itemHost;
     if (!host) throw new Error('缺少逐项文件授权');
-    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
-    const before = await this.readStandaloneLedger(binding);
-    const files = await this.checkStandaloneBatchFiles(before);
-    const selected = currentStandaloneItem(before, claim, this.hostId, this.clock());
+    const owner = { ownerId: this.hostId, toolName: host.toolName };
+    const { before, locked } = await this.prepareStandaloneItemMutation(claim);
+    const selected = currentStandaloneItem(before, claim, owner, this.clock());
     const previous = selected.entry.submission;
     if (previous && (result.sessionId !== selected.attempt.sessionId || result.evidenceText !== previous.evidenceText
       || !isDeepStrictEqual(result.receipt, previous.receipt))) throw new Error('逐项提交与已有结果冲突');
     const receipt = previous?.receipt ?? verifyCapturedStandaloneItemResult(result, selected.attempt);
     const checked = await checkStandaloneItemFiles(this.dataRoot, host, receipt, selected.attempt, receipt.evidenceHash);
-    return this.mutationLock.withLock(runId, async () => {
-      const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
-      if (!isDeepStrictEqual(binding, frozen)) throw new Error('逐项提交的运行绑定已变更');
-      const current = await this.readStandaloneLedger(binding);
-      verifyStandaloneBatches(current, this.batchOwner);
-      const locked = currentStandaloneItem(current, claim, this.hostId, this.clock());
-      const dispatcher = selected.parent.dependsOn[0];
-      if (!isDeepStrictEqual(locked.attempt, selected.attempt)
-        || !isDeepStrictEqual(current.workItems.find(item => item.id === dispatcher),
-          before.workItems.find(item => item.id === dispatcher))) {
-        throw new Error('逐项提交的原始来源已变更');
-      }
-      const source = dispatcher && files.get(dispatcher);
-      if (!source) throw new Error('缺少已核对的分发清单');
-      await source.recheck();
+    return locked(async current => {
+      const active = currentStandaloneItem(current, claim, owner, this.clock());
+      if (!isDeepStrictEqual(active.attempt, selected.attempt)) throw new Error('逐项提交的原始来源已变更');
       await checked.recheck();
-      if (locked.entry.submission) {
-        if (!isDeepStrictEqual(locked.entry.submission.receipt, checked.receipt)) throw new Error('逐项提交与已有结果冲突');
-        await checkItemEvidenceFile(this.dataRoot, checked.receipt, locked.entry.submission.evidenceText);
+      if (active.entry.submission) {
+        if (!isDeepStrictEqual(active.entry.submission.receipt, checked.receipt)) throw new Error('逐项提交与已有结果冲突');
+        await checkItemEvidenceFile(this.dataRoot, checked.receipt, active.entry.submission.evidenceText);
         return current;
       }
       if (previous) throw new Error('原逐项提交记录缺失');
       await checkItemEvidenceFile(this.dataRoot, checked.receipt, standaloneItemEvidence(checked.receipt), true);
       // Authorization may suspend. Fence expiry once more immediately before publishing.
       const now = this.clock();
-      const live = currentStandaloneItem(current, claim, this.hostId, now);
+      const live = currentStandaloneItem(current, claim, owner, now);
       const next = appendStandaloneItemResult(current, live, checked.receipt, now.toISOString());
       await this.replaceStandaloneRunLedger(next);
       return next;
@@ -353,7 +438,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
 
   private async registeredStandaloneItem(query: StandaloneItemLocator) {
     const target = parseStandaloneItemLocator(query);
-    const host = this.dependencies.standaloneItemAccess;
+    const host = this.dependencies.standaloneItemAccess ?? this.itemHost;
     if (!host) throw new Error('缺少逐项文件授权');
     const ledger = await this.inspectStandaloneRun(target.definitionId, target.runId);
     const { entry, attempt } = confirmedStandaloneItem(ledger, target);

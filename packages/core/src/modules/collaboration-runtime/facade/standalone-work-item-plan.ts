@@ -27,6 +27,8 @@ export interface StandaloneRunLedger {
   readonly scope: { readonly kind: 'agent-collaboration'; readonly definitionId: string };
   readonly definitionVersion: number;
   readonly status: 'prepared' | 'running' | 'completed';
+  /** A stop request fences dispatch and late writes before Workers have necessarily exited. */
+  readonly stopRequestedAt?: string;
   readonly revision: number;
   readonly createdAt: string;
   readonly workItems: readonly StandaloneWorkItemState[];
@@ -44,6 +46,11 @@ export interface StandaloneWorkerAttempt {
   readonly failureReason?: string;
 }
 
+/** Only a known exit (including failure before launch) releases a slot. */
+export type StandaloneItemIssue =
+  | { readonly status: 'failed' | 'needs_input'; readonly stopped: true; readonly reason: string }
+  | { readonly status: 'unknown'; readonly stopped: false; readonly reason: string };
+
 /** The scheduler owns reservations and confirmations. Only a confirmed attempt can have a submission. */
 export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt, 'failureReason'> {
   readonly itemId: string;
@@ -52,6 +59,7 @@ export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt
   readonly toolName: string;
   readonly claimedAt: string;
   readonly leaseExpiresAt: string;
+  readonly issue?: StandaloneItemIssue & { readonly recordedAt: string };
   readonly submission?: {
     readonly recordedAt: string;
     readonly evidenceRef: string;
@@ -71,7 +79,7 @@ export interface StandaloneBatchItem {
   readonly digest: string;
   readonly revision: number;
   /** Submitted records the handoff. File availability is checked at the time of use. */
-  readonly status: 'pending' | 'running' | 'submitted';
+  readonly status: 'pending' | 'running' | 'submitted' | StandaloneItemIssue['status'];
   readonly workerAttempts?: readonly StandaloneBatchItemAttempt[];
 }
 
@@ -117,7 +125,7 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 export interface StandaloneRunOperation {
   readonly operationId: string;
   readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize'
-    | 'item-claim' | 'item-confirm' | 'item-submit';
+    | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue';
   readonly itemId?: string;
   readonly batchOwner?: { readonly userId: string; readonly toolName: string };
   readonly batchReceipt?: StandaloneBatchReceipt;

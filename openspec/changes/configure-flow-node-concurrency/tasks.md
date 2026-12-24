@@ -9,8 +9,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.7 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.7/testing.md)中本任务的 AC1–6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate configure-flow-node-concurrency --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.7 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.7/testing.md)中本任务的 AC1–6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate configure-flow-node-concurrency --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -19,3 +19,5 @@
 - 1.1　提交 `e929061a` 与服务适配合入 `e5cba3ce`。提案回归 9 个文件、78 项通过，含 21 项新增输入状态用例。功能分支 `a120bc6d` 的 Web 扩展回归 347 项通过，未新增类型错误。
 - 1.3　提交 `cfc066f1` 合入 `017576d7`。新增 25 项组件测试，重跑 Web 10 个文件、103 项和 Core 6 个文件、92 项均通过。模拟宿主下无头 Chrome 两种尺寸的键盘和滚动验证通过。
 - 2.1　状态、服务及检查器均已审查和集成。功能分支 `414f903c` 合并回归 Web 30 个文件、419 项通过，类型诊断与基线一致。已更新 Story 和两处变更记录。未新增跨包契约。C5 实际调度次数留待 ACB.9 联调。
+- 2.2　功能分支 `d7a88d18` 完成“通过 ACB.7 中定义的测试 case”。C1–C6 本地通过，Core 92 项、Web 87 项，扩展 Web 160 项。三个输入逐项上限 1 和整批单次分别调用三次和一次。Chrome 与 Electron 使用替代接口，环境、命令和未覆盖项见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.7/testing.md)。
+- 2.3　已在提案分支与功能分支执行本节五项检查。OpenSpec 严格校验、架构扫描、架构自测和 Core 导出白名单通过。Web lint 零错误，提案分支有 3542 条警告，功能分支有 3526 条。保留独立分支，未发布。

@@ -143,7 +143,7 @@ function verifyItemAttempts(
 
 function verifyTransition(operation: StandaloneRunOperation, previous?: StandaloneRunOperation): void {
   if (previous?.kind === 'materialize' || previous?.itemId !== undefined) {
-    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit'].includes(operation.kind));
+    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue'].includes(operation.kind));
     return;
   }
   check(operation.itemId === undefined);

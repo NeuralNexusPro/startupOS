@@ -4,8 +4,8 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB7-T1 | 定义、校验与冻结执行方式 | [`define-collaboration-node-execution`](../../../../openspec/changes/define-collaboration-node-execution/proposal.md) | [代码已集成，待联合验收](../../../../openspec/changes/define-collaboration-node-execution/tasks.md) | AC1、AC3–6 |
-| ACB7-T2 | 在现有检查器展示两项设置 | [`configure-flow-node-concurrency`](../../../../openspec/changes/configure-flow-node-concurrency/proposal.md) | [代码已集成，待联合验收](../../../../openspec/changes/configure-flow-node-concurrency/tasks.md) | AC1–6 |
+| ACB7-T1 | 定义、校验与冻结执行方式 | [`define-collaboration-node-execution`](../../../../openspec/changes/define-collaboration-node-execution/proposal.md) | [本地联合验收通过](../../../../openspec/changes/define-collaboration-node-execution/tasks.md) | AC1、AC3–6 |
+| ACB7-T2 | 在现有检查器展示两项设置 | [`configure-flow-node-concurrency`](../../../../openspec/changes/configure-flow-node-concurrency/proposal.md) | [本地联合验收通过](../../../../openspec/changes/configure-flow-node-concurrency/tasks.md) | AC1–6 |
 
 ## ACB7-T1 定义、校验与冻结执行方式
 

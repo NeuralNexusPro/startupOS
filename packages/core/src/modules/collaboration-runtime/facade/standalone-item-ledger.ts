@@ -6,7 +6,8 @@ import {
   type StandaloneItemAttempt, type StandaloneItemClaim, type StandaloneItemLocator, type StandaloneItemReceipt,
 } from './standalone-item-receipt';
 import type {
-  StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneRunOperation, StandaloneWorkItemState,
+  StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneItemIssue, StandaloneRunLedger, StandaloneRunOperation,
+  StandaloneWorkItemState,
 } from './standalone-work-item-plan';
 
 function check(value: unknown): asserts value {
@@ -45,6 +46,20 @@ export function itemConfirmationOperation(attempt: StandaloneItemAttempt, record
   };
 }
 
+function issueOperation(
+  attempt: StandaloneItemAttempt, issue: NonNullable<StandaloneBatchItemAttempt['issue']>,
+): StandaloneRunOperation {
+  const { status, stopped, reason, recordedAt } = issue;
+  check(isDeepStrictEqual(issue, { status, stopped, reason, recordedAt })
+    && typeof reason === 'string' && reason.trim() && reason.length <= 2_000
+    && (status === 'unknown' ? stopped === false : (status === 'failed' || status === 'needs_input') && stopped === true));
+  return {
+    kind: 'item-issue', operationId: `${attempt.claimOperationId}:issue`, workItemId: attempt.workItemId,
+    itemId: attempt.itemId, workerAttemptId: attempt.attemptId, recordedAt,
+    payloadHash: hash([attempt, status, stopped, reason, recordedAt]),
+  };
+}
+
 function submitOperation(
   attempt: StandaloneItemAttempt, recordedAt: string, evidenceHash: string,
 ): StandaloneRunOperation {
@@ -67,6 +82,8 @@ export function verifyStandaloneItemHistory(
 ): void {
   const rows = parent.batch!.items;
   const groups = new Map(rows.map(row => [row.itemId, [] as StandaloneRunOperation[]]));
+  const exits = new Set<StandaloneRunOperation>();
+  const ids = new Set<string>();
   for (const operation of operations) {
     const group = operation.itemId && groups.get(operation.itemId);
     check(group);
@@ -81,10 +98,9 @@ export function verifyStandaloneItemHistory(
     check(Array.isArray(row.workerAttempts) && row.workerAttempts.length);
     let revision = 0;
     let index = 0;
-    const ids = new Set<string>();
     for (const entry of row.workerAttempts) {
       const { itemId, attemptId, claimOperationId: _claim, itemRevision, claimedAt, leaseExpiresAt, ownerId,
-        assignedAgentId, toolName, expectedSessionId, confirmedAt, submission, ...extra } = entry;
+        assignedAgentId, toolName, expectedSessionId, confirmedAt, submission, issue, ...extra } = entry;
       revision++;
       check(!Object.keys(extra).length && itemId === row.itemId && assignedAgentId === parent.assignedAgentId
         && itemRevision === revision && !ids.has(attemptId) && !/acb-[a-f0-9]{32}/i.test(attemptId)
@@ -105,11 +121,30 @@ export function verifyStandaloneItemHistory(
         const receipt = verifyStandaloneItemReceipt(submission.receipt, attempt, operation.payloadHash);
         check(isDeepStrictEqual(submission, submittedGroup(receipt, recordedAt))
           && isDeepStrictEqual(operation, submitOperation(attempt, recordedAt, receipt.evidenceHash)));
+        exits.add(operation);
+        revision++;
+      }
+      if (issue !== undefined) {
+        const operation = log[index++];
+        check(!submission && issue && operation && typeof issue.recordedAt === 'string'
+          && Date.parse(issue.recordedAt) >= Date.parse(confirmedAt ?? claimedAt)
+          && Date.parse(issue.recordedAt) < Date.parse(leaseExpiresAt)
+          && isDeepStrictEqual(operation, issueOperation(attempt, issue)));
+        if (issue.stopped) exits.add(operation);
         revision++;
       }
     }
+    const last = row.workerAttempts.at(-1)!;
     check(index === log.length && row.revision === revision
-      && row.status === (row.workerAttempts.at(-1)?.submission ? 'submitted' : 'running'));
+      && row.status === (last.submission ? 'submitted' : last.issue?.status ?? 'running'));
+  }
+  // A valid final count alone cannot prove that a preceding claim did not overbook the node.
+  check(parent.execution?.mode === 'forEach');
+  const occupied = new Set<string>();
+  for (const op of operations) {
+    if (op.kind === 'item-claim') occupied.add(op.itemId!);
+    if (exits.has(op)) occupied.delete(op.itemId!);
+    check(occupied.size <= parent.execution.maxConcurrency);
   }
 }
 
@@ -125,19 +160,100 @@ export function confirmedStandaloneItem(ledger: StandaloneRunLedger, target: Sta
   return { parent, row, entry, claim, attempt, current: row.workerAttempts.at(-1) === entry };
 }
 
-export function currentStandaloneItem(
-  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, ownerId: string, now: Date,
+type ItemOwner = Pick<StandaloneBatchItemAttempt, 'ownerId' | 'toolName'>;
+
+/** Match the complete fence, including reservations whose launcher has not called back yet. */
+function ownedItem(
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, owner: ItemOwner,
 ) {
-  const selected = confirmedStandaloneItem(ledger, claim);
-  const { parent, row, entry, current } = selected;
-  check(current && isDeepStrictEqual(selected.claim, claim) && entry.ownerId === ownerId
-    && ledger.status === 'running' && parent.status === 'running'
-    && parent.dependsOn.every(id => ledger.workItems.some(item => item.id === id && item.status === 'completed')));
-  if (!entry.submission) {
-    check(entry.confirmedAt && row.status === 'running' && row.revision === claim.itemRevision
-      && Date.parse(entry.confirmedAt) <= now.getTime() && now.getTime() < Date.parse(entry.leaseExpiresAt));
-  }
+  const parent = ledger.workItems.find(item => item.id === claim.workItemId);
+  const row = parent?.batch?.items.find(item => item.itemId === claim.itemId);
+  const entry = row?.workerAttempts?.at(-1);
+  if (!parent || !row || !entry || entry.ownerId !== owner.ownerId || entry.toolName !== owner.toolName
+    || ledger.status !== 'running'
+    || ledger.stopRequestedAt !== undefined || parent.status !== 'running'
+    || !parent.dependsOn.every(id => ledger.workItems.some(item => item.id === id && item.status === 'completed'))
+    || !isDeepStrictEqual(claimOf(ledger, row, entry), claim)) return null;
+  const attempt = standaloneItemAttempt(ledger, claim, entry.expectedSessionId, entry.toolName, row.ordinal);
+  return { parent, row, entry, attempt };
+}
+
+function isLive(row: StandaloneBatchItem, entry: StandaloneBatchItemAttempt, now: Date) {
+  return row.status === 'running' && row.revision === entry.itemRevision
+    && Date.parse(entry.confirmedAt ?? entry.claimedAt) <= now.getTime() && now.getTime() < Date.parse(entry.leaseExpiresAt);
+}
+
+export function liveItemClaim(
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, owner: ItemOwner, now: Date,
+) {
+  const selected = ownedItem(ledger, claim, owner);
+  if (!selected || !isLive(selected.row, selected.entry, now)) return null;
+  return selected.entry.confirmedAt ? { ...claim, sessionId: selected.entry.expectedSessionId } : claim;
+}
+
+export function currentStandaloneItem(
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, owner: ItemOwner, now: Date,
+) {
+  const selected = ownedItem(ledger, claim, owner);
+  check(selected?.entry.confirmedAt && (selected.entry.submission || isLive(selected.row, selected.entry, now)));
   return selected;
+}
+
+/** One rename can include many operations. Each operation advances the run and parent by one. */
+export function appendItemChanges(
+  ledger: StandaloneRunLedger, parent: StandaloneWorkItemState, items: readonly StandaloneBatchItem[],
+  operations: readonly StandaloneRunOperation[],
+): StandaloneRunLedger {
+  check(parent.batch && operations.length > 0);
+  const ids = new Set(ledger.operations.map(op => op.operationId));
+  for (const op of operations) {
+    check(!ids.has(op.operationId));
+    ids.add(op.operationId);
+  }
+  const updated = { ...parent, revision: parent.revision + operations.length, batch: { ...parent.batch, items } };
+  return {
+    ...ledger, revision: ledger.revision + operations.length, operations: [...ledger.operations, ...operations],
+    workItems: ledger.workItems.map(item => item === parent ? updated : item),
+  };
+}
+
+function updateAttempt(
+  ledger: StandaloneRunLedger, { parent, row, entry }: NonNullable<ReturnType<typeof ownedItem>>,
+  next: StandaloneBatchItemAttempt, status: StandaloneBatchItem['status'], operation: StandaloneRunOperation,
+) {
+  check(parent.batch && row.workerAttempts);
+  const updated = {
+    ...row, status, revision: row.revision + (operation.kind === 'item-confirm' ? 0 : 1),
+    workerAttempts: row.workerAttempts.map(value => value === entry ? next : value),
+  };
+  return appendItemChanges(ledger, parent, parent.batch.items.map(item => item === row ? updated : item), [operation]);
+}
+
+export function confirmItemSession(
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, owner: ItemOwner, now: Date, sessionId: string,
+) {
+  const selected = ownedItem(ledger, claim, owner);
+  check(selected && isLive(selected.row, selected.entry, now) && sessionId === selected.entry.expectedSessionId);
+  if (selected.entry.confirmedAt) return ledger;
+  const confirmedAt = now.toISOString();
+  return updateAttempt(ledger, selected, { ...selected.entry, confirmedAt }, 'running',
+    itemConfirmationOperation(selected.attempt, confirmedAt));
+}
+
+export function recordItemIssue(
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, owner: ItemOwner, now: Date, input: StandaloneItemIssue,
+) {
+  const selected = ownedItem(ledger, claim, owner);
+  check(selected);
+  const { entry, attempt, row } = selected;
+  if (entry.issue) {
+    const { recordedAt: _time, ...previous } = entry.issue;
+    if (!isDeepStrictEqual(input, previous)) throw new Error('逐项操作 ID 与已有请求冲突');
+    return ledger;
+  }
+  check(isLive(row, entry, now));
+  const issue = { ...input, recordedAt: now.toISOString() };
+  return updateAttempt(ledger, selected, { ...entry, issue }, issue.status, issueOperation(attempt, issue));
 }
 
 /** One atomic ledger replacement publishes the entire group. The parent stays behind its delivery gate. */
@@ -145,18 +261,9 @@ export function appendStandaloneItemResult(
   ledger: StandaloneRunLedger, selected: ReturnType<typeof currentStandaloneItem>,
   receipt: StandaloneItemReceipt, recordedAt: string,
 ): StandaloneRunLedger {
-  const { parent, row, entry, attempt } = selected;
+  const { entry, attempt } = selected;
   const operation = submitOperation(attempt, recordedAt, receipt.evidenceHash);
-  check(parent.batch && row.workerAttempts && !entry.submission
-    && !ledger.operations.some(op => op.operationId === operation.operationId));
+  check(!entry.submission && !entry.issue);
   const submission = submittedGroup(receipt, recordedAt);
-  const updated: StandaloneBatchItem = {
-    ...row, status: 'submitted', revision: row.revision + 1,
-    workerAttempts: row.workerAttempts.map(value => value === entry ? { ...entry, submission } : value),
-  };
-  const batch = { ...parent.batch, items: parent.batch.items.map(item => item === row ? updated : item) };
-  return {
-    ...ledger, revision: ledger.revision + 1, operations: [...ledger.operations, operation],
-    workItems: ledger.workItems.map(item => item === parent ? { ...parent, revision: parent.revision + 1, batch } : item),
-  };
+  return updateAttempt(ledger, selected, { ...entry, submission }, 'submitted', operation);
 }
