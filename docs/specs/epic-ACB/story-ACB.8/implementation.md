@@ -4,7 +4,7 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB8-T1 | 接收受信清单并生成子项 | [`materialize-collaboration-batch-items`](../../../../openspec/changes/materialize-collaboration-batch-items/proposal.md) | [已批准，待实施](../../../../openspec/changes/materialize-collaboration-batch-items/tasks.md) | AC1–3、AC6 |
+| ACB8-T1 | 接收受信清单并生成子项 | [`materialize-collaboration-batch-items`](../../../../openspec/changes/materialize-collaboration-batch-items/proposal.md) | [实施中](../../../../openspec/changes/materialize-collaboration-batch-items/tasks.md) | AC1–3、AC6 |
 | ACB8-T2 | 隔离并核对每次执行的输入输出 | [`bind-collaboration-item-artifacts`](../../../../openspec/changes/bind-collaboration-item-artifacts/proposal.md) | [已批准，待实施](../../../../openspec/changes/bind-collaboration-item-artifacts/tasks.md) | AC4–6 |
 
 ## ACB8-T1 接收受信清单并生成子项

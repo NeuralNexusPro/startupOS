@@ -1,4 +1,7 @@
-import type { AgentCollaborationRunBinding, CollaborationPlanStep } from '../../../lib/features/agent-collaboration';
+import {
+  AgentCollaborationValidationError, validateDeliveryExecution,
+  type AgentCollaborationRunBinding, type CollaborationExecutionCapabilities, type CollaborationPlanStep,
+} from '../../../lib/features/agent-collaboration';
 
 export interface StandaloneWorkItemPlan {
   readonly id: string;
@@ -6,6 +9,7 @@ export interface StandaloneWorkItemPlan {
   readonly assignedAgentId: string;
   readonly agentType: CollaborationPlanStep['agentType'];
   readonly dependsOn: readonly string[];
+  readonly execution?: CollaborationPlanStep['execution'];
   readonly externalInputs: readonly string[];
   readonly inputArtifactRefs: readonly string[];
   readonly outputArtifactRef: string;
@@ -110,6 +114,7 @@ export function planStandaloneWorkItems(binding: AgentCollaborationRunBinding): 
       assignedAgentId: step.agentId,
       agentType: step.agentType,
       dependsOn: step.dependsOn.map((parent) => `${binding.runId}:${parent}`),
+      ...(step.execution === undefined ? {} : { execution: { ...step.execution } }),
       externalInputs: step.externalInputs,
       inputArtifactRefs: step.dependsOn.map((parent) => `artifact:${binding.runId}:${parent}`),
       outputArtifactRef: `artifact:${binding.runId}:${step.deliveryId}`,
@@ -119,4 +124,13 @@ export function planStandaloneWorkItems(binding: AgentCollaborationRunBinding): 
       approverName: step.approverName,
     };
   });
+}
+
+/** Check the entire delivery list before starting even an ordinary upstream Worker. */
+export function assertStandaloneExecutionSupported(
+  deliveries: readonly Pick<CollaborationPlanStep, 'execution'>[],
+  capabilities?: CollaborationExecutionCapabilities,
+): void {
+  const issues = deliveries.flatMap(({ execution }, index) => validateDeliveryExecution(execution, index, capabilities));
+  if (issues.length) throw new AgentCollaborationValidationError(issues);
 }

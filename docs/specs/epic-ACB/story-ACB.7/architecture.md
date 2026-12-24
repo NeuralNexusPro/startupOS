@@ -20,6 +20,12 @@ type DeliveryExecution =
 
 `buildAgentCollaborationExecutionPlan` 复制已发布的执行配置。`prepareAgentCollaborationRun`、`prepareBoardRunBinding` 和可发起版本列表都按当前宿主能力筛选。看板重放可能初始化账本，因此同样需要检查。能力标志不写入计划。只读预览和历史读取允许识别逐项模式，重读绑定时按原发布版本和已冻结的 Agent 身份核对完整计划，不依赖当前注册表。对象键顺序不影响核对，节点与依赖的数组顺序必须一致。
 
+### 工作项与执行入口
+
+`planStandaloneWorkItems` 只为每个交付节点生成一个顶层工作项，复制已冻结的 `execution`。历史缺省仍省略。重读账本时先剥离动态运行状态，按原计划核对剩余字段。保留执行方式和并发数参与比对，再检查尝试与操作记录。
+
+`inspectStandaloneRunWithBinding` 允许只读查看。`inspectStandaloneRunForExecution` 在普通执行前检查整份计划。即使当前选中的是普通上游节点，只要宿主不能执行后续逐项节点，也不能启动 Worker。准备账本、认领、确认、提交、失败记录和验收在写入前复核执行能力。测试可注入能力准备快照，逐项父节点不得交给单次执行器。
+
 ## 性能与安全
 
 校验不读取文件或启动 Agent。发布时只处理节点与边，不按输入量预生成节点。服务器用正安全整数校验，排除隐式转换和无界并发分配。

@@ -1,22 +1,26 @@
 import { createHash } from 'node:crypto';
 import {
-  normalizeBoardRequest, prepareBoardRunBinding, readBoardRequestIndex, readAgentCollaborationRunBinding,
-  type BoardAgents, type BoardLaunchRequest,
+  getPublishedAgentCollaboration, normalizeBoardRequest, prepareBoardRunBinding, readBoardRequestIndex,
+  readAgentCollaborationRunBinding, type BoardAgents, type BoardLaunchRequest, type CollaborationExecutionCapabilities,
 } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { FileCollaborationMutationLock } from './contract-execution-lock';
 import { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
-import type { StandaloneRunLedger } from './standalone-work-item-plan';
+import { assertStandaloneExecutionSupported, type StandaloneRunLedger } from './standalone-work-item-plan';
 
 /** Accept one board message without waiting for any model call. */
 export async function launchStandaloneBoardRun(
   store: CollaborationExecutionStore, request: BoardLaunchRequest, root = getDataRoot(), agents?: BoardAgents,
+  capabilities?: CollaborationExecutionCapabilities,
 ): Promise<{ ledger: StandaloneRunLedger; replayed: boolean }> {
   const input = normalizeBoardRequest(request);
+  // Reject before even opening the launch lock. Binding creation/recovery rechecks under lock.
+  const published = await getPublishedAgentCollaboration(input.definitionId, input.version, root);
+  if (published) assertStandaloneExecutionSupported(published.deliveries, capabilities);
   return new FileCollaborationMutationLock(root).withLock(`launch-${input.requestId}`, async () => {
-    const { binding, replayed } = await prepareBoardRunBinding(input, root, agents);
-    const ledger = await store.createStandaloneRunLedger(binding.scope.definitionId, binding.runId);
+    const { binding, replayed } = await prepareBoardRunBinding(input, root, agents, capabilities);
+    const ledger = await store.createStandaloneRunLedger(binding.scope.definitionId, binding.runId, capabilities);
     return { ledger, replayed };
   });
 }
@@ -37,10 +41,9 @@ export async function advanceStandaloneBoardRun(
   root = getDataRoot(), ports?: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
   const { definitionId, runId } = input;
-  const binding = await readAgentCollaborationRunBinding(definitionId, runId, root);
-  if (!binding?.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
   while (true) {
-    const ledger = await store.inspectStandaloneRun(definitionId, runId);
+    const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
+    if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
     const done = new Set(ledger.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
     const ready = ledger.workItems.find((item) => item.status === 'pending' && item.dependsOn.every((id) => done.has(id)));
     if (!ready) return ledger;

@@ -52,3 +52,15 @@ pnpm --filter @originos/web test src/components/os/agent-collaboration src/app/a
 - 上限 1 的逐项计划与单次计划可区分。未启用能力时，首次发起不写请求索引和运行绑定，重放也不能补写缺失的绑定。已有运行仍可只读核对。
 
 功能分支提交 `5ef1638a` 执行合并回归，Core 168 项、Web 297 项通过。三包类型检查与实施前基线一致。待验证工作项认领与推进，实际调用次数留给 ACB.9。
+
+### 2026-12-24 · ACB7-T1 工作包 1.2 的工作项与运行入口
+
+提交 `a8715b1d` 合入提案分支 `cb0452ec`。本页 Core 命令 6 个文件、92 项通过，Web 命令 7 个文件、45 项通过。新增 10 项覆盖 C1、C4、C5 和 C6。包含旧工作项的键顺序变化、并发上限 4 和 2 的版本恢复、上限 1 与单次的区别、账本篡改和中断重放。关闭能力后仍能核对已绑定的计划，所有写入口都拒绝认领和派发，包括普通上游节点。
+
+```bash
+pnpm --filter @originos/core exec vitest run src/lib/features/agent-collaboration src/modules/collaboration-runtime/facade/__tests__/standalone src/modules/collaboration-runtime/facade/__tests__/contract-execution
+```
+
+上述扩展回归在提案分支 13 个文件、136 项通过。功能分支 `4cd4d019` 保留了 ACB.6 的执行尝试校验，并在已有拒绝用例中增加会话启动确认断言。合并回归 Core 183 项、Web 297 项通过。三包类型检查与基线一致。
+
+另在临时数据根直接调用 Web 运行路由。无能力宿主可读原计划，普通发起和看板发起均返回 400，伪造能力无法绕过。推进返回 500，直接执行返回 409，均提示不支持按需并发。逐次比较目录与文件内容，无写入。错误状态码和字段映射列入运行接口回归。实际逐项调用次数留给 ACB.9。

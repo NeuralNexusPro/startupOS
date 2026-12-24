@@ -5,11 +5,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { RunObserver } from "./run-observation";
 import { getDataRoot } from '../../../lib/paths';
-import { getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
-import { checkSubmittedDelivery } from '../../../lib/features/agent-collaboration';
+import {
+  checkSubmittedDelivery, getAgentCollaborationRunDirectory, getPublishedAgentCollaboration,
+  readAgentCollaborationRunBinding, type AgentCollaborationRunBinding, type CollaborationExecutionCapabilities,
+} from '../../../lib/features/agent-collaboration';
 import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
   AcceptedExternalOutputInput,
@@ -64,7 +67,8 @@ import {
 import { runAdvanceLedger } from './contract-execution-advance';
 import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
 import {
-  planStandaloneWorkItems, standalonePlanFromState, type StandaloneRunLedger, type StandaloneWorkItemState,
+  assertStandaloneExecutionSupported, planStandaloneWorkItems, standalonePlanFromState,
+  type StandaloneRunLedger, type StandaloneWorkItemState,
 } from './standalone-work-item-plan';
 import {
   reserveWorkerAttempt, verifyStandaloneWorkerAttempts, workerConfirmation, workerFailureHash,
@@ -123,13 +127,32 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     return runPath(this.createCtx(), projectId, runId);
   }
 
-  /** Persist the prepared standalone run in this store's scoped ledger. No Worker starts here. */
-  async createStandaloneRunLedger(definitionId: string, runId: string): Promise<StandaloneRunLedger> {
+  private async requireSupportedStandaloneBinding(
+    definitionId: string, runId: string, capabilities?: CollaborationExecutionCapabilities,
+  ): Promise<AgentCollaborationRunBinding> {
     const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
     if (!binding) throw new Error('协作运行绑定不存在');
+    const steps = binding.plan.levels.flat();
+    if (steps.some((step) => step.execution?.mode === 'forEach')) {
+      // Topological order can differ from the published field paths. Keep the frozen values.
+      const source = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion, this.dataRoot);
+      const byId = new Map(steps.map((step) => [step.deliveryId, step]));
+      if (!source || source.deliveries.length !== steps.length || source.deliveries.some(({ id }) => !byId.has(id))) {
+        throw new Error('协作运行绑定与已发布契约不一致');
+      }
+      assertStandaloneExecutionSupported(source.deliveries.map(({ id }) => byId.get(id)!), capabilities);
+    }
+    return binding;
+  }
+
+  /** Trusted host capabilities allow preparing a snapshot only. No Worker starts here. */
+  async createStandaloneRunLedger(
+    definitionId: string, runId: string, capabilities?: CollaborationExecutionCapabilities,
+  ): Promise<StandaloneRunLedger> {
+    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId, capabilities);
     const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, binding.scope, runId);
     return this.mutationLock.withLock(runId, async () => {
-      try { return await this.inspectStandaloneRun(definitionId, runId); }
+      try { return await this.readStandaloneLedger(binding); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
@@ -154,6 +177,17 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   async inspectStandaloneRunWithBinding(definitionId: string, runId: string) {
     const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
     if (!binding) throw new Error('协作运行绑定不存在');
+    return { binding, ledger: await this.readStandaloneLedger(binding) };
+  }
+
+  /** The ordinary Worker path cannot dispatch a forEach parent, even with a prepared ledger. */
+  async inspectStandaloneRunForExecution(definitionId: string, runId: string) {
+    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
+    return { binding, ledger: await this.readStandaloneLedger(binding) };
+  }
+
+  private async readStandaloneLedger(binding: AgentCollaborationRunBinding): Promise<StandaloneRunLedger> {
+    const { runId, scope: { definitionId } } = binding;
     const filePath = resolveCollaborationRunLedgerPath(this.dataRoot, binding.scope, runId);
     const snapshot = JSON.parse(await fs.readFile(filePath, 'utf8')) as StandaloneRunLedger;
     if (snapshot.runId !== runId || snapshot.scope?.kind !== 'agent-collaboration'
@@ -161,7 +195,10 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       || snapshot.definitionVersion !== binding.definitionVersion
       || !['prepared', 'running', 'completed'].includes(snapshot.status) || !Number.isSafeInteger(snapshot.revision)
       || !Array.isArray(snapshot.operations) || !Array.isArray(snapshot.workItems)
-      || JSON.stringify(snapshot.workItems.map(standalonePlanFromState)) !== JSON.stringify(planStandaloneWorkItems(binding))) {
+      || !isDeepStrictEqual(
+        snapshot.workItems.map(standalonePlanFromState),
+        JSON.parse(JSON.stringify(planStandaloneWorkItems(binding))),
+      )) {
       throw new Error('独立协作账本与冻结绑定不一致');
     }
     verifyStandaloneWorkerAttempts(snapshot);
@@ -170,7 +207,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         || item.requiresHitl && item.approvalReceipt?.decision !== 'approve'))) {
       throw new Error('独立协作账本缺少交付验收回执');
     }
-    return { binding, ledger: snapshot };
+    return snapshot;
   }
 
   async listStandaloneRuns(definitionId: string): Promise<StandaloneRunLedger[]> {
@@ -220,6 +257,15 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     finally { await fs.rm(temporary, { force: true }); }
   }
 
+  private async mutateStandaloneRun<T>(
+    { definitionId, runId }: { definitionId: string; runId: string },
+    mutate: (current: StandaloneRunLedger) => Promise<T>,
+  ): Promise<T> {
+    // Check the immutable binding before creating a lock file. Read mutable state only under lock.
+    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
+    return this.mutationLock.withLock(runId, async () => mutate(await this.readStandaloneLedger(binding)));
+  }
+
   async claimStandaloneWorkItem(input: {
     definitionId: string;
     runId: string;
@@ -237,8 +283,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > 300_000) {
       throw new TypeError('Invalid standalone WorkItem lease');
     }
-    return this.mutationLock.withLock(input.runId, async () => {
-      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+    return this.mutateStandaloneRun(input, async (current) => {
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
       if (previous) {
         if (previous.kind !== 'claim' || previous.workItemId !== input.workItemId
@@ -286,8 +331,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     definitionId: string; runId: string; workItemId: string; claimOperationId: string;
     assignedAgentId: string; sessionId: string;
   }): Promise<void> {
-    await this.mutationLock.withLock(input.runId, async () => {
-      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+    await this.mutateStandaloneRun(input, async (current) => {
       const item = current.workItems.find((entry) => entry.id === input.workItemId);
       const attempt = item?.workerAttempts?.at(-1);
       const now = this.clock();
@@ -327,8 +371,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       claimOperationId: input.claimOperationId, payloadHash: input.payloadHash,
       evidenceText: input.evidenceText, workerSessionId: input.workerSessionId,
     })).digest('hex');
-    return this.mutationLock.withLock(input.runId, async () => {
-      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+    return this.mutateStandaloneRun(input, async (current) => {
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
       if (previous) {
         if (previous.kind !== 'submit' || previous.workItemId !== input.workItemId
@@ -402,8 +445,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const reason = input.reason.trim().slice(0, 2_000);
     nonEmpty(reason, 'reason');
     const requestHash = workerFailureHash(input.claimOperationId, reason);
-    return this.mutationLock.withLock(input.runId, async () => {
-      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+    return this.mutateStandaloneRun(input, async (current) => {
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
       if (previous) {
         if (previous.kind !== 'failure' || previous.workItemId !== input.workItemId
@@ -446,8 +488,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       payloadHash: input.payloadHash, approverName: input.approverName,
       decision: input.decision, note: input.note,
     })).digest('hex');
-    return this.mutationLock.withLock(input.runId, async () => {
-      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+    return this.mutateStandaloneRun(input, async (current) => {
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
       if (previous) {
         if (previous.kind !== 'decision' || previous.workItemId !== input.workItemId

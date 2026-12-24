@@ -79,7 +79,7 @@ async function runStandaloneWorkItem(
   root: string,
   ports: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
-  const { binding, ledger: before } = await store.inspectStandaloneRunWithBinding(input.definitionId, input.runId);
+  const { binding, ledger: before } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
