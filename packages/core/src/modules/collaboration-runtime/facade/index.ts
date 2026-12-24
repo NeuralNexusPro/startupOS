@@ -107,6 +107,13 @@ export type {
   StandaloneBatch, StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneWorkItemState,
 } from './standalone-work-item-plan';
 export {
+  isStandaloneBatchProgressQuery, readStandaloneBatchProgress, isStandaloneBatchCandidateQuery, readStandaloneBatchCandidate,
+  type StandaloneBatchObserverScope, type StandaloneBatchWorkbench, type StandaloneBatchProgressAccess,
+  type StandaloneBatchProgressQuery, type StandaloneBatchProgressCursor, type StandaloneBatchProgress,
+  type StandaloneBatchProgressCounts, type StandaloneBatchProgressItem, type StandaloneBatchProgressResult,
+  type StandaloneBatchArtifact, type StandaloneBatchCandidateQuery, type StandaloneBatchCandidateResult,
+} from './standalone-batch-progress';
+export {
   assertCollaborationArtifactIdentifier,
   collaborationArtifactPath,
   createCollaborationArtifactRef,

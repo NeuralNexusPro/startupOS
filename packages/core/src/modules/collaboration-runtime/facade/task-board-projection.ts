@@ -14,6 +14,7 @@ import type {
   WorkItemHitlRequest,
   WorkItemStatus,
 } from "./contract-execution-types";
+import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
 export type SupervisorTaskBoardStatus = WorkItemStatus | "planned";
@@ -207,11 +208,8 @@ async function standaloneGroup(
           const latest = row.workerAttempts?.at(-1);
           const previous = row.workerAttempts?.filter(entry => entry !== latest && entry.confirmedAt);
           return {
-            itemId: row.itemId, ordinal: row.ordinal, digest: row.digest, revision: row.revision,
-            displayName: row.displayName.replace(/acb-[a-f0-9]{32}/gi, '…'),
-            ...(latest ? { attemptId: latest.attemptId } : {}),
+            ...currentBatchRow(row), digest: row.digest,
             ...(previous?.length ? { previousAttemptIds: previous.map(entry => entry.attemptId) } : {}),
-            artifactRefs: latest?.submission?.receipt.outputs.map(file => file.ref) ?? [],
           };
         }) } : {}),
         ...(request ? { requestId: request.requestId } : {}),

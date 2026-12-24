@@ -10,7 +10,10 @@ import type {
   ProjectTaskSubscriptionTermination,
 } from '@originos/core/lib/features/project';
 
-import { IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult } from './ipc-protocol';
+import {
+  IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult,
+  type StandaloneBatchProgressCommand, type StandaloneBatchProgressReply,
+} from './ipc-protocol';
 
 type IpcListener = (...args: unknown[]) => void;
 type ProjectTaskListener = (
@@ -81,6 +84,7 @@ function subscribeAssistant(
 
 function assertGenericChannel(channel: string): void {
   if (typeof channel !== 'string' || channel === IPC_CHANNELS.COLLAB_WORKER_SESSION_READ
+    || channel === IPC_CHANNELS.COLLAB_BATCH_PROGRESS_READ
     || channel === IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH) {
     throw new Error('Unsupported IPC channel');
   }
@@ -89,6 +93,14 @@ function assertGenericChannel(channel: string): void {
 const electronApi = {
   isElectron: true,
   collaboration: {
+    async readStandaloneBatchProgress(command: StandaloneBatchProgressCommand): Promise<StandaloneBatchProgressReply> {
+      if (arguments.length !== 1) return { status: 'unavailable' };
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_BATCH_PROGRESS_READ, command);
+      } catch {
+        return { status: 'unavailable' };
+      }
+    },
     async dispatchStandaloneBatch(command: StandaloneBatchCommand): Promise<StandaloneBatchResult> {
       try {
         return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH, command);

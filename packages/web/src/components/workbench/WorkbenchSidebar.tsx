@@ -5,10 +5,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import { validateSessionPresentationNavigation, type SessionPresentationArtifactView, type SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
 import { ExternalLink, Loader2, PanelRight, PanelRightClose, RefreshCw, X } from 'lucide-react';
 
+import { loadedAgentViewer } from '@/services/conversation-workbench';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
 
 import { WorkspaceWindow } from '@/components/os/workspace';
 
+import { BatchWorkbench, type BatchWorkbenchProps } from './BatchWorkbench';
 import { getWorkbenchArtifactRenderer, type WorkbenchRendererResource } from './renderer-registry';
 
 import type { WorkerSessionPreview } from '@/services/agent-collaboration/board';
@@ -46,16 +48,6 @@ function isAllowedWorkbenchUrl(value: string): boolean {
   } catch {
     return false;
   }
-}
-
-// Browsers can dispatch load for HTTP errors. Our sandbox even serves the
-// missing-app page as HTML with status 200.
-function loadedWorkerViewer(frame: HTMLIFrameElement, url: string): boolean {
-  const doc = frame.contentDocument;
-  if (!doc || doc.URL !== new URL(url, window.location.origin).href
-    || doc.contentType !== 'text/html' || doc.title === '暂无应用') { return false; }
-  const navigation = doc.defaultView?.performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
-  return !navigation?.responseStatus || navigation.responseStatus < 400;
 }
 
 const SameOriginFrame = ({ view, reloadToken, workerModel }: {
@@ -97,7 +89,7 @@ const SameOriginFrame = ({ view, reloadToken, workerModel }: {
         className="h-full w-full border-0"
         onLoad={({ currentTarget }) => {
           clearLoadTimeout();
-          if (workerModel && !loadedWorkerViewer(currentTarget, view.url)) {
+          if (workerModel && !loadedAgentViewer(currentTarget, view.url)) {
             setFailed(true);
             return;
           }
@@ -178,7 +170,8 @@ interface WorkerWorkbenchProps {
   readOnlyPreview: WorkerSessionPreview;
 }
 
-export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps): JSX.Element => {
+export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps | BatchWorkbenchProps): JSX.Element => {
+  if ('batch' in props) { return <BatchWorkbench key={JSON.stringify(props.batch)} {...props} />; }
   return 'readOnlyPreview' in props ? <WorkerWorkbench {...props} /> : <ConversationWorkbench {...props} />;
 };
 

@@ -1,4 +1,18 @@
 import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+import type {
+  StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
+} from '@originos/core/modules/collaboration-runtime/facade';
+
+export type StandaloneBatchProgressCommand =
+  | { action: 'progress'; query: StandaloneBatchProgressQuery }
+  | { action: 'grant'; query: StandaloneBatchCandidateQuery }
+  | { action: 'file'; ticket: string };
+
+export type StandaloneBatchProgressReply =
+  | { status: 'unavailable' }
+  | (Extract<StandaloneBatchProgressResult, { status: 'available' }> & { agentId: string })
+  | { status: 'available'; ticket: string; expiresAt: number }
+  | { status: 'available'; bytes: Uint8Array };
 
 export type StandaloneBatchCommand =
   | ({ action: 'launch' } & BoardLaunchRequest)
@@ -168,6 +182,7 @@ export const IPC_CHANNELS = {
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
   COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
+  COLLAB_BATCH_PROGRESS_READ: 'collaboration:batch-progress:read',
   COLLAB_STANDALONE_BATCH_DISPATCH: 'collaboration:standalone-batch:dispatch',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',

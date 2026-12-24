@@ -4,7 +4,7 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB11-T1 | 续租、取消和重启核对 | [`recover-standalone-batch-attempts`](../../../../openspec/changes/recover-standalone-batch-attempts/proposal.md) | [已批准，待实施](../../../../openspec/changes/recover-standalone-batch-attempts/tasks.md) | AC3–6 |
+| ACB11-T1 | 续租、取消和重启核对 | [`recover-standalone-batch-attempts`](../../../../openspec/changes/recover-standalone-batch-attempts/proposal.md) | [实施中](../../../../openspec/changes/recover-standalone-batch-attempts/tasks.md) | AC3–6 |
 | ACB11-T2 | 只重试或补充指定项并完成全流程验收 | [`resume-individual-collaboration-items`](../../../../openspec/changes/resume-individual-collaboration-items/proposal.md) | [已批准，待实施](../../../../openspec/changes/resume-individual-collaboration-items/tasks.md) | AC1–2、AC5、AC7 |
 
 ## ACB11-T1 续租、取消和重启核对

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { openLocalFile } from '@originos/core/lib/integrations/electron/local-fs';
 import { getCollaborationTopology, createCollaborationSession, executeCollaborationSession } from '@originos/core/lib/integrations/electron/services/collaboration';
@@ -32,6 +32,7 @@ import { Button } from '@/components/ui/button';
 import { ChatComposerLayout, ChatComposerSpacer } from '@/components/ui/chat-composer-layout';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
 import { MarkdownContent, AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } from '@/components/ui/chat-message';
+import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
 
 import { boardTasks, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
@@ -266,6 +267,13 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   const selectedRun = runs.detail ?? (!runs.selected && currentProject?.standaloneRun ? { ...currentProject.standaloneRun, tasks: currentProject.tasks } : undefined);
   const drawer = useTaskDrawer(selectedRun, projection, runs.selected ? runs.accessLost : accessLost);
   const selectedTask = drawer.task;
+  const batchTrigger = useRef<HTMLButtonElement>();
+  const batchEntry = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (drawer.batchView || !batchTrigger.current) {return;}
+    (batchTrigger.current.isConnected ? batchTrigger.current : batchEntry.current)?.focus({ preventScroll: true });
+    batchTrigger.current = undefined;
+  }, [drawer.batchView]);
   const catalog = useMemo(() => {
     const converted = new Set(projection?.projects.flatMap(project => project.standaloneRun ? [runKey(project.standaloneRun)] : []));
     return [...(projection?.standaloneRuns ?? []), ...history].filter(run => {
@@ -452,7 +460,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   </>;
 
   const board = (
-    <div hidden={Boolean(drawer.viewer)} className={drawer.viewer ? undefined : 'contents'}>
+    <div hidden={Boolean(drawer.viewer || drawer.batchView)} className={drawer.viewer || drawer.batchView ? undefined : 'contents'}>
       <div className={!compose ? 'hidden' : compact ? 'absolute inset-0 z-20' : 'w-80 shrink-0'}>
         <TaskConversation open={compose} scope={initialProjectId} preferred={preferred} onClose={closeConversation} onBuild={onBuild}
           onAccepted={accepted} generation={generation.current} />
@@ -574,8 +582,17 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           key={drawer.selection?.key}
           task={selectedTask}
           run={drawer.selection?.run}
-          workerEntry={selectedTask.source === 'standalone' && <WorkerSessionEntry
-            task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
+          workerEntry={selectedTask.source === 'standalone' && <div ref={batchEntry} tabIndex={-1} className="space-y-3">
+            <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />
+            {drawer.batches.map(view => <Button type="button" variant="outline" size="sm" className="max-w-full"
+              key={view.batch.query.workItemId} onClick={event => {
+                batchTrigger.current = event.currentTarget;
+                drawer.showBatch(view);
+              }}>
+              <span className="truncate">打开批次工作台 · {view.title}</span>
+            </Button>)}
+            {drawer.reviewChanged && <p role="status" className="text-xs text-yellow-600">结果已更新，请关闭详情并重新打开核对。</p>}
+          </div>}
           onClose={drawer.close}
           onResolveHitl={async (answer, isNote) => {
             if (!selectedTask.runId) {return false;}
@@ -611,6 +628,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     <main ref={root} className="task-board-surface relative flex h-full min-h-0 overflow-hidden bg-background text-foreground" aria-label="任务看板">
       {board}
       {drawer.viewer && <WorkerSessionPanel view={drawer.viewer} onBack={drawer.back} />}
+      {drawer.batchView && <WorkbenchSidebar {...drawer.batchView} onBack={drawer.back} />}
     </main>
   );
 }
