@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
 import {
-  originOSStandaloneWorker, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+  executeStandaloneItemWorker, originOSStandaloneWorker,
+  type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
 } from './standalone-agent-worker';
+import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
+import type { StandaloneItemHost } from './standalone-item-tool';
 import { isBatchDispatcher } from './standalone-batch-ledger';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
@@ -171,5 +175,57 @@ async function runStandaloneWorkItem(
       });
     }
     throw error;
+  }
+}
+
+/** Implemented by the claim owner. No default ports: a materialized row alone is not a claim. */
+export interface StandaloneItemExecutionPorts {
+  readonly host: StandaloneItemHost;
+  readonly resolveIdentity?: StandaloneRunExecutionPorts['resolveIdentity'];
+  /** Return just the live claim and, after durable confirmation, its actual session. Expired claims return null. */
+  currentClaim(target: StandaloneItemClaim): Promise<(StandaloneItemClaim & { readonly sessionId?: string }) | null>;
+  confirmSession(claim: StandaloneItemClaim, sessionId: string): Promise<void>;
+}
+
+/** ACB.9 owns claim/lease transitions. The caller must still fence submission in the ledger lock. */
+export async function executeStandaloneBatchItem(
+  store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution'>,
+  input: StandaloneItemClaim, ports: StandaloneItemExecutionPorts, root = getDataRoot(),
+) {
+  const claim = Object.freeze({ ...input });
+  const sessionId = standaloneItemSessionId(claim);
+  const { definitionId, runId, workItemId, itemId } = claim;
+  const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
+  const parent = ledger.workItems.find(item => item.id === workItemId);
+  const row = parent?.batch?.items.find(item => item.itemId === itemId);
+  const step = binding.plan.levels.flat().find(candidate => candidate.deliveryId === parent?.deliveryId);
+  if (!parent || !row || ledger.status !== 'running' || parent.status !== 'running'
+    || row.revision !== claim.itemRevision || step?.execution?.mode !== 'forEach'
+    || step.agentId !== parent.assignedAgentId || step.agentType !== parent.agentType
+    || !parent.dependsOn.every(id => ledger.workItems.some(item => item.id === id && item.status === 'completed'))) {
+    throw new Error('逐项执行与冻结计划或子项版本不一致');
+  }
+  const host = ports.host;
+  if (!host || host.userId !== parent.batch?.source.userId || typeof host.authorize !== 'function'
+    || typeof host.isIsolatedTool !== 'function' || typeof ports.confirmSession !== 'function'
+    || typeof ports.currentClaim !== 'function') {
+    throw new Error('逐项执行缺少有效认领或隔离授权');
+  }
+  const attempt = standaloneItemAttempt(ledger, claim, sessionId, host.toolName);
+  try {
+    if (!isDeepStrictEqual(await ports.currentClaim(claim), claim)) throw new Error('逐项认领无效');
+    const identity = await (ports.resolveIdentity ?? defaultPorts.resolveIdentity)(parent);
+    return await executeStandaloneItemWorker({
+      root, identity, attempt, host, item: { assignedAgentId: step.agentId, agentType: step.agentType },
+      confirmSession: actual => ports.confirmSession(claim, actual),
+      async assertCurrent() {
+        if (!isDeepStrictEqual(await ports.currentClaim(claim), { ...claim, sessionId })) {
+          throw new Error('逐项 Worker 已失去当前执行权');
+        }
+      },
+    });
+  } catch {
+    // Launcher, grant and tool failures may include private paths and session identifiers.
+    throw new Error('逐项 Worker 的认领、授权、执行尝试或文件回执无效');
   }
 }

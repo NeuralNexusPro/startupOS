@@ -4,6 +4,11 @@ import path from 'node:path';
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
+import {
+  standaloneItemEvidence, standaloneItemScope, verifyStandaloneItemReceipt,
+  type StandaloneItemAttempt, type StandaloneItemReceipt,
+} from './standalone-item-receipt';
+import { checkStandaloneItemFiles, prepareStandaloneItemTool, type StandaloneItemHost } from './standalone-item-tool';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState } from './standalone-work-item-plan';
@@ -75,7 +80,12 @@ function messageText(message: unknown): string {
       ? (block as { text: string }).text : '').join('');
 }
 
-function verifyWorkerOwner(request: StandaloneWorkerRequest, launched: LaunchResult, runtimeOwner?: string): void {
+interface WorkerOwner {
+  readonly identity: StandaloneWorkerIdentity;
+  readonly item: Pick<StandaloneWorkItemState, 'assignedAgentId' | 'agentType'>;
+}
+
+function verifyWorkerOwner(request: WorkerOwner, launched: LaunchResult, runtimeOwner?: string): void {
   const { assignedAgentId, agentType } = request.item;
   // RoleAgent omits the optional entry metadata. A reused runtime still belongs to its original Agent.
   if ([launched.entryId, launched.projectId, runtimeOwner].some((id) => id !== undefined && id !== assignedAgentId)
@@ -83,6 +93,27 @@ function verifyWorkerOwner(request: StandaloneWorkerRequest, launched: LaunchRes
     || launched.agentType !== undefined && launched.agentType !== agentType) {
     throw new Error('独立协作 Worker 启动身份不一致');
   }
+}
+
+async function launchWorker(request: WorkerOwner, sessionId: string, userId?: string) {
+  const { launch } = await import('../../../lib/features/services/launcher');
+  const server = await import('../../../lib/features/agent/server');
+  const { agentManager } = server;
+  const launched = await launch({
+    ...(userId === undefined ? {} : { userId }),
+    entryId: request.identity.entryId,
+    entryType: request.identity.entryType,
+    sessionId,
+    isWindowBound: false,
+  });
+  if (!launched.success || launched.sessionId !== sessionId) {
+    throw new Error(launched.error || '独立协作 Worker 启动失败');
+  }
+  const agent = agentManager.getAgent(sessionId);
+  if (!agent) throw new Error('独立协作 Worker 会话不存在');
+  const runtime = agentManager.getStats?.().sessions.find((entry) => entry.sessionId === sessionId);
+  verifyWorkerOwner(request, launched, runtime?.projectId);
+  return { server, agent, launched };
 }
 
 // A deserialized Worker return, even with correct hashes, cannot establish live tool provenance.
@@ -121,23 +152,8 @@ async function executeWorker(
     throw new Error('分发工具缺少有效的 Worker 执行尝试');
   }
   await fs.mkdir(request.artifactRoot, { recursive: true });
-  const { launch } = await import('../../../lib/features/services/launcher');
-  const server = await import('../../../lib/features/agent/server');
-  const { agentManager, agentSessionService } = server;
-  const launched = await launch({
-    ...(batch ? { userId: batch.userId } : {}),
-    entryId: request.identity.entryId,
-    entryType: request.identity.entryType,
-    sessionId,
-    isWindowBound: false,
-  });
-  if (!launched.success || launched.sessionId !== sessionId) {
-    throw new Error(launched.error || '独立协作 Worker 启动失败');
-  }
-  const agent = agentManager.getAgent(sessionId);
-  if (!agent) throw new Error('独立协作 Worker 会话不存在');
-  const runtime = agentManager.getStats?.().sessions.find((entry) => entry.sessionId === sessionId);
-  verifyWorkerOwner(request, launched, runtime?.projectId);
+  const { server, agent, launched } = await launchWorker(request, sessionId, batch?.userId);
+  const { agentSessionService } = server;
   await request.onSessionStarted?.(launched.sessionId);
   const prompt = buildStandaloneWorkerPrompt(request);
   const state = await agent.getSessionState();
@@ -192,4 +208,108 @@ async function executeWorker(
     .map(messageText).find((text) => text.trim())?.trim() ?? '';
   if (!evidenceText) throw new Error('Worker 未产生可审阅的交付证据');
   return { sessionId, evidenceText };
+}
+
+const capturedItems = new WeakSet<StandaloneItemReceipt>();
+
+export function isCapturedStandaloneItemReceipt(value: unknown): value is StandaloneItemReceipt {
+  return capturedItems.has(value as StandaloneItemReceipt);
+}
+
+export interface StandaloneItemWorkerResult {
+  readonly sessionId: string;
+  readonly evidenceText: string;
+  readonly receipt: StandaloneItemReceipt;
+}
+
+/** First submission only. Keep the original capability for conflict retries of this exact attempt. */
+export function verifyCapturedStandaloneItemResult(
+  value: unknown, attempt: StandaloneItemAttempt,
+): StandaloneItemReceipt {
+  if (!value || typeof value !== 'object' || !('receipt' in value) || !('sessionId' in value)
+    || !('evidenceText' in value)) throw new Error('缺少逐项 Worker 结果');
+  const { receipt, sessionId, evidenceText } = value;
+  if (!isCapturedStandaloneItemReceipt(receipt) || sessionId !== attempt.sessionId
+    || evidenceText !== standaloneItemEvidence(receipt)) throw new Error('缺少可信逐项工具回执');
+  verifyStandaloneItemReceipt(receipt, attempt, receipt.evidenceHash);
+  return receipt;
+}
+
+interface StandaloneItemWorkerRequest extends WorkerOwner {
+  readonly root: string;
+  readonly attempt: StandaloneItemAttempt;
+  readonly host: StandaloneItemHost;
+  confirmSession(sessionId: string): Promise<void>;
+  assertCurrent(): Promise<void>;
+}
+
+/** Dedicated session. Neither the task text, the dispatcher evidence nor sibling files are tool arguments. */
+export async function executeStandaloneItemWorker(
+  request: StandaloneItemWorkerRequest,
+): Promise<StandaloneItemWorkerResult> {
+  const { attempt, root, host, identity, item } = request;
+  const { userId, assignedAgentId, sessionId, toolName } = attempt;
+  if (identity.entryId !== assignedAgentId || item.assignedAgentId !== assignedAgentId
+    || identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')
+    || userId !== host.userId || toolName !== host.toolName || typeof host.isIsolatedTool !== 'function') {
+    throw new Error('逐项 Worker 身份或隔离授权不匹配');
+  }
+  const { server, agent, launched } = await launchWorker(request, sessionId, userId);
+  const state = await agent.getSessionState();
+  if (state.sessionId !== sessionId || state.messages.length || agent.isBusy()
+    || state.projectContext?.userId !== undefined && state.projectContext.userId !== userId) {
+    throw new Error('逐项 Worker 需要本次执行的独立新会话');
+  }
+  const recorder = await server.agentSessionService.beginWorkerHistory({
+    sessionId, agentId: assignedAgentId, agentType: item.agentType, userId,
+  });
+  await request.confirmSession(launched.sessionId);
+  await request.assertCurrent();
+  const original = [...agent.getTools()];
+  const selected = original.filter(tool => tool.name === toolName);
+  const tool = selected[0];
+  const execute = tool?.execute;
+  if (selected.length !== 1 || !tool || agent.isBusy() || !execute || host.isIsolatedTool(execute) !== true) {
+    throw new Error('逐项工具缺少隔离能力');
+  }
+  let invocation: Awaited<ReturnType<typeof prepareStandaloneItemTool>> | undefined;
+  let receipt: StandaloneItemReceipt;
+  try {
+    // Pin the attested implementation. The capture wrapper exposes only an empty parameter schema.
+    agent.setTools([{ ...tool, name: toolName, label: toolName, execute }]);
+    receipt = await server.captureAgentToolReceipt(agent, {
+      toolName, prompt: `仅调用一次 ${toolName} 处理本项已授权的输入并提交全部文件，无需参数。`,
+      observe(event) {
+        if ((event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
+          && event.toolName === toolName && !/acb-[a-f0-9]{32}/i.test(event.toolCallId)) {
+          recorder.observe(event.type === 'tool_execution_end'
+            ? { ...event, result: { content: [], details: {} } } : event);
+        }
+      },
+      async prepare(toolCallId, signal) {
+        try {
+          await request.assertCurrent();
+          invocation = await prepareStandaloneItemTool(root, host, standaloneItemScope(attempt, toolCallId), signal);
+          await request.assertCurrent();
+          return invocation;
+        } catch {
+          throw new Error('未获准读取本次输入或写入本次产物');
+        }
+      },
+    });
+  } finally {
+    agent.setTools(original);
+    await invocation?.close();
+    // Never publish free-form model text, private tool results or the reserved session ID.
+    await recorder.flush([]);
+  }
+  if (server.agentManager.getAgent(sessionId) !== agent || (await agent.getSessionState()).sessionId !== sessionId) {
+    throw new Error('逐项 Worker 实际会话已变更');
+  }
+  await request.assertCurrent();
+  const checked = await checkStandaloneItemFiles(root, host, receipt, attempt, receipt.evidenceHash);
+  await checked.recheck();
+  await request.assertCurrent();
+  capturedItems.add(receipt);
+  return Object.freeze({ sessionId, receipt, evidenceText: standaloneItemEvidence(receipt) });
 }
