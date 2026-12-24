@@ -73,7 +73,9 @@ jobs:
         env:
           ORIGINOS_WINDOWS_SHORT_ZIP: "1"
 
-      - run: pnpm --filter @originos/desktop verify:workspace-upload
+      - name: Verify Windows workspace upload IPC smoke
+        timeout-minutes: 5
+        run: pnpm --filter @originos/desktop verify:workspace-upload
 
       - name: Build Windows packages
         working-directory: packages/desktop

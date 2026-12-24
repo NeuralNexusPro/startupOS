@@ -157,9 +157,10 @@ export class AgentManager {
       debug: config?.debug ?? false,
     };
 
-    // Start cleanup interval
+    // Start cleanup interval without keeping short-lived Node.js scripts alive
     if (typeof setInterval !== 'undefined') {
-      setInterval(() => this.cleanup(), 60 * 1000); // Cleanup every minute
+      const cleanupTimer = setInterval(() => this.cleanup(), 60 * 1000); // Cleanup every minute
+      (cleanupTimer as { unref?: () => unknown }).unref?.();
     }
   }
 

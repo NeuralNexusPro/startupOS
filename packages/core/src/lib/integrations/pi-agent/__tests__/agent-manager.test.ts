@@ -50,6 +50,19 @@ describe('AgentManager idle cleanup', () => {
     expect(entries.has('active')).toBe(true);
     expect(destroy).not.toHaveBeenCalled();
   });
+
+  it('unrefs the periodic cleanup interval so short-lived scripts can exit', () => {
+    const unref = vi.fn();
+    const timer = { unref } as unknown as ReturnType<typeof setInterval>;
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockReturnValue(timer);
+    try {
+      new AgentManager();
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 60 * 1000);
+      expect(unref).toHaveBeenCalledOnce();
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
 });
 
 describe('AgentManager cognitive sync', () => {
