@@ -1,48 +1,17 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { z } from 'zod';
 
-import { collaborationIdPattern } from '../../../lib/features/agent-collaboration/editor';
-import { IDENTIFIER } from './contract-execution-shared';
+import {
+  attemptSchema, claimSchema, detailsSchema, digest, locatorSchema, receiptSchema, sourceSchema,
+  type StandaloneItemAttempt, type StandaloneItemClaim, type StandaloneItemFile, type StandaloneItemLocator,
+  type StandaloneItemOutput, type StandaloneItemReceipt, type StandaloneItemScope,
+} from './standalone-item-schema';
 import type { StandaloneRunLedger } from './standalone-work-item-plan';
 
-const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const id = z.string().regex(collaborationIdPattern);
-const operation = z.string().max(256).regex(IDENTIFIER).refine(s => !s.includes('..'));
-const label = z.string().max(255).refine(s => !!s.trim() && !/[\\/:\p{Cc}]/u.test(s) && s !== '.' && s !== '..');
-const opaque = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/).refine(s => !s.includes('..'));
-const toolId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).refine(s => !/acb-[a-f0-9]{32}/i.test(s));
-const claimSchema = z.object({
-  definitionId: id, runId: id, workItemId: operation, itemId: z.string().regex(/^item-[0-9a-f]{64}$/),
-  attemptId: operation, claimOperationId: operation, itemRevision: z.number().int().safe().nonnegative(),
-}).strict();
-const attemptSchema = claimSchema.extend({
-  userId: label, assignedAgentId: label, sessionId: z.string().regex(/^acb-[a-f0-9]{32}$/), toolName: toolId,
-  batchId: opaque, manifestDigest: digest, input: z.object({
-    kind: z.enum(['attachment', 'directory']), ref: opaque,
-  }).strict().readonly(),
-  sourceKey: digest, inputRef: opaque, digest,
-}).strict();
-const sourceSchema = attemptSchema.extend({ toolCallId: toolId }).strict().readonly();
-const fileSchema = z.object({
-  bytes: z.number().int().safe().nonnegative(), digest, version: digest,
-}).strict();
-const outputSchema = fileSchema.extend({
-  ref: z.string().regex(/^file-[a-f0-9]{64}$/),
-  displayName: label.refine(s => !/acb-[a-f0-9]{32}/i.test(s)),
-}).strict().readonly();
-const detailsSchema = z.object({
-  source: sourceSchema, input: fileSchema.readonly(), outputs: z.array(outputSchema).nonempty().readonly(),
-}).strict();
-const receiptSchema = detailsSchema.extend({ schemaVersion: z.literal(1), evidenceHash: digest }).strict().readonly();
-
-/** Revision at claim time. Confirming the session or advancing siblings does not change this value. */
-export type StandaloneItemClaim = Readonly<z.infer<typeof claimSchema>>;
-export type StandaloneItemAttempt = Readonly<z.infer<typeof attemptSchema>>;
-export type StandaloneItemScope = z.infer<typeof sourceSchema>;
-export type StandaloneItemReceipt = z.infer<typeof receiptSchema>;
-export type StandaloneItemOutput = z.infer<typeof outputSchema>;
-export type StandaloneItemFile = StandaloneItemReceipt['input'];
+export type {
+  StandaloneItemAttempt, StandaloneItemClaim, StandaloneItemFile, StandaloneItemLocator,
+  StandaloneItemOutput, StandaloneItemReceipt, StandaloneItemScope,
+} from './standalone-item-schema';
 
 function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -50,6 +19,12 @@ function hash(value: unknown): string {
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项工具回执与原始输入、执行尝试或证据不一致');
+}
+
+export function parseStandaloneItemLocator(value: unknown): StandaloneItemLocator {
+  const parsed = locatorSchema.safeParse(value);
+  check(parsed.success);
+  return parsed.data;
 }
 
 /** Reservation only. The launcher and claim owner must both confirm the real session before use. */
@@ -61,14 +36,15 @@ export function standaloneItemSessionId(claim: StandaloneItemClaim): string {
 
 /** Derive from an inspected ledger and an independently verified claim, never from the submitted JSON. */
 export function standaloneItemAttempt(
-  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, sessionId: string, toolName: string,
+  ledger: StandaloneRunLedger, claim: StandaloneItemClaim, sessionId: string, toolName: string, ordinal?: number,
 ): StandaloneItemAttempt {
   const parent = ledger.workItems.find(item => item.id === claim.workItemId);
   const batch = parent?.batch;
-  const row = batch?.items.find(item => item.itemId === claim.itemId);
+  // Replay already knows the frozen ordinal. Keep it linear while still checking the canonical item ID.
+  const row = ordinal === undefined ? batch?.items.find(item => item.itemId === claim.itemId) : batch?.items[ordinal - 1];
   check(ledger.scope.definitionId === claim.definitionId && ledger.runId === claim.runId
     && parent?.execution?.mode === 'forEach' && parent.id === `${ledger.runId}:${parent.deliveryId}`
-    && batch && row && row.runId === ledger.runId && row.workItemId === parent.id
+    && batch && row && row.itemId === claim.itemId && row.runId === ledger.runId && row.workItemId === parent.id
     && parent.dependsOn.length === 1 && batch.source.workItemId === parent.dependsOn[0]
     && batch.source.runId === ledger.runId && sessionId === standaloneItemSessionId(claim));
   const { input, userId } = batch.source;
@@ -97,6 +73,11 @@ type Details = Pick<StandaloneItemReceipt, 'source' | 'input' | 'outputs'>;
 
 export function standaloneItemEvidence({ source, input, outputs }: Details): string {
   return `本项已提交 ${outputs.length} 份文件。\n回执摘要 ${hash([source, input, outputs])}`;
+}
+
+export function standaloneItemEvidenceRef(receipt: StandaloneItemReceipt): string {
+  check(digest.safeParse(receipt.evidenceHash).success);
+  return `evidence/item-${receipt.evidenceHash}.md`;
 }
 
 function evidenceHash(details: Details): string {

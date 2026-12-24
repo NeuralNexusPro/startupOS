@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
+import { verifyStandaloneItemHistory } from './standalone-item-ledger';
 import {
   standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
@@ -191,7 +192,11 @@ function verifyDispatcher(
     for (const target of ledger.workItems) {
       if (target.execution?.mode !== 'forEach' || target.dependsOn[0] !== item.id) continue;
       check(isDeepStrictEqual(ledger.operations[++index], materialization(target.id, receipt, accepted)));
-      check(isDeepStrictEqual(target.batch, frozenBatch(ledger.runId, target.id, submit.operationId, receipt)));
+      // Strip only fields independently replayed against child operations below.
+      check(target.batch && Array.isArray(target.batch.items));
+      const items = target.batch.items.map(({ workerAttempts: _attempts, ...row }) =>
+        ({ ...row, status: 'pending', revision: 0 }));
+      check(isDeepStrictEqual({ ...target.batch, items }, frozenBatch(ledger.runId, target.id, submit.operationId, receipt)));
     }
   }
   return { item, receipt };
@@ -211,13 +216,15 @@ export function verifyStandaloneBatches(ledger: StandaloneRunLedger, owner?: Own
   for (const item of ledger.workItems) {
     const operations = groups.get(item.id)!;
     if (item.execution?.mode === 'forEach') {
-      check(!item.workerReceipt && !item.approvalReceipt && !item.failureReason && !item.leaseExpiresAt);
+      check(item.machineReceipt === undefined && item.workerReceipt === undefined && item.approvalReceipt === undefined
+        && item.failureReason === undefined && item.leaseExpiresAt === undefined);
       if (item.batch === undefined) {
         check(!operations.length && item.status === 'pending');
       } else {
-        check(item.batch && operations.length === 1 && operations[0]?.kind === 'materialize'
+        check(item.batch && operations[0]?.kind === 'materialize'
           && ledger.workItems.some(upstream => upstream.id === item.dependsOn[0] && upstream.status === 'completed'
             && upstream.workerAttempts && upstream.execution?.mode !== 'forEach'));
+        verifyStandaloneItemHistory(ledger, item, operations.slice(1));
       }
     } else {
       check(item.batch === undefined);

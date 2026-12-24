@@ -121,12 +121,13 @@ export async function prepareStandaloneItemTool(
 /** Hash outside the ledger lock. The caller must recheck identity, access and current claim inside it. */
 export async function checkStandaloneItemFiles(
   root: string, host: StandaloneItemAccess, value: unknown, attempt: StandaloneItemAttempt, evidenceHash: string,
+  purpose: 'submit' | 'read' = 'submit',
 ) {
   const receipt = verifyStandaloneItemReceipt(value, attempt, evidenceHash);
   const { source, outputs } = receipt;
   const signal = new AbortController().signal;
   try {
-    const input = await authorizedInput(host, source, 'submit', signal);
+    const input = await authorizedInput(host, source, purpose, signal);
     check(input.bytes === receipt.input.bytes);
     await inspectItemFile(input.file, receipt.input, signal);
     const folder = await itemOutputDirectory(root, source);
@@ -135,7 +136,7 @@ export async function checkStandaloneItemFiles(
       receipt,
       async recheck() {
         try {
-          const current = await authorizedInput(host, source, 'submit', signal);
+          const current = await authorizedInput(host, source, purpose, signal);
           check(isDeepStrictEqual(input, current) && folder === await itemOutputDirectory(root, source));
           await recheckItemFile(input.file, receipt.input);
           for (const file of outputs) await recheckItemFile(path.join(folder, file.ref), file);

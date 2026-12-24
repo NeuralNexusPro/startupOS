@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.22
+**版本：** 2.6.23
 **日期：** 2026-12-24
 **状态：** 强制执行
 
@@ -682,6 +682,7 @@ CognitiveManager
 - 分发清单仅接纳经宿主授权且由指定工具在本次 Worker 会话内产生的结构化回执。首次提交验证实时捕获来源，重启核对原尝试与证据摘要。分发工具只能提交清单，禁止同时派发前台队列。见 [ACB.8 架构](docs/specs/epic-ACB/story-ACB.8/architecture.md)。
 - Web 旧运行接口只返回公开的计划、状态、验收与结果字段。`operations` 始终返回空数组，只有运行中的交付保留当前 `claimOperationId` 供恢复使用。不得返回会话号、尝试历史或内部确认操作，执行报错与看板失败详情同样隐藏会话标识。
 - 只有受信宿主注入 `standaloneBatchHost` 才可执行清单分发。验收成功与 `StandaloneBatch.items` 写入同一版账本，保持顶层工作项数不变。逐项父节点不持有普通 Worker 租约。重启按冻结计划复核原始清单、尝试、验收和证据，不重新扫描输入目录。公开证据引用不得包含会话号。
+- 逐项产物通过 `CollaborationExecutionStore.submitStandaloneItemResult` 绑定到已确认的子项尝试，整组引用、证据和操作在同一版账本发布。首次提交须验证实时工具回执、执行权和文件来源。查看端只传定位和文件引用。宿主通过 `standaloneItemAccess` 重新授权，使用 `readStandaloneItemResult` 核验整组，用 `readStandaloneItemFile` 读取单份已核验快照。不得用目录残留或历史尝试替代当前交付。
 - 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
 
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
@@ -1300,7 +1301,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-24（v2.6.22，限定清单验收、账本子项和重启核对）
+**最后更新：** 2026-12-24（v2.6.23，限定逐项尝试的成组登记、重放和文件授权）
+
+**历史更新：** 2026-12-24（v2.6.22，限定清单验收、账本子项和重启核对）
 
 **历史更新：** 2026-12-24（v2.6.21，限定旧运行接口与失败详情的可见字段）
 

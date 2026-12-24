@@ -132,16 +132,21 @@ function verifyItemAttempts(
   if (expected.length) {
     check(item.failureReason === expected.at(-1)?.failureReason);
   }
-  const last = operations.at(-1)?.kind;
+  // Per-item claims belong to the child replay. They advance the parent revision without
+  // creating a parent Worker, changing its running status or approving its delivery.
+  const last = operations[0]?.kind === 'materialize' ? 'materialize' : operations.at(-1)?.kind;
   if (last === 'materialize') {
-    // A batch has no parent Worker. Its only transition is the atomic upstream handoff.
-    check(operations.length === 1 && item.execution?.mode === 'forEach' && item.batch && !item.leaseExpiresAt);
+    check(item.execution?.mode === 'forEach' && item.batch && !item.leaseExpiresAt);
   }
   check((item.status === 'running') === (last === 'claim' || last === 'confirm' || last === 'materialize'));
 }
 
 function verifyTransition(operation: StandaloneRunOperation, previous?: StandaloneRunOperation): void {
-  check(!previous || previous.kind !== 'materialize');
+  if (previous?.kind === 'materialize' || previous?.itemId !== undefined) {
+    check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit'].includes(operation.kind));
+    return;
+  }
+  check(operation.itemId === undefined);
   if (operation.kind === 'claim') { return; }
   check(operation.workerAttemptId === undefined);
   switch (operation.kind) {

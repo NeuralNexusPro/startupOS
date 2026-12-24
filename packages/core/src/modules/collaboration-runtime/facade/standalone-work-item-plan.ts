@@ -4,6 +4,7 @@ import {
 } from '../../../lib/features/agent-collaboration';
 
 import type { StandaloneBatchReceipt } from './standalone-batch-manifest';
+import type { StandaloneItemReceipt } from './standalone-item-schema';
 
 export interface StandaloneWorkItemPlan {
   readonly id: string;
@@ -43,6 +44,22 @@ export interface StandaloneWorkerAttempt {
   readonly failureReason?: string;
 }
 
+/** The scheduler owns reservations and confirmations. Only a confirmed attempt can have a submission. */
+export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt, 'failureReason'> {
+  readonly itemId: string;
+  readonly itemRevision: number;
+  readonly ownerId: string;
+  readonly toolName: string;
+  readonly claimedAt: string;
+  readonly leaseExpiresAt: string;
+  readonly submission?: {
+    readonly recordedAt: string;
+    readonly evidenceRef: string;
+    readonly evidenceText: string;
+    readonly receipt: StandaloneItemReceipt;
+  };
+}
+
 export interface StandaloneBatchItem {
   readonly runId: string;
   readonly workItemId: string;
@@ -53,7 +70,9 @@ export interface StandaloneBatchItem {
   readonly inputRef: string;
   readonly digest: string;
   readonly revision: number;
-  readonly status: 'pending';
+  /** Submitted records the handoff. File availability is checked at the time of use. */
+  readonly status: 'pending' | 'running' | 'submitted';
+  readonly workerAttempts?: readonly StandaloneBatchItemAttempt[];
 }
 
 /** The submit operation keeps the original tool receipt. Only accepted entries become items. */
@@ -97,7 +116,9 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 
 export interface StandaloneRunOperation {
   readonly operationId: string;
-  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize';
+  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize'
+    | 'item-claim' | 'item-confirm' | 'item-submit';
+  readonly itemId?: string;
   readonly batchOwner?: { readonly userId: string; readonly toolName: string };
   readonly batchReceipt?: StandaloneBatchReceipt;
   readonly batchDecision?: {

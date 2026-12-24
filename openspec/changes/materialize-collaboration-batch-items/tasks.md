@@ -8,8 +8,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.8 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.8/testing.md)中本任务的 AC1–3、AC6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate materialize-collaboration-batch-items --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.8 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.8/testing.md)中本任务的 AC1–3、AC6 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate materialize-collaboration-batch-items --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -17,3 +17,5 @@
 - 1.1　提交 `1b822ed8`，功能分支对应 `d901271f`。新增 10 项覆盖两种授权来源、有效输入与排除记录、伪造和越权拒绝。提案回归 Core 141 项、Web 31 项通过。使用替代模型和分发工具，尚未接入私有资产。
 - 1.2　提交 `8423f932` 合入 `3b836bfa`，联调修复 `065f059f`。新增 20 项，包含 20 项输入的自动验收、三进程重放、清单损坏检测。修正前后均为 Core 161 项、Web 31 项通过。
 - 2.1　两个工作包已审查集成。功能分支 `76a1a2de` 联合回归 97 个文件、960 项通过，三包类型检查与基线一致。旧接口列表与详情均未带出分发会话号。已同步 Story、变更记录和公共契约。
+- 2.2　在功能分支 `5ce7cac0` 完成“通过 ACB.8 中定义的测试 case”。平台用例 C1–C6 通过，Core 191 项、Web 55 项。独立程序验证了同名子项的 Web 与桌面 IPC 会话定位和错配拒绝。环境、命令及本机旧助手的兼容限制见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.8/testing.md)。
+- 2.3　已在提案分支与功能分支执行本节五项检查。OpenSpec 严格校验、架构扫描、架构自测和 Core 导出白名单通过。Web lint 零错误，提案分支有 3558 条警告，功能分支有 3526 条。保留独立分支，不执行发布和清理。

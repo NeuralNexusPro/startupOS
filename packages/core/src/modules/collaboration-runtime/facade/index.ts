@@ -79,7 +79,13 @@ export {
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
-export { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
+export {
+  executeStandaloneBatchItem, executeStandaloneWorkItem, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
+} from './standalone-run-executor';
+export type { StandaloneItemClaim, StandaloneItemLocator, StandaloneItemReceipt, StandaloneItemScope } from './standalone-item-receipt';
+export type {
+  StandaloneItemAccess, StandaloneItemGrant, StandaloneItemHost, StandaloneItemToolParameters,
+} from './standalone-item-tool';
 export {
   isStandaloneWorkerSessionQuery, readStandaloneWorkerSession,
   type StandaloneExecutionSession, type StandaloneWorkerSessionAccess, type StandaloneWorkerSessionQuery,
@@ -87,7 +93,7 @@ export {
 } from './standalone-worker-session';
 export {
   createStandaloneBatchWorker, isCapturedStandaloneBatchReceipt, originOSStandaloneWorker,
-  type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+  type StandaloneItemWorkerResult, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
 } from './standalone-agent-worker';
 export {
   verifyStandaloneBatchReceipt, type StandaloneBatchAttempt, type StandaloneBatchCandidate,
@@ -95,7 +101,9 @@ export {
   type StandaloneBatchInput, type StandaloneBatchManifest, type StandaloneBatchReceipt, type StandaloneBatchScope,
   type StandaloneBatchToolParameters, type StandaloneBatchToolResult,
 } from './standalone-batch-manifest';
-export type { StandaloneBatch, StandaloneBatchItem, StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+export type {
+  StandaloneBatch, StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneWorkItemState,
+} from './standalone-work-item-plan';
 export {
   assertCollaborationArtifactIdentifier,
   collaborationArtifactPath,
@@ -134,6 +142,7 @@ export async function createSession(input: CreateSessionInput): Promise<Collabor
 export { getSessionTaskSnapshot } from './protocol-snapshot';
 export {
   readSupervisorTaskBoard,
+  type StandaloneBoardItem,
   type StandaloneTaskBoardRun,
   type SupervisorTaskAcceptance,
   type SupervisorTaskArtifact,

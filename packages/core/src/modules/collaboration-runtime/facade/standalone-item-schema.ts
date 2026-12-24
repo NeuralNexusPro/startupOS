@@ -1,0 +1,44 @@
+import { z } from 'zod';
+
+import { collaborationIdPattern } from '../../../lib/features/agent-collaboration/editor';
+import { IDENTIFIER } from './contract-execution-shared';
+
+export const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const id = z.string().regex(collaborationIdPattern);
+const operation = z.string().max(256).regex(IDENTIFIER).refine(s => !s.includes('..'));
+const label = z.string().max(255).refine(s => !!s.trim() && !/[\\/:\p{Cc}]/u.test(s) && s !== '.' && s !== '..');
+const opaque = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/).refine(s => !s.includes('..'));
+const toolId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).refine(s => !/acb-[a-f0-9]{32}/i.test(s));
+export const claimSchema = z.object({
+  definitionId: id, runId: id, workItemId: operation, itemId: z.string().regex(/^item-[0-9a-f]{64}$/),
+  attemptId: operation, claimOperationId: operation, itemRevision: z.number().int().safe().nonnegative(),
+}).strict();
+export const locatorSchema = claimSchema.omit({ claimOperationId: true, itemRevision: true });
+export const attemptSchema = claimSchema.extend({
+  userId: label, assignedAgentId: label, sessionId: z.string().regex(/^acb-[a-f0-9]{32}$/), toolName: toolId,
+  batchId: opaque, manifestDigest: digest, input: z.object({
+    kind: z.enum(['attachment', 'directory']), ref: opaque,
+  }).strict().readonly(),
+  sourceKey: digest, inputRef: opaque, digest,
+}).strict();
+export const sourceSchema = attemptSchema.extend({ toolCallId: toolId }).strict().readonly();
+const fileSchema = z.object({
+  bytes: z.number().int().safe().nonnegative(), digest, version: digest,
+}).strict();
+const outputSchema = fileSchema.extend({
+  ref: z.string().regex(/^file-[a-f0-9]{64}$/),
+  displayName: label.refine(s => !/acb-[a-f0-9]{32}/i.test(s)),
+}).strict().readonly();
+export const detailsSchema = z.object({
+  source: sourceSchema, input: fileSchema.readonly(), outputs: z.array(outputSchema).nonempty().readonly(),
+}).strict();
+export const receiptSchema = detailsSchema.extend({ schemaVersion: z.literal(1), evidenceHash: digest }).strict().readonly();
+
+export type StandaloneItemLocator = Readonly<z.infer<typeof locatorSchema>>;
+/** Revision at claim time. Confirming the session or advancing siblings does not change this value. */
+export type StandaloneItemClaim = Readonly<z.infer<typeof claimSchema>>;
+export type StandaloneItemAttempt = Readonly<z.infer<typeof attemptSchema>>;
+export type StandaloneItemScope = z.infer<typeof sourceSchema>;
+export type StandaloneItemReceipt = z.infer<typeof receiptSchema>;
+export type StandaloneItemOutput = z.infer<typeof outputSchema>;
+export type StandaloneItemFile = StandaloneItemReceipt['input'];

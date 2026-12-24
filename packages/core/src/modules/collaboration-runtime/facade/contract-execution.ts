@@ -73,8 +73,18 @@ import {
 import {
   reserveWorkerAttempt, verifyStandaloneWorkerAttempts, workerConfirmation, workerFailureHash,
 } from './standalone-worker-attempt';
-import { createStandaloneBatchWorker, type StandaloneWorkerPort } from './standalone-agent-worker';
-import { checkBatchFiles, type CheckedBatchDelivery } from './standalone-batch-files';
+import {
+  createStandaloneBatchWorker, verifyCapturedStandaloneItemResult,
+  type StandaloneItemWorkerResult, type StandaloneWorkerPort,
+} from './standalone-agent-worker';
+import {
+  appendStandaloneItemResult, confirmedStandaloneItem, currentStandaloneItem,
+} from './standalone-item-ledger';
+import {
+  parseStandaloneItemLocator, standaloneItemEvidence, type StandaloneItemClaim, type StandaloneItemLocator,
+} from './standalone-item-receipt';
+import { checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess } from './standalone-item-tool';
+import { checkBatchFiles, checkItemEvidenceFile, type CheckedBatchDelivery } from './standalone-batch-files';
 import {
   acceptBatchSubmission, batchDecisionHash, batchWorkerReceipt, isBatchDispatcher,
   materializeAcceptedBatch, verifyStandaloneBatches,
@@ -95,6 +105,8 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     private readonly dependencies: CollaborationExecutionDependencies & {
       /** Host-only injection. A launch capability alone never enables dispatch. */
       readonly standaloneBatchHost?: StandaloneBatchHost;
+      /** A file grant alone never enables dispatch or acquires a claim. */
+      readonly standaloneItemAccess?: StandaloneItemAccess;
     } = {},
   ) {
     const host = dependencies.standaloneBatchHost;
@@ -288,6 +300,106 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
     try { await fs.rename(temporary, filePath); }
     finally { await fs.rm(temporary, { force: true }); }
+  }
+
+  /** ACB.9 supplies a durable, confirmed claim and the captured result. No global revision precondition. */
+  async submitStandaloneItemResult(
+    claim: StandaloneItemClaim, result: StandaloneItemWorkerResult,
+  ): Promise<StandaloneRunLedger> {
+    claim = Object.freeze({ ...claim });
+    const { definitionId, runId } = claim;
+    const host = this.dependencies.standaloneItemAccess;
+    if (!host) throw new Error('缺少逐项文件授权');
+    const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
+    const before = await this.readStandaloneLedger(binding);
+    const files = await this.checkStandaloneBatchFiles(before);
+    const selected = currentStandaloneItem(before, claim, this.hostId, this.clock());
+    const previous = selected.entry.submission;
+    if (previous && (result.sessionId !== selected.attempt.sessionId || result.evidenceText !== previous.evidenceText
+      || !isDeepStrictEqual(result.receipt, previous.receipt))) throw new Error('逐项提交与已有结果冲突');
+    const receipt = previous?.receipt ?? verifyCapturedStandaloneItemResult(result, selected.attempt);
+    const checked = await checkStandaloneItemFiles(this.dataRoot, host, receipt, selected.attempt, receipt.evidenceHash);
+    return this.mutationLock.withLock(runId, async () => {
+      const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+      if (!isDeepStrictEqual(binding, frozen)) throw new Error('逐项提交的运行绑定已变更');
+      const current = await this.readStandaloneLedger(binding);
+      verifyStandaloneBatches(current, this.batchOwner);
+      const locked = currentStandaloneItem(current, claim, this.hostId, this.clock());
+      const dispatcher = selected.parent.dependsOn[0];
+      if (!isDeepStrictEqual(locked.attempt, selected.attempt)
+        || !isDeepStrictEqual(current.workItems.find(item => item.id === dispatcher),
+          before.workItems.find(item => item.id === dispatcher))) {
+        throw new Error('逐项提交的原始来源已变更');
+      }
+      const source = dispatcher && files.get(dispatcher);
+      if (!source) throw new Error('缺少已核对的分发清单');
+      await source.recheck();
+      await checked.recheck();
+      if (locked.entry.submission) {
+        if (!isDeepStrictEqual(locked.entry.submission.receipt, checked.receipt)) throw new Error('逐项提交与已有结果冲突');
+        await checkItemEvidenceFile(this.dataRoot, checked.receipt, locked.entry.submission.evidenceText);
+        return current;
+      }
+      if (previous) throw new Error('原逐项提交记录缺失');
+      await checkItemEvidenceFile(this.dataRoot, checked.receipt, standaloneItemEvidence(checked.receipt), true);
+      // Authorization may suspend. Fence expiry once more immediately before publishing.
+      const now = this.clock();
+      const live = currentStandaloneItem(current, claim, this.hostId, now);
+      const next = appendStandaloneItemResult(current, live, checked.receipt, now.toISOString());
+      await this.replaceStandaloneRunLedger(next);
+      return next;
+    });
+  }
+
+  private async registeredStandaloneItem(query: StandaloneItemLocator) {
+    const target = parseStandaloneItemLocator(query);
+    const host = this.dependencies.standaloneItemAccess;
+    if (!host) throw new Error('缺少逐项文件授权');
+    const ledger = await this.inspectStandaloneRun(target.definitionId, target.runId);
+    const { entry, attempt } = confirmedStandaloneItem(ledger, target);
+    const submission = entry.submission;
+    if (!submission) throw new Error('该尝试尚未登记产物');
+    // A new attempt may have started while hashing a large group or taking the file snapshot.
+    const recheck = async () => {
+      const latest = await this.inspectStandaloneRun(target.definitionId, target.runId);
+      const selected = confirmedStandaloneItem(latest, target);
+      if (!isDeepStrictEqual(entry, selected.entry)) throw new Error('逐项登记记录已变更');
+      await checkItemEvidenceFile(this.dataRoot, submission.receipt, submission.evidenceText);
+      return { current: selected.current, revision: selected.row.revision };
+    };
+    return { host, attempt, submission, recheck };
+  }
+
+  /** Availability is per attempt and per read. A historical group can never be the current candidate. */
+  async readStandaloneItemResult(query: StandaloneItemLocator) {
+    try {
+      const { host, attempt, submission, recheck } = await this.registeredStandaloneItem(query);
+      const { receipt, evidenceText } = submission;
+      const checked = await checkStandaloneItemFiles(this.dataRoot, host, receipt, attempt, receipt.evidenceHash, 'read');
+      await checked.recheck();
+      return {
+        status: 'available' as const, ...await recheck(), evidenceText, evidenceHash: receipt.evidenceHash,
+        artifacts: receipt.outputs.map(({ ref, displayName, bytes, digest }) => ({ ref, displayName, bytes, digest })),
+      };
+    } catch {
+      return { status: 'unavailable' as const };
+    }
+  }
+
+  /** A surviving file remains readable by its exact historical locator even if another file disappeared. */
+  async readStandaloneItemFile<T>(
+    query: StandaloneItemLocator, ref: string, consume: (data: AsyncIterable<Uint8Array>) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    try {
+      const { host, attempt, submission: { receipt }, recheck } = await this.registeredStandaloneItem(query);
+      return await readStandaloneItemArtifact(this.dataRoot, host, receipt, attempt, receipt.evidenceHash, ref, async data => {
+        await recheck();
+        return consume(data);
+      }, signal);
+    } catch {
+      throw new Error('逐项产物不可用');
+    }
   }
 
   private async mutateStandaloneRun<T>(

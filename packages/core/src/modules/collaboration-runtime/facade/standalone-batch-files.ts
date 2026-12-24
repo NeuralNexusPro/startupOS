@@ -5,6 +5,7 @@ import path from 'node:path';
 import { checkSubmittedDelivery, getAgentCollaborationRunDirectory, type DeliveryCheckResult } from '../../../lib/features/agent-collaboration';
 import { batchWorkerReceipt, type BatchDelivery } from './standalone-batch-ledger';
 import { standaloneBatchEvidence } from './standalone-batch-manifest';
+import { standaloneItemEvidenceRef, type StandaloneItemReceipt } from './standalone-item-receipt';
 
 /** Contents are checked outside the ledger lock. Recheck identity/version before committing. */
 type BatchFileCheck = () => Promise<void>;
@@ -44,13 +45,13 @@ async function writeOnce(target: string, content: string): Promise<void> {
   }
 }
 
-async function verifyFile(target: string, content: string, create: boolean): Promise<BatchFileCheck> {
+async function verifyFile(target: string, content: string, create: boolean, exclusive = false): Promise<BatchFileCheck> {
   if (create) await writeOnce(target, content);
   check((await fs.lstat(target)).isFile());
   const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const version = await handle.stat({ bigint: true });
-    check(version.isFile() && version.size === BigInt(Buffer.byteLength(content))
+    check(version.isFile() && (!exclusive || version.nlink === 1n) && version.size === BigInt(Buffer.byteLength(content))
       && (await handle.readFile()).equals(Buffer.from(content)));
     const recheck = async (): Promise<void> => {
       check(await fs.realpath(target) === target && sameFile(version, await fs.lstat(target, { bigint: true })));
@@ -59,6 +60,22 @@ async function verifyFile(target: string, content: string, create: boolean): Pro
     return recheck;
   } finally {
     await handle.close();
+  }
+}
+
+/** A short, write-once evidence artifact. A file by itself never registers a submission. */
+export async function checkItemEvidenceFile(
+  dataRoot: string, receipt: StandaloneItemReceipt, evidenceText: string, create = false,
+): Promise<void> {
+  try {
+    const { definitionId, runId } = receipt.source;
+    const base = await fs.realpath(dataRoot);
+    const run = getAgentCollaborationRunDirectory(definitionId, runId, base);
+    const root = await directory(base, path.relative(base, path.join(run, 'artifacts')), false);
+    await directory(root, 'evidence', false);
+    await verifyFile(path.join(root, standaloneItemEvidenceRef(receipt)), evidenceText, create, true);
+  } catch {
+    throw new Error('逐项交付证据缺失、越界或已变更');
   }
 }
 

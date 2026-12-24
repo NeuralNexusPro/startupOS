@@ -73,10 +73,13 @@ export function standaloneQueryStore(root: string): CollaborationExecutionStore 
 async function selectedHistory(
   ledger: StandaloneRunLedger, item: StandaloneWorkItemState, attemptId: string, itemId: string | undefined, userId: string,
 ): Promise<WorkerHistory | null> {
-  const legacy = item.workerAttempts === undefined;
-  const attempt = item.workerAttempts?.find(entry => entry.attemptId === attemptId && entry.itemId === itemId);
+  if (itemId !== undefined && item.batch?.source.userId !== userId) return null;
+  const attempts = itemId === undefined ? item.workerAttempts
+    : item.batch?.items.find(row => row.itemId === itemId)?.workerAttempts;
+  const legacy = itemId === undefined && attempts === undefined;
+  const attempt = attempts?.find(entry => entry.attemptId === attemptId && entry.itemId === itemId);
   const sessionId = legacy
-    ? itemId === undefined && attemptId === item.claimOperationId && legacyStandaloneWorkerSessionId(ledger, item)
+    ? attemptId === item.claimOperationId && legacyStandaloneWorkerSessionId(ledger, item)
     : attempt?.confirmedAt && attempt.assignedAgentId === item.assignedAgentId && attempt.expectedSessionId;
   if (!sessionId || sessionId === ledger.runId) return null;
   return readWorkerHistory({
