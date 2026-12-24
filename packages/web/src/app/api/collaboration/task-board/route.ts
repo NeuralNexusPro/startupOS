@@ -8,10 +8,13 @@ import { getDataRoot } from '@originos/core/lib/paths';
 import {
   readSupervisorTaskBoard,
   synchronizeFormalRunSnapshot,
+  type SupervisorTaskBoardProjection,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { z } from 'zod';
 
 import { getProjectContractRuntimeComposition } from '@/services/ontologyCrossPackageService';
+
+import { localWorkerUser } from './worker-access';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,6 +33,20 @@ const boardQuery = z.union([
   z.object({ collaborationId: identifier, cursor: cursor.optional() }).strict(),
 ]);
 
+// Both direct run details and legacy project links can carry the optional summary.
+// Keep the original board response available to existing clients without a local grant.
+function withoutWorkerSessions(board: SupervisorTaskBoardProjection): SupervisorTaskBoardProjection {
+  return {
+    ...board,
+    projects: board.projects.map(project => ({
+      ...project, tasks: project.tasks.map(task => ({ ...task, executionSession: undefined })),
+    })),
+    standaloneRuns: board.standaloneRuns?.map(run => ({
+      ...run, tasks: run.tasks.map(task => ({ ...task, executionSession: undefined })),
+    })),
+  };
+}
+
 export async function GET(request: Request): Promise<NextResponse> {
   const params = new URL(request.url).searchParams;
   const query = boardQuery.safeParse(Object.fromEntries(params));
@@ -41,7 +58,9 @@ export async function GET(request: Request): Promise<NextResponse> {
     const projection = 'definitionId' in scope || 'cursor' in scope || 'collaborationId' in scope
       ? await readSupervisorTaskBoard(undefined, undefined, scope)
       : await readSupervisorTaskBoard(undefined, scope.projectId);
-    return NextResponse.json(projection);
+    return NextResponse.json(localWorkerUser(request) ? projection : withoutWorkerSessions(projection), {
+      headers: { 'Cache-Control': 'private, no-store' },
+    });
   } catch (error) {
     const missing = 'definitionId' in scope && ((error as NodeJS.ErrnoException)?.code === 'ENOENT'
       || (error instanceof Error && error.message === '协作运行绑定不存在'));

@@ -19,6 +19,7 @@ import { UserRegistryService } from './services/user-registry-service';
 import { MiscService } from './services/misc-service';
 import { OntologyDataService } from './services/ontology-data-service';
 import { CollaborationService } from './services/collaboration-service';
+import { registerStandaloneWorkerSessionIpc } from './services/collaboration-worker-session-ipc';
 import { AgentSessionService } from './services/agent-session-service';
 import { AgentProjectService } from './services/agent-project-service';
 import { WorkspaceService } from './services/workspace-service';
@@ -448,6 +449,7 @@ app.whenReady().then(() => {
   ipcServices.push(jevProviderService);
   ipcServices.push(new OntologyDataService());
   ipcServices.push(new CollaborationService());
+  registerStandaloneWorkerSessionIpc(event => windowManager?.isTaskBoardSender(event) === true);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();
   const ontologyCrossPackageIpc = new OntologyCrossPackageIpcController({
     ipc: ipcMain,

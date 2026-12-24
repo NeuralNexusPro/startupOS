@@ -155,6 +155,7 @@ export const IPC_CHANNELS = {
   COLLAB_SESSION_MESSAGE_POST: 'collaboration:session:message:post',
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
+  COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',
   TASTE_DETECTION_START: 'taste:detection:start',

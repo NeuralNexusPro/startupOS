@@ -1,17 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ElectronBridge } from '@originos/core/lib/integrations/electron';
 
 import { IPC_CHANNELS } from '../ipc-protocol';
 
-const { exposeInMainWorld, invoke, on, removeListener } = vi.hoisted(() => ({
+const { exposeInMainWorld, invoke, send, on, removeListener } = vi.hoisted(() => ({
   exposeInMainWorld: vi.fn(),
   invoke: vi.fn(),
+  send: vi.fn(),
   on: vi.fn(),
   removeListener: vi.fn(),
 }));
 
 vi.mock('electron', () => ({
   contextBridge: { exposeInMainWorld },
-  ipcRenderer: { invoke, on, removeListener },
+  ipcRenderer: { invoke, send, on, removeListener },
 }));
 
 async function loadPreloadApi(): Promise<Record<string, unknown>> {
@@ -24,6 +26,29 @@ describe('preload', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.resetModules();
+  });
+
+  it('ACB.6-C5 exposes only a fixed Worker history read and keeps its channel out of generic IPC', async () => {
+    const api = await loadPreloadApi();
+    const collaboration = api['collaboration'] as { readStandaloneWorkerSession(query: unknown): Promise<unknown> };
+    const generic = api['ipcRenderer'] as ElectronBridge['ipcRenderer'];
+    const query = { definitionId: 'd', runId: 'r', workItemId: 'r:w', attemptId: 'a', after: 1 };
+    const channel = IPC_CHANNELS.COLLAB_WORKER_SESSION_READ;
+    const denied = { status: 'unavailable' };
+    invoke.mockResolvedValueOnce(denied);
+    expect(Object.keys(collaboration)).toEqual(['readStandaloneWorkerSession']);
+    expect(await collaboration.readStandaloneWorkerSession(query)).toEqual(denied);
+    expect(invoke).toHaveBeenCalledWith(channel, query);
+    await expect(generic.invoke(channel, query)).rejects.toThrow('Unsupported IPC channel');
+    expect(() => generic.send(channel, query)).toThrow('Unsupported IPC channel');
+    expect(() => generic.on(channel, vi.fn())).toThrow('Unsupported IPC channel');
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(on).not.toHaveBeenCalled();
+    invoke.mockRejectedValueOnce(new Error('private IPC detail'));
+    expect(await collaboration.readStandaloneWorkerSession(query)).toEqual(denied);
+    await generic.invoke(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId: 'reader' });
+    expect(invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId: 'reader' });
   });
 
   it('exposes the ontology cross-package invoke method with a precise channel', async () => {
