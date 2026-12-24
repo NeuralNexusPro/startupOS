@@ -22,7 +22,10 @@ export function toolDetails(parameters: StandaloneBatchToolParameters) {
 }
 
 // Use the installed Pi loop and session history. Only the model stream and private tools are synthetic.
-export async function installAgent(sessionId: string, mode: 'normal' | 'text' | 'failed' | 'double' = 'normal') {
+export async function installAgent(
+  sessionId: string, mode: 'normal' | 'text' | 'failed' | 'double' = 'normal',
+  toolCall = { name: toolName, arguments: {} },
+) {
   const { Agent } = await vi.importActual<typeof import('@originos/pi-agent-adapter')>('@originos/pi-agent-adapter');
   const execute = vi.fn(async (_call: string, params: unknown): Promise<AgentToolResult<unknown>> => ({
     content: [{ type: 'text', text: 'PRIVATE_CONTENT' }], details: toolDetails(params as StandaloneBatchToolParameters),
@@ -35,7 +38,7 @@ export async function installAgent(sessionId: string, mode: 'normal' | 'text' | 
     sessionId, initialState: { tools },
     streamFn: (_model, context) => {
       seen.push(context.tools?.map(t => t.name) ?? []);
-      const call = { type: 'toolCall', id: toolCallId, name: toolName, arguments: {} };
+      const call = { type: 'toolCall', id: toolCallId, ...toolCall };
       const textOnly = mode === 'text' || seen.length > 1;
       const response = {
         role: 'assistant', stopReason: textOnly ? 'stop' : 'toolUse',

@@ -81,6 +81,11 @@ function verifyItemAttempts(
   runId: string, item: StandaloneWorkItemState, operations: readonly StandaloneRunOperation[],
 ): void {
   check(item.revision === operations.length);
+  if (operations[0]?.kind === 'materialize') {
+    // The parent has no Worker. Its independent collection/decision replay follows child replay.
+    check(item.execution?.mode === 'forEach' && item.batch && !item.workerAttempts && !item.claimOperationId);
+    return;
+  }
   const attempts = item.workerAttempts;
   if (attempts !== undefined) { check(Array.isArray(attempts)); }
   const expected: StandaloneWorkerAttempt[] = [];
@@ -132,16 +137,20 @@ function verifyItemAttempts(
   if (expected.length) {
     check(item.failureReason === expected.at(-1)?.failureReason);
   }
-  // Per-item claims belong to the child replay. They advance the parent revision without
-  // creating a parent Worker, changing its running status or approving its delivery.
-  const last = operations[0]?.kind === 'materialize' ? 'materialize' : operations.at(-1)?.kind;
-  if (last === 'materialize') {
-    check(item.execution?.mode === 'forEach' && item.batch && !item.leaseExpiresAt);
-  }
-  check((item.status === 'running') === (last === 'claim' || last === 'confirm' || last === 'materialize'));
+  const last = operations.at(-1)?.kind;
+  check((item.status === 'running') === (last === 'claim' || last === 'confirm'));
 }
 
 function verifyTransition(operation: StandaloneRunOperation, previous?: StandaloneRunOperation): void {
+  if (operation.kind === 'collection') {
+    check(previous?.kind === 'item-submit' && !operation.itemId && !operation.workerAttemptId);
+    return;
+  }
+  if (previous?.kind === 'collection') {
+    check(operation.kind === 'decision' && !operation.itemId && !operation.workerAttemptId
+      || operation.kind === 'item-claim' && operation.itemId);
+    return;
+  }
   if (previous?.kind === 'materialize' || previous?.itemId !== undefined) {
     check(operation.itemId && ['item-claim', 'item-confirm', 'item-submit', 'item-issue', 'item-reconcile'].includes(operation.kind));
     return;
@@ -179,6 +188,8 @@ export function verifyStandaloneWorkerAttempts(ledger: StandaloneRunLedger): voi
       && typeof operation.payloadHash === 'string' && operation.payloadHash.trim()
       && typeof operation.recordedAt === 'string' && Number.isFinite(Date.parse(operation.recordedAt)));
     ids.add(operation.operationId);
+    check(operation.kind === 'claim' || operation.handoffHash === undefined);
+    check(operation.kind === 'submit' || operation.kind === 'decision' || operation.handoffOutcome === undefined);
     check(operation.kind === 'batch-stop' || operation.stopUserId === undefined);
     check(operation.kind === 'item-reconcile' || operation.reconciliation === undefined);
     if (operation.kind === 'batch-stop') continue;

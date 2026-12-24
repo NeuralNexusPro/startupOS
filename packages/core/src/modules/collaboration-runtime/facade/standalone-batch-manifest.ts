@@ -170,3 +170,9 @@ export function verifyStandaloneBatchReceipt(
   }
   return receipt;
 }
+
+export function batchWorkerReceipt(receipt: StandaloneBatchReceipt) {
+  const { evidenceHash, source: { sessionId } } = receipt;
+  // The legacy run API exposes the evidence path. The digest already binds the attempt and source.
+  return { sessionId, evidenceHash, evidenceRef: `evidence/${evidenceHash}.md` };
+}

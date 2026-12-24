@@ -9,8 +9,8 @@
 ## 2. 集成与交付
 
 - [x] 2.1 集成人（依赖全部 1.x，串行）。逐包审查并合入提案分支，每次重跑受影响用例。记录合并提交和结果，更新任务证据、Story、两处变更记录和涉及的公共契约规约。
-- [ ] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.10 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.10/testing.md)中本任务的 AC1–3、AC6–7 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
-- [ ] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate expose-collaboration-batch-progress --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
+- [x] 2.2 验证人（依赖 2.1，串行）。创建目标“通过 ACB.10 中定义的测试 case”，运行[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.10/testing.md)中本任务的 AC1–3、AC6–7 和受影响回归。记录实际执行的命令、提交、环境、结果和留给后续任务的用例，不以模拟结果替代实机证据。
+- [x] 2.3 集成人（依赖 2.2，串行）。记录 `openspec validate expose-collaboration-batch-progress --strict`、`pnpm lint`、`pnpm lint:boundaries`、`node scripts/check-architecture-boundaries.cjs --self-test` 和 `node scripts/expand-core-exports.cjs --verify` 的结果。
 - [ ] 2.4 发布负责人（依赖 2.3，串行）。经用户明确同意后按授权范围提 PR 和合并，记录目标分支与合并提交。确认合并后清理已合入的工作树和分支，部署后按流程归档。
 
 ## 实施证据
@@ -20,3 +20,5 @@
 - 1.3　工作台任务 `c4ab09df` 合入 `aeea9a10`，取消计数及页面兼容分别合入 `9a8af2d6`、`c015085e`。Chrome 和 Electron 对同一运行重连、预览和实际保存，两个文件摘要一致。详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.10/testing.md)。
 - 2.1　提案分支 `c015085e` 扩展回归 Core 455 项、Web 529 项、桌面 241 项通过。已更新 Story、两处变更记录和受信页面、文件票据契约。真实业务页面适配与正式交接验收分别记录。
 - 1.3 补充验证　阶段统计接入任务 `3003891a` 合入 `fe59cd2f`。Core 296 项、Web 164 项通过。Chrome 与 Electron 工作台在首次订阅、断线重连后收到同一轮统计。两端分别确认保存两份文件，摘要与原件一致。验证使用受控测试页面，详见 [ACB.10 测试记录](../../../docs/specs/epic-ACB/story-ACB.10/testing.md)。
+- 2.2　功能分支 `a012c52d` 完成目标“通过 ACB.10 中定义的测试 case”。C1–C3、C6–C7 通过。Chrome 与 Electron 在重连前后读到同一阶段，分别导出两份测试文件并核对摘要。使用受控页面、模型和工具，详见[测试矩阵](../../../docs/specs/epic-ACB/story-ACB.10/testing.md)。
+- 2.3　本提案及同批其余 11 项严格校验通过。`pnpm lint` 为 0 错误、3,525 条存量警告，架构扫描 1,162 个生产文件无诊断。架构自测 51 个导入用例在两处工作目录均通过，Core 导出白名单核验通过。

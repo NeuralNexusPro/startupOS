@@ -36,15 +36,17 @@ beforeAll(async () => {
   await publish(definitionId, 4);
 });
 
-async function publish(definitionId: string, maxConcurrency: number, parallelReview = false) {
+async function publish(definitionId: string, maxConcurrency: number, parallelReview = false, review?: 'parent' | 'sibling') {
   await saveAgentCollaboration({
     id: definitionId, name: '建模', goal: '建模', finalDeliverable: '模型', status: 'draft',
-    deliveries: ['dispatch', 'model', 'report'].map((name, i, ids) => ({
-      id: name, title: name, artifactName: name, agentId: agents[i]!.id, externalInputs: i ? [] : ['图纸'],
+    deliveries: ['dispatch', 'model', 'report', ...(review === 'sibling' ? ['review'] : [])].map((name, i, ids) => ({
+      id: name, title: name, artifactName: name, agentId: agents[i % agents.length]!.id, externalInputs: i ? [] : ['图纸'],
       dependsOn: i ? [ids[i - 1]!] : [], requiresHitl: false, artifactPath: `output/${name}.json`,
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency } } : {}),
-      ...(parallelReview && name === 'report'
+      ...(review === 'parent' && name === 'model' ? { requiresHitl: true, approverName: '审核员' } : {}),
+      ...(review === 'sibling' && name === 'report' ? { dependsOn: ['model', 'review'] } : {}),
+      ...(name === 'review' || parallelReview && name === 'report'
         ? { dependsOn: ['dispatch'], requiresHitl: true, approverName: '审核员' } : {}),
       notificationConnectorIds: [],
     })),
@@ -68,9 +70,9 @@ async function* bytes(value: Buffer) {
   yield value.subarray(2);
 }
 
-async function fixture(count = 20, maxConcurrency = 4, parallelReview = false) {
-  const definitionId = maxConcurrency === 4 && !parallelReview ? 'flow' : `flow-${randomUUID()}`;
-  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview);
+async function fixture(count = 20, maxConcurrency = 4, parallelReview = false, review?: 'parent' | 'sibling') {
+  const definitionId = maxConcurrency === 4 && !parallelReview && !review ? 'flow' : `flow-${randomUUID()}`;
+  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview, review);
   const inputRoot = path.join(root, randomUUID());
   const names = ['A/01.dwg', 'B/01.dwg', ...Array.from({ length: 18 }, (_, i) => `A/${i + 2}.dwg`)].slice(0, count);
   const inputs = names.map((_, i) => Buffer.alloc(i === 0 ? 300_001 : 20, 65 + i));
@@ -104,7 +106,7 @@ async function fixture(count = 20, maxConcurrency = 4, parallelReview = false) {
   });
   const materialized = await advanceStandaloneBoardRun(store, { definitionId, runId }, root, {
     resolveIdentity, worker: { execute: async ({ item, artifactRoot }) => {
-      if (!parallelReview || item.deliveryId !== 'report') throw new Error('禁止普通派发');
+      if (item.deliveryId !== 'review' && (!parallelReview || item.deliveryId !== 'report')) throw new Error('禁止普通派发');
       await writeFile(path.join(artifactRoot, item.artifactPath!), '清单核对');
       return { sessionId: 'review-session', evidenceText: '清单核对' };
     } },
@@ -112,10 +114,10 @@ async function fixture(count = 20, maxConcurrency = 4, parallelReview = false) {
   const parent = materialized.workItems[1]!;
   const rows = parent.batch!.items;
   expect(materialized.workItems[0]!.machineReceipt?.status).toBe('accepted');
-  expect(parent.requiresHitl).toBe(false);
+  expect(parent.requiresHitl).toBe(review === 'parent');
   expect(rows).toHaveLength(count);
   expect(materialized.operations.map(op => op.kind)).toEqual([
-    'claim', 'confirm', 'submit', 'materialize', ...(parallelReview ? ['claim', 'submit'] : []),
+    'claim', 'confirm', 'submit', 'materialize', ...(parallelReview || review === 'sibling' ? ['claim', 'submit'] : []),
   ]);
 
   // Test-only scheduler boundary. Do not put invented attempts or successes in the run ledger.

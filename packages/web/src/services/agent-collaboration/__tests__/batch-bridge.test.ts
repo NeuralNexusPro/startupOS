@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { boardApi, BoardRequestError, type LaunchRequest } from '../board';
+import { boardApi, BoardRequestError, type BoardTask, type LaunchRequest } from '../board';
 
 const host = window as Window & { electron?: unknown };
 const dispatch = vi.fn();
@@ -10,6 +10,14 @@ const runs = '/api/agent-collaborations/runs';
 const ref = { definitionId: 'drawing', runId: 'run-1' };
 const request = (): LaunchRequest => ({ definitionId: ref.definitionId, version: 2, message: '建模', requestId: crypto.randomUUID() });
 const accepted = { status: 'accepted', ...ref, definitionVersion: 2 };
+const report: BoardTask = {
+  id: 'run-1:report', source: 'standalone', title: '汇总', description: '', projectName: '建模',
+  status: 'revision', sessionId: 'PRIVATE', runId: ref.runId, createdAt: '2026-12-25', artifacts: [], dataChanges: [],
+  standalone: { definitionId: ref.definitionId, requestId: 'request', workItemRevision: 3, runRevision: 10,
+    artifactName: '汇总', criteria: [], upstream: ['模型'], downstream: [] },
+};
+const retry = { action: 'retrySummary', ...ref, workItemId: report.id, operationId: expect.any(String),
+  expectedRunRevision: 10, expectedWorkItemRevision: 3 };
 const data = {
   runId: ref.runId, scope: { kind: 'agent-collaboration', definitionId: ref.definitionId }, definitionVersion: 2,
   operations: [], workItems: [{ execution: { mode: 'forEach', maxConcurrency: 4 } }],
@@ -49,6 +57,7 @@ describe('看板后台命令的专用桌面桥', () => {
     dispatch.mockResolvedValue({ status: 'rejected', code });
     await expect(boardApi.launch(request())).rejects.toMatchObject({ status: code });
     await expect(boardApi.advance(ref)).rejects.toMatchObject({ status: code });
+    await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: code });
     expect(web).not.toHaveBeenCalled();
   });
 
@@ -59,7 +68,59 @@ describe('看板后台命令的专用桌面桥', () => {
     dispatch.mockResolvedValue(reply);
     await expect(boardApi.launch(request())).rejects.toMatchObject({ status: 503 });
     await expect(boardApi.advance(ref)).rejects.toMatchObject({ status: 503 });
+    await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: 503 });
     expect(web).not.toHaveBeenCalled();
+  });
+
+  it('汇总重试只有明确的普通运行答复可回退，保留同一个操作号', async () => {
+    dispatch.mockResolvedValue({ status: 'ordinary' });
+    const ordinary = { ...data, workItems: [] };
+    web.mockResolvedValueOnce(response(ordinary));
+    await expect(boardApi.deliver(report)).resolves.toEqual(ordinary);
+    expect(dispatch.mock.calls).toEqual([[retry]]);
+    expect(web).toHaveBeenCalledOnce();
+    const [url, init] = web.mock.calls[0]!;
+    expect([url, init.method, JSON.parse(String(init.body))]).toEqual([runs, 'PATCH', {
+      ...ref, action: 'execute', workItemId: report.id, operationId: dispatch.mock.calls[0]![0].operationId,
+    }]);
+  });
+
+  it('桌面桥缺失、重试应答丢失和核对失败都不跨通道派发', async () => {
+    dispatch.mockRejectedValueOnce(new Error('PRIVATE')).mockResolvedValueOnce({ ...accepted, runId: 'other' })
+      .mockResolvedValueOnce(accepted);
+    web.mockResolvedValueOnce(response(null, 404));
+    for (let i = 0; i < 3; i++) {
+      await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: 503, message: expect.not.stringContaining('PRIVATE') });
+    }
+    host.electron = { collaboration: {}, ipcRenderer: { invoke } };
+    await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: 503 });
+    expect(dispatch).toHaveBeenCalledTimes(3);
+    expect(web.mock.calls).toEqual([[`${runs}?definitionId=drawing&runId=run-1`, { cache: 'no-store' }]]);
+  });
+
+  it('Web 重试未确认或拒绝时不会再发普通命令', async () => {
+    delete host.electron;
+    web.mockRejectedValueOnce(new Error('PRIVATE')).mockResolvedValueOnce(response({ status: 'ordinary' }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'ordinary' }), { status: 409 }));
+    for (const status of [503, 503, 409]) {
+      await expect(boardApi.deliver(report)).rejects.toMatchObject({ status, message: expect.not.stringContaining('PRIVATE') });
+    }
+    expect(web).toHaveBeenCalledTimes(3);
+    for (const [url, init] of web.mock.calls) {
+      expect([url, init.method, JSON.parse(String(init.body))]).toEqual([runs, 'POST', retry]);
+    }
+  });
+
+  it('受理后只读核对原汇总节点，缺失目标或仍是原版本都不能当作重试成功', async () => {
+    dispatch.mockResolvedValue(accepted);
+    for (const snapshot of [
+      data, { ...data, revision: 13, workItems: [...data.workItems, { id: report.id, revision: 3 }] },
+    ]) {
+      web.mockResolvedValueOnce(response(snapshot));
+      await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: 503 });
+    }
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(web.mock.calls.every(([, init]) => !init.method)).toBe(true);
   });
 
   it('IPC 失败或定位冲突不会把错误内容提供给界面，也不切换执行端', async () => {

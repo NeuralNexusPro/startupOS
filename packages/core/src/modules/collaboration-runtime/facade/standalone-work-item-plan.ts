@@ -134,7 +134,7 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 
 export interface StandaloneRunOperation {
   readonly operationId: string;
-  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize'
+  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize' | 'collection'
     | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue' | 'item-reconcile' | 'batch-stop';
   readonly stopUserId?: string;
   readonly reconciliation?: {
@@ -143,6 +143,10 @@ export interface StandaloneRunOperation {
     readonly observation: StandaloneItemObservation;
   };
   readonly itemId?: string;
+  /** The accepted dependency versions, bound to this downstream claim only. */
+  readonly handoffHash?: string;
+  /** Only a failed delivery or a rework outcome may precede a new summary claim. */
+  readonly handoffOutcome?: 'completed' | 'waiting_hitl' | 'revision';
   readonly batchOwner?: { readonly userId: string; readonly toolName: string };
   readonly batchReceipt?: StandaloneBatchReceipt;
   readonly batchDecision?: {

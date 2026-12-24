@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type {
   StandaloneItemRecoveryTicket, StandaloneRunLedger,
 } from '@originos/core/modules/collaboration-runtime/facade';
-import { IPC_CHANNELS as IPC, type StandaloneBatchResult } from '../../ipc-protocol';
+import { IPC_CHANNELS as IPC, type StandaloneBatchCommand, type StandaloneBatchResult } from '../../ipc-protocol';
 import type { DesktopBatchOptions } from '../collaboration-standalone-batch-ipc';
 import type { DesktopProofStorage } from '../collaboration-standalone-recovery';
 import { controlledTools } from './collaboration-batch-tools';
@@ -27,6 +27,7 @@ const storage: DesktopProofStorage = {
 const capabilities = { supportsForEach: true };
 const denied = { status: 'rejected', code: 403 };
 const disabled = { status: 'rejected', code: 503 };
+const conflict = { status: 'rejected', code: 409 };
 const launch = (definitionId = 'flow') => ({
   action: 'launch' as const, definitionId, version: 1, requestId: randomUUID(), message: '处理图纸',
 });
@@ -90,6 +91,14 @@ async function install(count: number, limit: number, lost?: number, overrides: P
   return { ...tools, launches, options, grant, signals, capacity, onError };
 }
 
+async function executionStore(dependencies?: DesktopBatchOptions['dependencies']) {
+  const { SolutionExecutionContractStore } = await import('@originos/core/lib/features/solution');
+  const contracts = new SolutionExecutionContractStore(root);
+  return new facade.CollaborationExecutionStore({
+    load: input => contracts.load(input), verifyIntegrity: async contract => contracts.verifyIntegrity(contract),
+  }, root, dependencies);
+}
+
 beforeAll(async () => {
   root = await realpath(await mkdtemp(path.join(tmpdir(), 'acb-ipc-')));
   vi.stubEnv('DATA_ROOT', root);
@@ -100,25 +109,22 @@ beforeAll(async () => {
   feature = await import('@originos/core/lib/features/agent-collaboration');
   facade = await import('@originos/core/modules/collaboration-runtime/facade');
 
-  const { SolutionExecutionContractStore } = await import('@originos/core/lib/features/solution');
-  const contracts = new SolutionExecutionContractStore(root);
-  reader = new facade.CollaborationExecutionStore({
-    load: input => contracts.load(input), verifyIntegrity: async contract => contracts.verifyIntegrity(contract),
-  }, root);
+  reader = await executionStore();
   const agents = ['dispatcher', 'modeler', 'reporter'];
   for (const id of agents) {
     const dir = path.join(root, 'agents', id);
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, 'Agent.md'), '---\nagentType: assistant\n---\n' + id);
   }
-  for (const id of ['flow', 'ordinary']) {
+  for (const id of ['flow', 'ordinary', 'review']) {
     await feature.saveAgentCollaboration({
       id, name: '制图', goal: '建模', finalDeliverable: '图纸', status: 'draft',
       deliveries: agents.map((agentId, i) => ({
         id: agentId, title: agentId, artifactName: agentId, agentId, externalInputs: i ? [] : ['图纸'],
         dependsOn: i ? [agents[i - 1]!] : [], requiresHitl: false, artifactPath: 'output/' + agentId + '.json',
         criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
-        ...(i === 1 && id === 'flow' ? { execution: { mode: 'forEach' as const, maxConcurrency: 4 } } : {}),
+        ...(i === 1 && id !== 'ordinary' ? { execution: { mode: 'forEach' as const, maxConcurrency: 4 } } : {}),
+        ...(i === 1 && id === 'review' ? { requiresHitl: true, approverName: '审核员' } : {}),
         notificationConnectorIds: [],
       })),
     }, root);
@@ -223,6 +229,7 @@ describe('ACB.9 桌面主进程后台批次', () => {
     await writeFile(file, changed);
     await expect(desktop.service.standaloneBatches.install(f.options)).rejects.toThrow();
     expect(await desktop.dispatch(advance(runId))).toEqual({ status: 'rejected', code: 409 });
+    expect(await desktop.dispatch(retrySummary(prepared!))).toEqual(conflict);
     expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
     expect(await readFile(file, 'utf8')).toBe(changed);
     expect(f.launches).not.toHaveBeenCalled();
@@ -257,16 +264,54 @@ describe('ACB.9 桌面主进程后台批次', () => {
     await vi.waitFor(() => expect(f.active).toEqual(new Set([1, 2, 3, 4])));
     f.finish(2);
     await vi.waitFor(() => expect(f.active).toEqual(new Set([1, 3, 4, 5])));
-    f.finishAll();
+    for (let i = 3; i <= 20; i++) f.finish(i);
+    await vi.waitFor(async () => {
+      const current = await reader.inspectStandaloneRun('flow', result.runId);
+      expect(rows(current).filter(row => row.status === 'submitted')).toHaveLength(19);
+    }, { timeout: 10000 });
+    expect(f.launches.mock.calls.some(([, agent]) => agent === 'reporter')).toBe(false);
+    f.finish(1);
     await f.grant.drain();
     const done = await facade.findStandaloneBoardRun(reader, request.requestId, root);
-    expect(done?.runId).toBe(result.runId);
-    expect(rows(done!).every(row => row.status === 'submitted' && row.workerAttempts?.length === 1)).toBe(true);
+    if (!done) throw new Error('未找到已受理的批次');
+    expect(done.runId).toBe(result.runId);
+    expect(done.status).toBe('completed');
+    expect(done.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'completed']);
+    expect(done.workItems.every(item => item.machineReceipt?.status === 'accepted')).toBe(true);
+    expect(done.operations.filter(op => op.kind === 'collection')).toHaveLength(1);
+    expect(done.operations.some(op => op.kind === 'decision')).toBe(false);
+    expect(rows(done).every(row => row.status === 'submitted' && row.workerAttempts?.length === 1)).toBe(true);
+    const summary = done.workItems[2]!;
+    expect(summary.workerAttempts).toHaveLength(1);
+    expect(summary.workerAttempts![0]!.confirmedAt).toBeTruthy();
+    expect(summary.workerReceipt?.sessionId).toBe(summary.workerAttempts![0]!.expectedSessionId);
+    const run = feature.getAgentCollaborationRunDirectory('flow', done.runId, root);
+    const report = JSON.parse(await readFile(path.join(run, 'artifacts', summary.artifactPath!), 'utf8')) as {
+      items: Array<{ itemId: string; evidenceHash: string }>;
+    };
+    expect(report.items.map(item => [item.itemId, item.evidenceHash])).toEqual(rows(done).map(row =>
+      [row.itemId, row.workerAttempts![0]!.submission!.receipt.evidenceHash]));
+    const projection = await facade.readSupervisorTaskBoard(root, undefined, command);
+    expect(projection.standaloneRuns![0]!.tasks.filter(task => task.acceptance)).toHaveLength(0);
+    const reopened = await restart(f.options);
+    const store = await executionStore(f.dependencies);
+    const { itemId, workItemId, workerAttempts } = rows(done)[1]!;
+    const { attemptId, submission } = workerAttempts![0]!;
+    const exported = await store.readStandaloneItemFile({
+      definitionId: 'flow', runId: done.runId, itemId, workItemId, attemptId,
+    }, submission!.receipt.outputs[0]!.ref, async data => Buffer.concat(await Array.fromAsync(data)));
+    expect(exported.toString()).toBe('2');
+    expect(await desktop.dispatch(command, await desktop.board())).toEqual(result);
+    await reopened.drain();
+    expect(await reader.inspectStandaloneRun('flow', done.runId)).toEqual(done);
     expect(f.scans()).toBe(1);
     expect(f.starts).toHaveLength(20);
     expect(new Set(f.starts).size).toBe(20);
     expect(f.peak()).toBe(4);
-    expect(f.launches).toHaveBeenCalledTimes(21);
+    expect(f.launches.mock.calls.map(([, agent]) => agent)).toEqual([
+      'dispatcher', ...Array<string>(20).fill('modeler'), 'reporter',
+    ]);
+    expect(f.launches.mock.calls.at(-1)![0]).toBe(summary.workerReceipt?.sessionId);
     expect(f.launches.mock.calls.every(([, , config]) => config?.isWindowBound === false)).toBe(true);
     expect(f.onError).not.toHaveBeenCalled();
   }, 30000);
@@ -312,14 +357,21 @@ describe('ACB.9 桌面主进程后台批次', () => {
   }, 30000);
 });
 
-async function submitRequest() {
-  const result = await desktop.dispatch(launch());
+async function submitRequest(definitionId = 'flow') {
+  const result = await desktop.dispatch(launch(definitionId));
   if (result.status !== 'accepted') throw new Error('批次未受理');
   return {
     result,
     read: () => reader.inspectStandaloneRun(result.definitionId, result.runId),
-    disk: () => readFile(path.join(feature.getAgentCollaborationRunDirectory('flow', result.runId, root), 'ledger.json')),
+    disk: () => readFile(path.join(feature.getAgentCollaborationRunDirectory(definitionId, result.runId, root), 'ledger.json')),
   };
+}
+
+function retrySummary(ledger: StandaloneRunLedger, index = 2) {
+  const item = ledger.workItems[index]!;
+  return { action: 'retrySummary', definitionId: ledger.scope.definitionId, runId: ledger.runId, workItemId: item.id,
+    operationId: randomUUID(), expectedRunRevision: ledger.revision, expectedWorkItemRevision: item.revision,
+  } satisfies StandaloneBatchCommand;
 }
 
 function cancel(ledger: StandaloneRunLedger) {
@@ -341,6 +393,170 @@ async function restart(options: DesktopBatchOptions) {
   cleanup.push(grant.drain);
   return grant;
 }
+
+describe('ACB.10 桌面正式汇总', () => {
+  async function failedSummary(overrides?: Partial<DesktopBatchOptions>) {
+    const f = await install(2, 2, undefined, overrides);
+    f.omitNextReport();
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const failed = await run.read();
+    expect(failed.workItems[2]).toMatchObject({ status: 'revision', machineReceipt: { status: 'rework' } });
+    return { f, run, failed, command: retrySummary(failed) };
+  }
+
+  it('C7 重启、查看、推进都不重跑，两个窗口重试及原操作重放只增加一次汇总', async () => {
+    const { f, run, failed, command } = await failedSummary();
+    const grant = await restart(f.options);
+    const win = await desktop.board();
+    expect(await desktop.dispatch(advance(command.runId))).toEqual(run.result);
+    await grant.drain();
+    expect(await run.read()).toEqual(failed);
+    const { dispatch } = desktop;
+    for (const invalid of [
+      retrySummary(failed, 0), retrySummary(failed, 1), { ...command, workItemId: 'other:reporter' },
+      { ...command, definitionId: 'ordinary' }, { ...command, expectedRunRevision: failed.revision - 1 },
+      { ...command, expectedWorkItemRevision: command.expectedWorkItemRevision - 1 },
+      { ...command, operationId: failed.workItems[2]!.claimOperationId },
+    ]) expect(await dispatch(invalid)).toEqual(conflict);
+    expect(await run.read()).toEqual(failed);
+    expect(await Promise.all([dispatch(command), dispatch(command, win)])).toEqual([run.result, run.result]);
+    await grant.drain();
+    const done = await run.read();
+    expect(done.status).toBe('completed');
+    expect(done.workItems.slice(0, 2)).toEqual(failed.workItems.slice(0, 2));
+    expect(done.workItems[2]!.workerAttempts).toHaveLength(2);
+    expect(done.operations.filter(op => op.operationId === command.operationId)).toMatchObject([
+      { kind: 'claim', workItemId: command.workItemId },
+    ]);
+    const saved = await run.disk();
+    expect(await dispatch(command)).toEqual(run.result);
+    expect(await dispatch({ ...command, expectedRunRevision: done.revision })).toEqual(conflict);
+    expect(await dispatch({ ...command, expectedWorkItemRevision: done.workItems[2]!.revision })).toEqual(conflict);
+    expect(await dispatch(retrySummary(done))).toEqual(conflict);
+    expect(await run.disk()).toEqual(saved);
+    expect(f.launches.mock.calls.map(([, agent]) => agent)).toEqual([
+      'dispatcher', 'modeler', 'modeler', 'reporter', 'reporter',
+    ]);
+    expect(f.scans()).toBe(1);
+    expect(f.starts).toHaveLength(2);
+    expect(f.onError).not.toHaveBeenCalled();
+  });
+
+  it('C7 伪造字段、非看板、导航、撤权或宿主缺失均不得执行或回退，提交后关窗只报告未决', async () => {
+    let allowed = true;
+    const { f, run, command } = await failedSummary({ authorizeRun: () => allowed });
+    const saved = await run.disk();
+    const { dispatch, invoke, home } = desktop;
+    const retry = facade.StandaloneBoardHost.prototype.retrySummary;
+    const calls = vi.spyOn(facade.StandaloneBoardHost.prototype, 'retrySummary');
+    for (const invalid of [
+      { ...command, action: 'retry' }, { ...command, operationId: '../bad' }, { ...command, expectedRunRevision: -1 },
+      { ...command, expectedWorkItemRevision: 0.5 }, { ...command, expectedWorkItemRevision: undefined },
+      { ...command, itemId: 'item' }, { ...command, decision: 'approve' }, { ...command, userId: 'default' },
+      { ...command, claimOperationId: 'old' }, { ...command, receipt: {} },
+    ]) expect(await dispatch(invalid)).toEqual({ status: 'rejected', code: 400 });
+    expect(await dispatch(command, new TestWindow())).toEqual(denied);
+    expect(await invoke({ ...home.event(), senderFrame: { ...home.event().senderFrame } }, command)).toEqual(denied);
+    const navigating = await desktop.board();
+    const pending = dispatch(command, navigating);
+    await navigating.loadURL(rendererUrl);
+    expect(await pending).toEqual(denied);
+    allowed = false;
+    expect(await dispatch(command)).toEqual(denied);
+    f.grant.close();
+    expect(await dispatch(command)).toEqual(disabled);
+    expect(calls).not.toHaveBeenCalled();
+    expect(await run.disk()).toEqual(saved);
+    allowed = true;
+    const grant = await restart(f.options);
+    await grant.drain();
+    const win = await desktop.board();
+    calls.mockImplementationOnce(async function (this: InstanceType<typeof facade.StandaloneBoardHost>, request) {
+      const ledger = await retry.call(this, request);
+      win.close();
+      return ledger;
+    });
+    expect(await desktop.dispatch(command, win)).toEqual({ status: 'uncertain' });
+    expect(calls).toHaveBeenCalledOnce();
+    const done = await run.read();
+    expect(done.status).toBe('completed');
+    expect(done.workItems[2]!.workerAttempts).toHaveLength(2);
+    expect(f.starts).toHaveLength(2);
+  });
+
+  it('C7 取消先于重试认领落账时不能误报受理或补发汇总', async () => {
+    const { f, run, command, failed } = await failedSummary();
+    const proto = facade.CollaborationExecutionStore.prototype;
+    const inspect = proto.inspectStandaloneRunForExecution;
+    vi.spyOn(proto, 'inspectStandaloneRunForExecution').mockImplementationOnce(async function (
+      this: typeof reader, ...args: Parameters<typeof inspect>
+    ) {
+      const snapshot = await inspect.apply(this, args);
+      await desktop.dispatch(cancel(snapshot.ledger));
+      return snapshot;
+    });
+    expect(await desktop.dispatch(command)).toEqual({ status: 'uncertain' });
+    const stopped = await run.read();
+    expect(stopped.stopRequestedAt).toBeTruthy();
+    expect(stopped.workItems).toEqual(failed.workItems);
+    expect(await desktop.dispatch(command)).toEqual(conflict);
+    expect(f.launches.mock.calls.filter(([, agent]) => agent === 'reporter')).toHaveLength(1);
+  });
+
+  it.each(['board', 'prepared'])('C7 仅核验通过的普通运行 %s 允许原入口重试，过期版本、错误定位和旧操作号不能回退', async source => {
+    const definitionId = 'ordinary';
+    const prepared = source === 'board'
+      ? (await facade.launchStandaloneBoardRun(reader, launch(definitionId), root)).ledger
+      : await reader.createStandaloneRunLedger(definitionId, (await feature.prepareAgentCollaborationRun(definitionId, 1, root)).runId);
+    const { runId } = prepared;
+    const target = { definitionId, runId, workItemId: prepared.workItems[0]!.id };
+    const claim = await reader.claimStandaloneWorkItem({ ...target, operationId: 'first', payloadHash: 'first',
+      expectedRunRevision: 0, expectedWorkItemRevision: 0 });
+    const failed = await reader.recordStandaloneWorkerFailure({ ...target, operationId: 'failure',
+      claimOperationId: 'first', reason: '未能生成文件', expectedRunRevision: claim.revision,
+      expectedWorkItemRevision: claim.workItems[0]!.revision });
+    const command = retrySummary(failed, 0);
+    const { dispatch } = desktop;
+    expect(await dispatch(command)).toEqual({ status: 'ordinary' });
+    expect(await dispatch({ ...command, runId: 'missing' })).toEqual(conflict);
+    expect(await dispatch({ ...command, workItemId: 'missing' })).toEqual(conflict);
+    expect(await dispatch({ ...command, expectedRunRevision: 0 })).toEqual(conflict);
+    expect(await dispatch({ ...command, operationId: 'first' })).toEqual(conflict);
+    expect(await reader.inspectStandaloneRun(definitionId, runId)).toEqual(failed);
+  });
+
+  it('C8 汇总重试不能绕过已有审批，旧版本和旧摘要均被拒绝，批准后重复推进仅汇总一次', async () => {
+    const f = await install(2, 2);
+    f.finishAll();
+    const run = await submitRequest('review');
+    await f.grant.drain();
+    const waiting = await run.read();
+    const parent = waiting.workItems[1]!;
+    expect(parent.status).toBe('waiting_hitl');
+    expect(await desktop.dispatch(retrySummary(waiting))).toEqual(conflict);
+    expect(await desktop.dispatch(retrySummary(waiting, 1))).toEqual(conflict);
+    const store = await executionStore(f.dependencies);
+    const decision = {
+      definitionId: 'review', runId: waiting.runId, workItemId: parent.id, operationId: randomUUID(),
+      decision: 'approve' as const, approverName: '审核员', expectedRunRevision: waiting.revision,
+      expectedWorkItemRevision: parent.revision,
+      payloadHash: facade.standaloneBatchDecisionPayloadHash({ decision: 'approve' }, parent.workerReceipt!.evidenceHash),
+    };
+    await expect(store.decideStandaloneDelivery({ ...decision, expectedWorkItemRevision: parent.revision - 1 }))
+      .rejects.toThrow('版本');
+    await expect(store.decideStandaloneDelivery({ ...decision, payloadHash: 'stale' })).rejects.toThrow('证据');
+    expect(await run.read()).toEqual(waiting);
+    expect(f.launches.mock.calls.some(([, agent]) => agent === 'reporter')).toBe(false);
+    await store.decideStandaloneDelivery(decision);
+    const proceed = advance(waiting.runId, 'review');
+    expect(await Promise.all([desktop.dispatch(proceed), desktop.dispatch(proceed)])).toEqual([run.result, run.result]);
+    await f.grant.drain();
+    expect((await run.read()).status).toBe('completed');
+    expect(f.launches.mock.calls.filter(([, agent]) => agent === 'reporter')).toHaveLength(1);
+  });
+});
 
 describe('ACB.11 桌面受信恢复', () => {
   it.each(['before', 'after'])('C4 写入 %s 中断，重建主进程和容量两次，原文件仅接纳一次', async phase => {

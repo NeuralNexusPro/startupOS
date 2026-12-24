@@ -26,6 +26,10 @@ export const batchCommand = z.discriminatedUnion('action', [
     action: z.literal('reconcile'), ...target, workItemId: workItem, itemId: z.string().regex(/^item-[0-9a-f]{64}$/),
     attemptId: identifier, operationId: identifier, expectedItemRevision: revision,
   }).strict(),
+  z.object({
+    action: z.literal('retrySummary'), ...target, workItemId: workItem, operationId: identifier,
+    expectedRunRevision: revision, expectedWorkItemRevision: revision,
+  }).strict(),
 ]).refine(command => command.action === 'cancel' || command.workItemId.startsWith(`${command.runId}:`));
 
 export const runCommand = z.discriminatedUnion('action', [

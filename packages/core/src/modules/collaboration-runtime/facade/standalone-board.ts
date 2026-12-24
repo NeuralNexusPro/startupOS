@@ -6,10 +6,12 @@ import {
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { FileCollaborationMutationLock } from './contract-execution-lock';
+import { batchDependencies, firstClaimId, readyCollection } from './standalone-batch-handoff';
+import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { claimOf } from './standalone-item-ledger';
 import { cancellationRequest, reconciliationRequest, type StandaloneItemReconciliationRequest } from './standalone-item-recovery';
 import { locatorSchema } from './standalone-item-schema';
-import { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
+import { executeStandaloneWorkItem, notifyStandaloneReview, type StandaloneRunExecutionPorts } from './standalone-run-executor';
 import { assertStandaloneExecutionSupported, type StandaloneRunLedger } from './standalone-work-item-plan';
 
 /** Accept one board message without waiting for any model call. */
@@ -48,12 +50,22 @@ export async function advanceStandaloneBoardRun(
     const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
     if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
     if (shutdown?.aborted || ledger.stopRequestedAt !== undefined) return ledger;
-    const done = new Set(ledger.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
-    const ready = ledger.workItems.find((item) => item.execution?.mode !== 'forEach'
-      && item.status === 'pending' && item.dependsOn.every((id) => done.has(id)));
+    const done = new Set(ledger.workItems.filter(item => item.status === 'completed').map(item => item.id));
+    const ready = ledger.workItems.find(item => item.execution?.mode === 'forEach'
+      ? item.status === 'running' && readyCollection(ledger, item)
+      : item.status === 'pending' && item.dependsOn.every(id => done.has(id)));
     if (!ready) return ledger;
-    const operationId = `advance-${createHash('sha256').update(JSON.stringify([runId, ready.id, ready.revision])).digest('hex')}`;
     try {
+      if (ready.execution?.mode === 'forEach') {
+        const result = await store.finalizeStandaloneBatch({ definitionId, runId, workItemId: ready.id });
+        if (result.submitted) {
+          const step = binding.plan.levels.flat().find(entry => entry.deliveryId === ready.deliveryId)!;
+          await notifyStandaloneReview(root, result.ledger, ready.id, step.artifactName);
+        }
+        if (result.ledger.revision === ledger.revision) return result.ledger;
+        continue;
+      }
+      const operationId = firstClaimId(ledger, ready);
       const after = await executeStandaloneWorkItem(store, {
         definitionId, runId, workItemId: ready.id, operationId, pendingRevision: ready.revision,
       }, root, ports, shutdown);
@@ -69,6 +81,47 @@ export async function advanceStandaloneBoardRun(
 }
 
 /** External commands identify the attempt but never supply dispatch credentials, observations or files. */
+const summaryRetry = cancellationRequest.extend({
+  workItemId: locatorSchema.shape.workItemId, expectedWorkItemRevision: reconciliationRequest.shape.expectedItemRevision,
+});
+export type StandaloneSummaryRetryRequest = Readonly<Required<ReturnType<typeof summaryRetry.parse>>>;
+
+/** A versioned, explicit retry of one failed downstream only. Never wake or enqueue its parents. */
+export async function retryStandaloneBatchSummary(
+  store: CollaborationExecutionStore, input: StandaloneSummaryRetryRequest,
+  root = getDataRoot(), ports?: StandaloneRunExecutionPorts,
+): Promise<StandaloneRunLedger> {
+  const request = summaryRetry.parse(input) as StandaloneSummaryRetryRequest;
+  const { operationId, workItemId, expectedRunRevision, expectedWorkItemRevision } = request;
+  const inspect = () => inspectBoardBatch(store, request);
+  const before = await inspect();
+  const item = before.workItems.find(entry => entry.id === workItemId);
+  if (!item || item.execution?.mode === 'forEach' || !batchDependencies(before, item).length) {
+    throw new Error('仅可重试整批下游交付');
+  }
+  const replayed = (ledger: StandaloneRunLedger) => {
+    const index = ledger.operations.findIndex(op => op.operationId === operationId);
+    if (index < 0) return false;
+    const op = ledger.operations[index]!;
+    if (index !== expectedRunRevision || !expectedWorkItemRevision || op.kind !== 'claim'
+      || !op.handoffHash || op.workItemId !== workItemId
+      || ledger.operations.slice(0, index).filter(entry => entry.workItemId === workItemId).length !== expectedWorkItemRevision) {
+      throw new CollaborationMutationConflictError('汇总重试操作与已有记录冲突');
+    }
+    return true;
+  };
+  if (replayed(before)) return before;
+  if (before.stopRequestedAt || item.status !== 'revision' || before.revision !== expectedRunRevision
+    || item.revision !== expectedWorkItemRevision) throw new CollaborationMutationConflictError('汇总状态或版本已变更');
+  try {
+    return await executeStandaloneWorkItem(store, { ...request, retrySummary: true }, root, ports);
+  } catch (error) {
+    const latest = await inspect();
+    if (replayed(latest)) return latest;
+    throw error;
+  }
+}
+
 export const recoveryTarget = cancellationRequest.omit({ expectedRunRevision: true });
 const boardReconciliation = locatorSchema.extend(reconciliationRequest.pick({
   operationId: true, expectedItemRevision: true,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { boardApi, BoardRequestError, takeBatchReceipt, type BoardRun, type BoardTask, type RunRef } from '@/services/agent-collaboration/board';
+import { boardApi, BoardRequestError, isBatchRun, takeBatchReceipt, type BoardRun, type BoardTask, type RunRef } from '@/services/agent-collaboration/board';
 
 export const runKey = ({ definitionId, runId }: RunRef): string => JSON.stringify([definitionId, runId]);
 export const problem = (reason: unknown): string => reason instanceof Error ? reason.message : '读取失败，请重试';
@@ -87,7 +87,9 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
     if (!task.standalone || !task.runId) {return;}
     const ref = { definitionId: task.standalone.definitionId, runId: task.runId };
     try {
-      await boardApi.deliver(task, decision, note);
+      const ledger = await boardApi.deliver(task, decision, note);
+      // A summary retry owns exactly one delivery. Refresh the projection without waking the run.
+      if (!decision && isBatchRun(ledger)) {return;}
       const boardLaunch = task.standalone.requestId || (detail && runKey(detail) === runKey(ref) && detail.requestId);
       if (boardLaunch && (!decision || decision === 'approve')) {void advance(ref, true);}
     } finally {

@@ -4,8 +4,8 @@
 
 | Task | 交付单元 | OpenSpec 提案 | 状态与任务 | 验收范围 |
 |---|---|---|---|---|
-| ACB10-T1 | 提供只读批次快照与增量更新 | [`expose-collaboration-batch-progress`](../../../../openspec/changes/expose-collaboration-batch-progress/proposal.md) | [实施中](../../../../openspec/changes/expose-collaboration-batch-progress/tasks.md) | AC1–3、AC6–7 |
-| ACB10-T2 | 生成阶段汇总并按原门控正式交接 | [`finalize-collaboration-batch-deliveries`](../../../../openspec/changes/finalize-collaboration-batch-deliveries/proposal.md) | [实施中](../../../../openspec/changes/finalize-collaboration-batch-deliveries/tasks.md) | AC3–8 |
+| ACB10-T1 | 提供只读批次快照与增量更新 | [`expose-collaboration-batch-progress`](../../../../openspec/changes/expose-collaboration-batch-progress/proposal.md) | [本地联合验收通过](../../../../openspec/changes/expose-collaboration-batch-progress/tasks.md) | AC1–3、AC6–7 |
+| ACB10-T2 | 生成阶段汇总并按原门控正式交接 | [`finalize-collaboration-batch-deliveries`](../../../../openspec/changes/finalize-collaboration-batch-deliveries/proposal.md) | [本地联合验收通过](../../../../openspec/changes/finalize-collaboration-batch-deliveries/tasks.md) | AC3–8 |
 
 ## ACB10-T1 提供只读批次快照与增量更新
 

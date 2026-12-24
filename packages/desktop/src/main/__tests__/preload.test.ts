@@ -75,12 +75,15 @@ describe('preload', () => {
     expect(await collaboration.readStandaloneBatchProgress(command)).toEqual(denied);
   });
 
-  it('ACB.9-C5 keeps batch commands on the dedicated bridge and treats a lost receipt as uncertain', async () => {
+  it.each([
+    { action: 'advance', definitionId: 'drawings', runId: 'run' },
+    { action: 'retrySummary', definitionId: 'drawings', runId: 'run', workItemId: 'run:reporter',
+      operationId: 'retry-1', expectedRunRevision: 68, expectedWorkItemRevision: 3 },
+  ])('keeps $action on the dedicated batch bridge and treats a lost receipt as uncertain', async command => {
     const api = await loadPreloadApi();
     const collaboration = api['collaboration'] as { dispatchStandaloneBatch(command: unknown): Promise<unknown> };
     const generic = api['ipcRenderer'] as ElectronBridge['ipcRenderer'];
     const channel = IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH;
-    const command = { action: 'advance', definitionId: 'drawings', runId: 'run' };
     const result = { status: 'accepted', definitionId: 'drawings', runId: 'run', definitionVersion: 1 };
     invoke.mockResolvedValueOnce(result);
     expect(await collaboration.dispatchStandaloneBatch(command)).toEqual(result);

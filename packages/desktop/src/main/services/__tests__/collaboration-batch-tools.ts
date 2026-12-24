@@ -12,6 +12,7 @@ import type { agentManager } from '@originos/core/lib/features/agent/server';
 // Use real Pi tool events, isolated input/output ports, session storage and ledger writes.
 // Only the model stream and the two tool implementations are controlled by the test.
 export async function controlledTools(root: string, count: number, lost?: number) {
+  const { getAgentCollaborationRunDirectory } = await import('@originos/core/lib/features/agent-collaboration');
   const inputRoot = await mkdtemp(path.join(root, 'inputs-'));
   const inputs = await Promise.all(Array.from({ length: count }, async (_, i) => {
     const inputRef = String(i + 1);
@@ -24,6 +25,8 @@ export async function controlledTools(root: string, count: number, lost?: number
   let scans = 0;
   const starts: number[] = [];
   const active = new Set<number>();
+  const reports = new Map<string, string>();
+  let omitReport = false;
   let peak = 0;
   const toolName = 'drawings';
   const execute = async (_id: string, raw: unknown) => {
@@ -34,7 +37,10 @@ export async function controlledTools(root: string, count: number, lost?: number
       const manifest = { schemaVersion: 1, batchId: params.batchId, entries: params.inputs, exclusions: [] };
       return { content, details: { source, manifest } };
     }
-    const i = Number(params.source.inputRef);
+    const { definitionId, runId, workItemId, inputRef } = params.source;
+    const run = getAgentCollaborationRunDirectory(definitionId, runId, root);
+    reports.set(workItemId, path.join(run, 'artifacts', 'output', 'reporter.json'));
+    const i = Number(inputRef);
     starts.push(i);
     active.add(i);
     peak = Math.max(peak, active.size);
@@ -48,13 +54,17 @@ export async function controlledTools(root: string, count: number, lost?: number
   type Session = NonNullable<ReturnType<typeof agentManager.getAgent>>;
   const sessions = new Map<string, Session>();
   const getAgent = (id: string) => sessions.get(id) ?? null;
-  const getOrCreateAgent = async (sessionId: string) => {
+  const getOrCreateAgent = async (sessionId: string, agentId: string) => {
     let first = true;
+    let parent: string | undefined;
     const pi = new Agent({
       sessionId,
-      initialState: { tools: [{ name: toolName, label: toolName, description: '', parameters: Type.Object({}), execute }] },
+      initialState: { tools: agentId === 'reporter' ? [] : [
+        { name: toolName, label: toolName, description: '', parameters: Type.Object({}), execute },
+      ] },
       streamFn: () => {
-        const call = { type: 'toolCall', id: 'call-1', name: toolName, arguments: {} };
+        const call = { type: 'toolCall', id: 'call-1', name: parent ? 'read_batch_collection' : toolName,
+          arguments: parent ? { workItemId: parent, offset: 0 } : {} };
         const message = { role: 'assistant', stopReason: first ? 'toolUse' : 'stop',
           content: first ? [call] : [{ type: 'text', text: '完成' }] };
         first = false;
@@ -69,7 +79,19 @@ export async function controlledTools(root: string, count: number, lost?: number
       getTools: () => pi.state.tools,
       setTools: (tools: AgentTool[]) => { pi.state.tools = tools; },
       subscribe: (listener: (event: AgentEvent) => void) => pi.subscribe(listener),
-      prompt: (prompt: string) => pi.prompt(prompt),
+      async prompt(prompt: string) {
+        if (agentId !== 'reporter') return pi.prompt(prompt);
+        // Only the actual collection tool installed for this session supplies the report contents.
+        parent = [...reports.keys()].find(id => prompt.includes(id));
+        if (!parent) throw new Error('汇总未收到已验收批次');
+        await pi.prompt(prompt);
+        const page = pi.state.messages.find(message => message.role === 'toolResult');
+        if (page?.role !== 'toolResult' || page.isError || page.toolName !== 'read_batch_collection') {
+          throw new Error('未能读取已验收集合');
+        }
+        if (omitReport) { omitReport = false; return; }
+        await writeFile(reports.get(parent)!, JSON.stringify(page.details), { flag: 'wx' });
+      },
     } as unknown as Session;
     sessions.set(sessionId, session);
     return session;
@@ -91,6 +113,7 @@ export async function controlledTools(root: string, count: number, lost?: number
   };
   return {
     dependencies, getAgent, getOrCreateAgent, starts, active, scans: () => scans, peak: () => peak,
+    omitNextReport: () => { omitReport = true; },
     finish: (i: number) => gates[i - 1]!.resolve(),
     finishAll: () => gates.forEach(gate => gate.resolve()),
   };

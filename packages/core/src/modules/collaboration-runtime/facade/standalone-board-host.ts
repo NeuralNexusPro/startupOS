@@ -9,7 +9,8 @@ import { CollaborationExecutionStore, type CollaborationExecutionDependencies } 
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
 import {
   advanceStandaloneBoardRun, inspectBoardBatch, launchStandaloneBoardRun, reconcileStandaloneBoardItem,
-  recoveryCommands, recoveryTarget, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
+  recoveryCommands, recoveryTarget, retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
+  type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
 } from './standalone-board';
 import {
   fenceDispatches, inspectExecution, stopBoardWorkers, type StandaloneItemSupervision,
@@ -185,6 +186,15 @@ export class StandaloneBoardHost {
     if (this.register(ledger)) return ledger;
     // A foreground once command also owns in-flight writes that drain must wait for.
     const work = advanceStandaloneBoardRun(this.store, { definitionId, runId }, this.root, this.options.ports);
+    this.tasks.add(work);
+    try { return await work; }
+    finally { this.tasks.delete(work); }
+  }
+
+  /** Same trusted ports as initial execution, but only the requested failed delivery may run. */
+  async retrySummary(input: StandaloneSummaryRetryRequest): Promise<StandaloneRunLedger> {
+    this.ensureOpen();
+    const work = retryStandaloneBatchSummary(this.store, input, this.root, this.options.ports);
     this.tasks.add(work);
     try { return await work; }
     finally { this.tasks.delete(work); }

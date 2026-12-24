@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { checkSubmittedDelivery, getAgentCollaborationRunDirectory, type DeliveryCheckResult } from '../../../lib/features/agent-collaboration';
-import { batchWorkerReceipt, type BatchDelivery } from './standalone-batch-ledger';
-import { standaloneBatchEvidence } from './standalone-batch-manifest';
+import type { BatchDelivery } from './standalone-batch-ledger';
+import { batchWorkerReceipt, standaloneBatchEvidence } from './standalone-batch-manifest';
+import type { StandaloneBatchCollection } from './standalone-batch-collection';
+import type { StandaloneWorkItemState } from './standalone-work-item-plan';
 import { standaloneItemEvidenceRef, type StandaloneItemReceipt } from './standalone-item-receipt';
 
 /** Contents are checked outside the ledger lock. Recheck identity/version before committing. */
@@ -90,14 +92,39 @@ export async function checkBatchFiles(
   dataRoot: string, definitionId: string, delivery: BatchDelivery, create = false,
 ): Promise<CheckedBatchDelivery> {
   const { item, receipt } = delivery;
-  const { runId, sessionId } = receipt.source;
+  return checkFrozenManifest(dataRoot, definitionId, receipt.source.runId, item, {
+    evidenceRef: batchWorkerReceipt(receipt).evidenceRef, evidence: standaloneBatchEvidence(receipt),
+    folder: receipt.source.sessionId, contents: JSON.stringify(receipt),
+  }, create);
+}
+
+export function collectionReceipt({ evidenceHash }: StandaloneBatchCollection) {
+  return { evidenceHash, evidenceRef: `evidence/collection-${evidenceHash}.md` };
+}
+
+export function checkCollectionFiles(
+  dataRoot: string, item: StandaloneWorkItemState, collection: StandaloneBatchCollection, create = false,
+) {
+  const { definitionId, runId } = collection.manifest;
+  return checkFrozenManifest(dataRoot, definitionId, runId, item, {
+    evidenceRef: collectionReceipt(collection).evidenceRef, evidence: collection.evidenceText,
+    folder: `collection-${collection.evidenceHash}`, contents: JSON.stringify(collection.manifest),
+  }, create);
+}
+
+/** Both types of manifest use the original delivery gate and publish only the verified staged inode. */
+async function checkFrozenManifest(
+  dataRoot: string, definitionId: string, runId: string, item: StandaloneWorkItemState,
+  file: { evidenceRef: string; evidence: string; folder: string; contents: string }, create: boolean,
+): Promise<CheckedBatchDelivery> {
+  const collection = item.execution?.mode === 'forEach';
   try {
     const base = await fs.realpath(dataRoot);
     const run = getAgentCollaborationRunDirectory(definitionId, runId, base);
     const root = await directory(base, path.relative(base, path.join(run, 'artifacts')), create);
     await directory(root, 'evidence', create);
-    const evidence = path.join(root, batchWorkerReceipt(receipt).evidenceRef);
-    const checks = [await verifyFile(evidence, standaloneBatchEvidence(receipt), create)];
+    const evidence = path.join(root, file.evidenceRef);
+    const checks = [await verifyFile(evidence, file.evidence, create, collection)];
     const recheck = async (): Promise<void> => { for (const validate of checks) await validate(); };
     const expected = item.requiresHitl ? 'pending_hitl' : 'accepted';
     const gate = async (location: string): Promise<DeliveryCheckResult> => {
@@ -105,20 +132,28 @@ export async function checkBatchFiles(
       check(result.status === expected);
       return result;
     };
-    if (!item.criteria.some(c => c.check === 'artifact_exists')) {
+    if (!(collection && item.artifactPath) && !item.criteria.some(c => c.check === 'artifact_exists')) {
       return { result: await gate(root), recheck, publish: () => gate(root) };
     }
     // A rejected attempt must leave the contractual destination free for its successor.
     const relative = item.artifactPath;
     check(relative && !relative.includes('\\') && !relative.includes(':')
       && !relative.split('/').some(part => !part || part === '.' || part === '..')
-      && !/^\.batch(?:\/|$)/i.test(relative) && relative.toLowerCase() !== batchWorkerReceipt(receipt).evidenceRef);
+      && !/^\.batch(?:\/|$)/i.test(relative) && relative.toLowerCase() !== file.evidenceRef
+      && !(collection && /^\.items(?:\/|$)/i.test(relative)));
     const committed = !create && item.status === 'completed';
-    const location = committed ? root : await directory(root, path.join('.batch', sessionId), create);
+    const location = committed ? root : await directory(root, path.join('.batch', file.folder), create);
     const parent = path.dirname(relative);
     if (parent !== '.') await directory(location, parent, create);
     const manifest = path.join(location, relative);
-    checks.push(await verifyFile(manifest, JSON.stringify(receipt), create));
+    checks.push(await verifyFile(manifest, file.contents, create));
+    if (collection && committed) {
+      // A copy with identical bytes is not the inode published by this round.
+      const staged = path.join(root, '.batch', file.folder, relative);
+      const version = await fs.lstat(manifest, { bigint: true });
+      check(version.nlink === 2n && await fs.realpath(staged) === staged
+        && sameFile(version, await fs.lstat(staged, { bigint: true })));
+    }
     const result = await gate(location);
     const publish = async (): Promise<DeliveryCheckResult> => {
       if (parent !== '.') await directory(root, parent, true);
@@ -135,13 +170,14 @@ export async function checkBatchFiles(
       }
       const published = await fs.lstat(target, { bigint: true });
       // link() changes ctime, but must never change the file identity, length or content version.
-      check(await fs.realpath(target) === target && published.isFile() && published.ino === version.ino
+      check(await fs.realpath(target) === target && published.isFile() && (!collection || published.nlink === 2n)
+        && published.ino === version.ino
         && published.dev === version.dev && published.size === version.size && published.mtimeNs === version.mtimeNs);
       return gate(root);
     };
     return { result, recheck, publish };
   } catch {
     // A missing artifact is corruption, never a missing ledger or an invitation to recreate it.
-    throw new Error('分发清单交付证据缺失、越界或已变更');
+    throw new Error(collection ? '集合清单交付证据缺失、越界或已变更' : '分发清单交付证据缺失、越界或已变更');
   }
 }

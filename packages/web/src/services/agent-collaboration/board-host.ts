@@ -7,7 +7,7 @@ import {
   CollaborationExecutionStore, StandaloneBoardHost, advanceStandaloneBoardRun, findStandaloneBoardRun,
   launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
   type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
-  type StandaloneRunLedger,
+  type StandaloneRunLedger, type StandaloneSummaryRetryRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 function contracts(root: string): SolutionExecutionContractPort {
@@ -16,7 +16,8 @@ function contracts(root: string): SolutionExecutionContractPort {
 }
 
 export type BoardBatchCommand = ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
-  | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
+  | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest)
+  | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest);
 
 export interface BoardBatchResult {
   readonly ledger: StandaloneRunLedger;
@@ -155,9 +156,24 @@ function registeredHost(root: string, userId: string | null): StandaloneBoardHos
   return registration && registration.ready && registration.current() ? registration.host : undefined;
 }
 
-/** Never downgrade a batch control to ordinary execution. Cancellation can fence a sweep in progress. */
-export async function controlBoardBatch(command: BoardBatchCommand, userId: string): Promise<BoardBatchResult | null> {
-  const registration = hosts.get(scopeKey(path.resolve(getDataRoot()), userId));
+/** Only a verified non-batch board run can use the legacy retry. Never infer it from a missing host. */
+export async function controlBoardBatch(command: BoardBatchCommand, userId: string): Promise<BoardBatchResult | 'ordinary' | null> {
+  const root = path.resolve(getDataRoot());
+  const registration = hosts.get(scopeKey(root, userId));
+  if (command.action === 'retrySummary') {
+    const ready = registration?.ready && registration.current();
+    const { binding, ledger } = await boardStore(root).inspectStandaloneRunWithBinding(command.definitionId, command.runId);
+    const item = ledger.workItems.find(entry => entry.id === command.workItemId);
+    if (!binding.boardRequest || !item || path.resolve(getDataRoot()) !== root) { throw new Error('重试目标无效'); }
+    if (!ledger.workItems.some(entry => entry.execution?.mode === 'forEach')) {
+      if (ledger.revision !== command.expectedRunRevision || item.revision !== command.expectedWorkItemRevision) {
+        throw new Error('交付版本已变更');
+      }
+      return 'ordinary';
+    }
+    if (!ready) { return null; }
+  }
+  // Cancellation can fence a sweep in progress. Recheck the same registration after any async reads.
   if (!registration?.current() || (!registration.ready && command.action !== 'cancel')) { return null; }
   // Coalesce only identical in-flight requests. The ledger adjudicates every conflict and durable replay.
   const id = JSON.stringify(command);
@@ -171,6 +187,19 @@ export async function controlBoardBatch(command: BoardBatchCommand, userId: stri
 
 async function applyBatchCommand(registration: Registration, command: BoardBatchCommand): Promise<BoardBatchResult> {
   const { host } = registration;
+  if (command.action === 'retrySummary') {
+    const { action: _action, ...input } = command;
+    // Core checks the direct dependency, original versions, live grants and idempotent replay under the run lock.
+    const ledger = await host.retrySummary(input);
+    if (!registration.current()) { throw new Error('协作宿主授权已失效'); }
+    // A concurrent stop can return a ledger without a claim. Replays retain the original claim position.
+    const claim = ledger.operations[input.expectedRunRevision];
+    if (claim?.kind !== 'claim' || claim.operationId !== input.operationId
+      || claim.workItemId !== input.workItemId || !claim.handoffHash) {
+      throw new Error('汇总重试认领未确认');
+    }
+    return { ledger };
+  }
   if (command.action === 'cancel') {
     const { action: _action, ...input } = command;
     return { ledger: await host.cancel(input) };

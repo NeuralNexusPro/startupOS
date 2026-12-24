@@ -18,6 +18,8 @@ import type { StandaloneItemHost } from './standalone-item-tool';
 import {
   completionProof, superviseLease, watchDispatch, type StandaloneItemSupervision,
 } from './standalone-execution-supervision';
+import { openBatchUpstream } from './standalone-batch-upstream';
+import { batchDependencies } from './standalone-batch-handoff';
 import { isBatchDispatcher } from './standalone-batch-ledger';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type {
@@ -41,6 +43,9 @@ interface StandaloneExecutionInput {
   operationId: string;
   /** An automatic advance may only claim the pending attempt it originally saw. */
   pendingRevision?: number;
+  retrySummary?: boolean;
+  expectedRunRevision?: number;
+  expectedWorkItemRevision?: number;
 }
 
 // Never share a trusted host's in-flight dispatch with another store's request.
@@ -107,6 +112,8 @@ async function runStandaloneWorkItem(
   const worker = isBatchDispatcher(before, item.id) ? batchWorker : ports.worker;
   if (!worker) throw new Error('缺少分发工具宿主授权');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
+  if (input.retrySummary && (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision
+    || item.status !== 'revision')) throw new CollaborationMutationConflictError('汇总状态或版本已变更');
   const priorClaim = before.operations.find((operation) => operation.operationId === input.operationId);
   if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status !== 'running') {
     return before;
@@ -127,6 +134,7 @@ async function runStandaloneWorkItem(
   shutdown?.throwIfAborted();
   const active = claimed.workItems.find((candidate) => candidate.id === item.id)!;
   if (active.status !== 'running' || active.claimOperationId !== input.operationId) return claimed;
+  const lifetime = new AbortController();
   let dispatched = false;
   try {
     const identity = await ports.resolveIdentity(active);
@@ -136,13 +144,22 @@ async function runStandaloneWorkItem(
       throw new Error('Worker 身份与冻结计划不一致');
     }
     const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
+    const batches = batchDependencies(claimed, active);
     const upstreamArtifacts = await Promise.all(active.dependsOn.map(async (parent) => {
       const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
       if (!dependency || dependency.status !== 'completed') throw new Error('上游交付尚未验收通过');
+      if (dependency.batch) {
+        const access = shutdown ? AbortSignal.any([shutdown, lifetime.signal]) : lifetime.signal;
+        const collection = await openBatchUpstream(store, input, parent, access);
+        return { name: dependency.outputArtifactRef, collection };
+      }
       const relative = dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
       const evidence = binding.boardRequest && dependency.workerReceipt
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
-      return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
+      return {
+        name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined,
+        evidence: batches.length ? undefined : evidence,
+      };
     }));
     if (claimed.workItems.some(task => task.execution?.mode === 'forEach')) {
       const latest = await store.inspectStandaloneRun(input.definitionId, input.runId);
@@ -158,40 +175,31 @@ async function runStandaloneWorkItem(
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
       ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
       artifactRoot, upstreamArtifacts, identity, shutdown,
-    });
-    const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
-    const currentItem = current.workItems.find((candidate) => candidate.id === item.id);
-    if (currentItem?.status !== 'running' || currentItem.claimOperationId !== input.operationId) {
-      throw new Error('Worker 结果晚于当前执行租约');
-    }
-    const submitted = await store.submitStandaloneDelivery({
-      ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
-      payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
-      evidenceText: result.evidenceText, workerSessionId: result.sessionId, batchReceipt: result.batchReceipt,
-      expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
-    });
-    const submittedItem = submitted.workItems.find((candidate) => candidate.id === item.id);
-    if (submittedItem?.status === 'waiting_hitl') {
-      try {
-        await new NotificationManager(root).createNotification(
-          NotificationType.SYSTEM_MESSAGE,
-          'Agent 协作交付等待验收',
-          `${step.artifactName} 等待 ${submittedItem.approverName ?? '审批人'} 在任务看板验收`,
-          { source: 'agent-collaboration', definitionId: input.definitionId, runId: input.runId,
-            workItemId: item.id, evidenceHash: submittedItem.workerReceipt?.evidenceHash,
-            activationTarget: { entryType: 'agent-collaboration', entryId: input.definitionId, runId: input.runId } },
-          { sessionId: input.runId,
-            idempotencyKey: `agent-collaboration:${input.definitionId}:${input.runId}:${item.id}:${input.operationId}` },
-        );
-      } catch (notificationError) {
-        console.error('[agent-collaboration] HITL notification failed:', notificationError);
+      ...(batches.length ? { batchUserId: batches[0]!.batch!.source.userId } : {}),
+    }).finally(() => lifetime.abort());
+    const submit = async () => {
+      const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
+      const currentItem = current.workItems.find(candidate => candidate.id === item.id);
+      if (currentItem?.status !== 'running' || currentItem.claimOperationId !== input.operationId) {
+        throw new Error('Worker 结果晚于当前执行租约');
       }
-    }
+      return store.submitStandaloneDelivery({
+        ...input, claimOperationId: input.operationId, operationId: `${input.operationId}:submit`,
+        payloadHash: createHash('sha256').update(result.evidenceText).digest('hex'),
+        evidenceText: result.evidenceText, workerSessionId: result.sessionId, batchReceipt: result.batchReceipt,
+        expectedRunRevision: current.revision, expectedWorkItemRevision: currentItem.revision,
+      });
+    };
+    // A sibling can advance the run while the host hashes a large collection. Retry only this same receipt.
+    const submitted = await (batches.length ? writeItem(submit) : submit());
+    await notifyStandaloneReview(root, submitted, item.id, step.artifactName);
     return submitted;
   } catch (error) {
+    lifetime.abort();
     if (shutdown?.aborted && (!dispatched || error === shutdown.reason)) throw shutdown.reason;
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
     const failed = current.workItems.find((candidate) => candidate.id === item.id);
+    if (current.stopRequestedAt) return current;
     if (failed?.status === 'running' && failed.claimOperationId === input.operationId) {
       await store.recordStandaloneWorkerFailure({
         ...input, claimOperationId: input.operationId,
@@ -201,6 +209,29 @@ async function runStandaloneWorkItem(
       });
     }
     throw error;
+  }
+}
+
+export async function notifyStandaloneReview(
+  root: string, ledger: StandaloneRunLedger, workItemId: string, artifactName: string,
+) {
+  const { scope: { definitionId }, runId } = ledger;
+  const item = ledger.workItems.find(entry => entry.id === workItemId);
+  if (item?.status !== 'waiting_hitl') return;
+  const operationId = item.claimOperationId ?? item.machineReceipt!.operationId;
+  try {
+    await new NotificationManager(root).createNotification(
+      NotificationType.SYSTEM_MESSAGE,
+      'Agent 协作交付等待验收',
+      `${artifactName} 等待 ${item.approverName ?? '审批人'} 在任务看板验收`,
+      { source: 'agent-collaboration', definitionId, runId,
+        workItemId: item.id, evidenceHash: item.workerReceipt?.evidenceHash,
+        activationTarget: { entryType: 'agent-collaboration', entryId: definitionId, runId } },
+      { sessionId: runId,
+        idempotencyKey: `agent-collaboration:${definitionId}:${runId}:${item.id}:${operationId}` },
+    );
+  } catch (notificationError) {
+    console.error('[agent-collaboration] HITL notification failed:', notificationError);
   }
 }
 

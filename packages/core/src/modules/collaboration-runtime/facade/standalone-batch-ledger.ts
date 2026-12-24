@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
+import { batchDecisionHash, verifyCollections, verifyHandoffClaims } from './standalone-batch-handoff';
 import { verifyBatchStop } from './standalone-item-recovery';
 import { verifyStandaloneItemHistory } from './standalone-item-ledger';
 import {
-  standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
+  batchWorkerReceipt, standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
 
 import type {
@@ -13,7 +14,6 @@ import type {
 } from './standalone-work-item-plan';
 
 type Owner = NonNullable<StandaloneRunOperation['batchOwner']>;
-type Decision = NonNullable<StandaloneRunOperation['batchDecision']>;
 
 function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -26,16 +26,6 @@ function check(value: unknown): asserts value {
 export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: string): boolean {
   return ledger.workItems.some(item => item.execution?.mode === 'forEach'
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
-}
-
-export function batchDecisionHash(decision: Decision, approverName: string, evidenceHash: string): string {
-  return hash([decision.payloadHash, approverName, decision.decision, decision.note, evidenceHash]);
-}
-
-export function batchWorkerReceipt(receipt: StandaloneBatchReceipt) {
-  const { evidenceHash, source: { sessionId } } = receipt;
-  // The legacy run API exposes the evidence path. The digest already binds the attempt and source.
-  return { sessionId, evidenceHash, evidenceRef: `evidence/${evidenceHash}.md` };
 }
 
 function verifiedReceipt(
@@ -208,29 +198,35 @@ export function verifyStandaloneBatches(ledger: StandaloneRunLedger, owner?: Own
   verifyBatchStop(ledger, owner?.userId);
   const groups = new Map(ledger.workItems.map(item => [item.id, [] as StandaloneRunOperation[]]));
   const dispatchers = new Set(ledger.workItems.filter(i => i.execution?.mode === 'forEach').map(i => i.dependsOn[0]));
+  const parents = new Set(ledger.workItems.filter(i => i.execution?.mode === 'forEach').map(i => i.id));
+  if (parents.size) check((ledger.status === 'completed') === ledger.workItems.every(i => i.status === 'completed'));
   for (const op of ledger.operations) {
     if (op.kind === 'batch-stop') continue;
+    check(!parents.has(op.workItemId) || op.handoffOutcome === undefined);
     check(op.batchOwner === undefined || op.batchOwner && op.kind === 'claim' && dispatchers.has(op.workItemId));
     check(op.batchReceipt === undefined || op.batchReceipt && op.kind === 'submit' && dispatchers.has(op.workItemId));
-    check(op.batchDecision === undefined || op.batchDecision && op.kind === 'decision' && dispatchers.has(op.workItemId));
+    check(op.batchDecision === undefined || op.batchDecision && op.kind === 'decision'
+      && (dispatchers.has(op.workItemId) || parents.has(op.workItemId)));
     groups.get(op.workItemId)!.push(op);
   }
   const deliveries: BatchDelivery[] = [];
   for (const item of ledger.workItems) {
     const operations = groups.get(item.id)!;
     if (item.execution?.mode === 'forEach') {
-      check(item.machineReceipt === undefined && item.workerReceipt === undefined && item.approvalReceipt === undefined
-        && item.failureReason === undefined && item.leaseExpiresAt === undefined);
       if (item.batch === undefined) {
-        check(!operations.length && item.status === 'pending');
+        check(!operations.length && item.status === 'pending' && item.machineReceipt === undefined
+          && item.workerReceipt === undefined && item.approvalReceipt === undefined
+          && item.failureReason === undefined && item.leaseExpiresAt === undefined);
       } else {
         check(item.batch && operations[0]?.kind === 'materialize'
           && ledger.workItems.some(upstream => upstream.id === item.dependsOn[0] && upstream.status === 'completed'
             && upstream.workerAttempts && upstream.execution?.mode !== 'forEach'));
-        verifyStandaloneItemHistory(ledger, item, operations.slice(1));
+        verifyStandaloneItemHistory(ledger, item, operations.filter(op => op.itemId !== undefined));
+        verifyCollections(ledger, item, operations.slice(1));
       }
     } else {
       check(item.batch === undefined);
+      verifyHandoffClaims(ledger, item, operations);
       if (!dispatchers.has(item.id)) continue;
       // ACB.7 can inspect a pre-handshake upstream. It has no trusted receipt and can never seed a batch.
       if (!operations.length) {
@@ -241,7 +237,7 @@ export function verifyStandaloneBatches(ledger: StandaloneRunLedger, owner?: Own
         check(!owner);
         continue;
       }
-      check(ledger.status === 'running');
+      check(ledger.status === 'running' || ledger.status === 'completed');
       const delivery = verifyDispatcher(ledger, item, operations, owner);
       if (delivery) deliveries.push(delivery);
     }

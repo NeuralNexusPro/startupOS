@@ -61,11 +61,19 @@ function launchFailureStatus(error: unknown): number {
 async function postBatchCommand(request: Request, command: BoardBatchCommand): Promise<NextResponse> {
   if (new URL(request.url).search) { return NextResponse.json({ error: '批量操作参数无效' }, { status: 400 }); }
   const userId = localWorkerUser(request);
-  if (!userId) { return NextResponse.json({ error: '无权操作该批次' }, { status: 403 }); }
+  if (!userId || (command.action === 'retrySummary' && !request.headers.has('origin'))) {
+    return NextResponse.json({ error: '无权操作该批次' }, { status: 403 });
+  }
   try {
     const result = await controlBoardBatch(command, userId);
-    return result ? batchResponse(result)
-      : NextResponse.json({ error: '批量协作宿主暂不可用' }, { status: 503 });
+    if (!result) { return NextResponse.json({ error: '批量协作宿主暂不可用' }, { status: 503 }); }
+    if (result === 'ordinary' || command.action === 'retrySummary') {
+      return NextResponse.json(result === 'ordinary' ? { status: 'ordinary' } : {
+        status: 'accepted', definitionId: result.ledger.scope.definitionId, runId: result.ledger.runId,
+        definitionVersion: result.ledger.definitionVersion,
+      }, { headers: { 'Cache-Control': 'private, no-store' } });
+    }
+    return batchResponse(result);
   } catch {
     // A journal or grant provider may throw private proof, session and file data.
     return NextResponse.json({ error: '批量操作未确认，请刷新后核对当前状态' }, { status: 409 });

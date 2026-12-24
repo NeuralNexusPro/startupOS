@@ -2,8 +2,11 @@ import { collaborationIdPattern } from '@originos/core/lib/features/agent-collab
 import { z } from 'zod';
 
 import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+import type { StandaloneSummaryRetryRequest } from '@originos/core/modules/collaboration-runtime/facade';
 
+export const boardRunsUrl = '/api/agent-collaborations/runs';
 export type BoardCommand = ({ action: 'launch' } & BoardLaunchRequest)
+  | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
   | { action: 'advance'; definitionId: string; runId: string };
 
 const identifier = z.string().regex(collaborationIdPattern);
@@ -25,13 +28,24 @@ interface BatchBridge {
   dispatchStandaloneBatch?(command: BoardCommand): Promise<Result>;
 }
 
-/** Only an absent bridge or an explicit ordinary reply authorizes the HTTP command. */
+/** Both hosts must explicitly identify an ordinary run before retry can fall back to execute. */
 export async function dispatchBatch(command: BoardCommand): Promise<Result> {
   try {
-    const bridge = typeof window === 'undefined' ? undefined
-      : (window as Window & { electron?: { collaboration?: BatchBridge } }).electron?.collaboration;
-    if (bridge?.dispatchStandaloneBatch === undefined) { return { status: 'ordinary' }; }
-    const reply = result.safeParse(await bridge.dispatchStandaloneBatch(command));
+    const desktop = typeof window === 'undefined' ? undefined
+      : (window as Window & { electron?: { collaboration?: BatchBridge } }).electron;
+    const bridge = desktop?.collaboration;
+    let value: unknown;
+    if (bridge?.dispatchStandaloneBatch !== undefined) {
+      value = await bridge.dispatchStandaloneBatch(command);
+    } else if (command.action === 'retrySummary') {
+      if (desktop) { return { status: 'rejected', code: 503 }; }
+      const response = await fetch(boardRunsUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(command),
+        redirect: 'error', signal: AbortSignal.timeout(300000),
+      });
+      value = response.ok ? await response.json() : { status: 'rejected', code: response.status };
+    } else { return { status: 'ordinary' }; }
+    const reply = result.safeParse(value);
     if (reply.success) { return reply.data; }
   } catch { /* A lost acknowledgement may already have a durable request. */ }
   return { status: 'uncertain' };

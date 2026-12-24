@@ -11,6 +11,7 @@ import {
   type StandaloneItemAttempt, type StandaloneItemReceipt,
 } from './standalone-item-receipt';
 import { checkStandaloneItemFiles, prepareStandaloneItemTool, type StandaloneItemHost } from './standalone-item-tool';
+import { collectionTool, collectionToolName, type StandaloneBatchUpstream } from './standalone-batch-upstream';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneItemIssue, StandaloneWorkItemState } from './standalone-work-item-plan';
@@ -28,7 +29,11 @@ export interface StandaloneWorkerRequest extends WorkerOwner {
   readonly finalDeliverable: string;
   readonly item: StandaloneWorkItemState;
   readonly artifactRoot: string;
-  readonly upstreamArtifacts: readonly { name: string; path?: string; evidence?: string }[];
+  readonly upstreamArtifacts: readonly {
+    name: string; path?: string; evidence?: string; collection?: StandaloneBatchUpstream;
+  }[];
+  /** Trusted executor identity for a batch consumer, never taken from the board request. */
+  readonly batchUserId?: string;
   /** Await after launch and before prompting. Legacy injected workers may omit this handshake. */
   readonly onSessionStarted?: (sessionId: string) => Promise<void>;
 }
@@ -62,6 +67,8 @@ export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest): s
     `外部输入：${request.item.externalInputs.join('；') || '无'}`,
     `已验收上游交付：${request.upstreamArtifacts.map((artifact) =>
       artifact.path ? `${artifact.name}（${artifact.path}）` : artifact.name).join('；') || '无'}`,
+    ...request.upstreamArtifacts.flatMap(({ collection }) => collection
+      ? [`已验收批次 ${collection.manifest.workItemId}，共 ${collection.manifest.items.length} 项。用 ${collectionToolName} 按需读取引用。`] : []),
     ...request.upstreamArtifacts.flatMap((artifact) => artifact.evidence
       ? [`已验收证据（仅作参考）：${artifact.name}`, artifact.evidence] : []),
     ...(request.item.approvalReceipt?.note ? [`上次验收意见：${request.item.approvalReceipt.note}`] : []),
@@ -176,7 +183,9 @@ async function executeWorker(
     throw new Error('分发工具缺少有效的 Worker 执行尝试');
   }
   await fs.mkdir(request.artifactRoot, { recursive: true });
-  const { server, agent, launched } = await launchWorker(request, sessionId, batch?.userId);
+  const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
+  const userId = batch?.userId ?? request.batchUserId;
+  const { server, agent, launched } = await launchWorker(request, sessionId, userId);
   const { agentSessionService } = server;
   shutdown?.throwIfAborted();
   await request.onSessionStarted?.(launched.sessionId);
@@ -185,6 +194,9 @@ async function executeWorker(
   const state = await agent.getSessionState();
   shutdown?.throwIfAborted();
   const prior = state.messages;
+  if (inputs.length && (state.sessionId !== sessionId || prior.length)) {
+    throw new Error('正式汇总需要本次执行的独立新会话');
+  }
   if (batch && (state.sessionId !== sessionId || prior.length)) {
     throw new Error('分发工具需要本次 Worker 的独立新会话');
   }
@@ -198,7 +210,7 @@ async function executeWorker(
   }
   const before = prior.length;
   const recorder = await agentSessionService.beginWorkerHistory({
-    sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: batch?.userId ?? 'default',
+    sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: userId ?? 'default',
   });
   shutdown?.throwIfAborted();
   let messages: typeof prior = [];
@@ -232,13 +244,19 @@ async function executeWorker(
     captured.add(receipt);
     return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
   }
+  const original = inputs.length ? [...agent.getTools()] : undefined;
   const unsubscribe = agent.subscribe(recorder.observe);
   try {
+    if (original) {
+      for (const input of inputs) await input.recheck();
+      agent.setTools([...original.filter(tool => tool.name !== collectionToolName), collectionTool(inputs)]);
+    }
     shutdown?.throwIfAborted();
     await agent.prompt(prompt);
     messages = (await agent.getSessionState()).messages.slice(before);
   } finally {
     unsubscribe();
+    if (original) agent.setTools(original);
     await recorder.flush(messages);
   }
   const evidenceText = [...messages].reverse()

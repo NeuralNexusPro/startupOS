@@ -1,4 +1,4 @@
-import { dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
+import { boardRunsUrl as runs, dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
 
 import type { WorkerSessionSelection } from './worker-session';
 import type { BoardLaunchRequest, listLaunchableAgentCollaborations } from '@originos/core/lib/features/agent-collaboration';
@@ -40,7 +40,6 @@ export function expiredTask(task: BoardTask): boolean {
     && Date.parse(task.standalone.leaseExpiresAt) <= Date.now());
 }
 
-const runs = '/api/agent-collaborations/runs';
 export class BoardRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
@@ -71,11 +70,11 @@ const sending = new Set<string>();
 // TaskConversation passes a fresh RunRef to its immediate advance callback. Consume
 // the receipt once there, without suppressing a later user command or a decision.
 const batchReceipts = new Set<string>();
-const isBatch = (ledger: StandaloneRunLedger): boolean =>
+export const isBatchRun = (ledger: StandaloneRunLedger): boolean =>
   Array.isArray(ledger?.workItems) && ledger.workItems.some(item => item?.execution?.mode === 'forEach');
 
 function received(ledger: StandaloneRunLedger): StandaloneRunLedger {
-  if (isBatch(ledger)) {
+  if (isBatchRun(ledger)) {
     // A sender can unmount before consuming its receipt. Retain no ledger or message.
     if (batchReceipts.size >= 64) { batchReceipts.delete(batchReceipts.values().next().value!); }
     batchReceipts.add(JSON.stringify([ledger.scope.definitionId, ledger.runId]));
@@ -97,7 +96,7 @@ async function inspect(query: Record<string, string>, accepted?: BatchAcceptance
     throw error;
   }
   if (accepted && (ledger?.scope?.kind !== 'agent-collaboration' || ledger.scope.definitionId !== accepted.definitionId
-      || ledger.runId !== accepted.runId || ledger.definitionVersion !== accepted.definitionVersion || !isBatch(ledger))) { throw uncertain(); }
+      || ledger.runId !== accepted.runId || ledger.definitionVersion !== accepted.definitionVersion || !isBatchRun(ledger))) { throw uncertain(); }
   return ledger;
 }
 
@@ -108,10 +107,20 @@ async function lookup(requestId: string): Promise<StandaloneRunLedger> {
   return ledger;
 }
 
+function ordinaryCommand(input: BoardCommand): Promise<StandaloneRunLedger> {
+  if (input.action !== 'retrySummary') { return command(input.action === 'launch' ? 'POST' : 'PATCH', input); }
+  const { definitionId, runId, workItemId, operationId } = input;
+  return command('PATCH', { action: 'execute', definitionId, runId, workItemId, operationId });
+}
+
 async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
   const reply = await dispatchBatch(input);
-  if (reply.status === 'ordinary') { return command(input.action === 'launch' ? 'POST' : 'PATCH', input); }
-  if (reply.status === 'rejected') { throw new BoardRequestError(rejected[reply.code], reply.code); }
+  if (reply.status === 'ordinary') { return ordinaryCommand(input); }
+  if (reply.status === 'rejected') {
+    const message = input.action === 'retrySummary' && reply.code === 409
+      ? '重试未确认，请刷新后核对当前任务' : rejected[reply.code];
+    throw new BoardRequestError(message, reply.code);
+  }
   if (reply.status !== 'accepted' || reply.definitionId !== input.definitionId) { throw uncertain(); }
   if (input.action === 'launch') {
     if (reply.definitionVersion !== input.version) { throw uncertain(); }
@@ -119,7 +128,14 @@ async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
     return lookup(input.requestId);
   }
   if (reply.runId !== input.runId) { throw uncertain(); }
-  return inspect({ definitionId: input.definitionId, runId: input.runId }, reply);
+  const ledger = await inspect({ definitionId: input.definitionId, runId: input.runId }, reply);
+  if (input.action === 'retrySummary') {
+    const item = ledger.workItems.find(entry => entry?.id === input.workItemId);
+    if (!item || !(ledger.revision > input.expectedRunRevision && item.revision > input.expectedWorkItemRevision)) {
+      throw uncertain();
+    }
+  }
+  return ledger;
 }
 
 export const boardApi = {
@@ -145,10 +161,10 @@ export const boardApi = {
   deliver(task: BoardTask, decision?: 'approve' | 'reject' | 'revise', note?: string): Promise<StandaloneRunLedger> {
     const item = task.standalone;
     if (!item || !task.runId) { throw new Error('无法定位交付任务'); }
-    return command('PATCH', {
-      definitionId: item.definitionId, runId: task.runId, workItemId: task.id, operationId: crypto.randomUUID(),
-      ...(decision ? { action: 'decide', decision, note, expectedRunRevision: item.runRevision,
-        expectedWorkItemRevision: item.workItemRevision } : { action: 'execute' }),
-    });
+    const target = { definitionId: item.definitionId, runId: task.runId, workItemId: task.id, operationId: crypto.randomUUID() };
+    const snapshot = { expectedRunRevision: item.runRevision, expectedWorkItemRevision: item.workItemRevision };
+    if (decision) { return command('PATCH', { ...target, action: 'decide', decision, note, ...snapshot }); }
+    if (!item.requestId) { return command('PATCH', { ...target, action: 'execute' }); }
+    return dispatch({ ...target, action: 'retrySummary', ...snapshot });
   },
 };

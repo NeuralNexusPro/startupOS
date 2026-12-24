@@ -31,6 +31,16 @@
 
 仅当全部条目均已提交且未停止，`standaloneBatchCollection` 才能生成包含当前文件引用、大小及摘要的清单和证据文本。正式交接前通过 `checkStandaloneBatchCollection` 在运行锁外逐项核对授权、输入与文件，在写入或认领时对当前账本执行 `recheck`。查看统计不授予文件访问或交接权限。
 
+### 正式交接与单独重试
+
+`StandaloneBoardHost` 在最后一项落账后核对集合及全部上游依赖。缺料、失败、取消、待核对和缺少退出证明的旧尝试都会阻止交接。父节点以有序集合记录证据和机器验收结果，不占用普通 Worker 会话。已配置人工确认的节点沿用原审批流程，必须核对打开时的运行版本、工作项版本和证据摘要。
+
+下游首次认领绑定冻结运行、汇总工作项和各上游的证据版本。重复推进不能产生另一次认领。正式 Worker 从 `upstreamArtifacts[].collection` 取得集合清单与受控读口，按子项及文件引用读取前再次核对授权。默认 Pi 会话的 `read_batch_collection` 工具分页返回引用，结束后撤销访问。
+
+失败后只能显式提交 `retrySummary`，携带运行与汇总工作项定位、操作号、预期运行版本及工作项版本。并发重放同一请求只接纳一次。重试保留既有清单、模型会话和文件，旧版本和未确认退出的尝试不能重派。
+
+看板使用原详情的版本构造 `retrySummary`。Web 提交同源 `POST /api/agent-collaborations/runs`，Electron 通过 `dispatchStandaloneBatch` 调用主进程。只有宿主核实为普通运行并返回 `ordinary` 时，才继续原普通交付执行。批次受理后按运行定位只读核对，不自动触发第二次推进。Web 与桌面均按提交时的版本定位认领记录，核对操作号、交付项和交接凭证后才确认受理，未确认时不得通过 Web 补发。
+
 ### 工作台接入协议
 
 Web 宿主通过 `registerWebBatchProgress` 登记受信入口，桌面主进程调用 `StandaloneBatchProgressIpc.install`。登记关联主体、协作及版本、运行、父节点、观察节点、Agent 身份、页面标识、入口 SHA-256 与只读文件授权端口。关闭登记立即撤销未消费的票据。没有登记时工作台显示不可用，原任务详情仍可返回。

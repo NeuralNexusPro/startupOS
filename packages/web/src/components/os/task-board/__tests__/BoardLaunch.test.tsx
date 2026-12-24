@@ -40,6 +40,10 @@ const task = {
     artifactName: 'outline.md', runRevision: 5, workItemRevision: 3 },
   acceptance: { approverName: '用户', question: '提纲是否通过？' }, output: '**晨雾**', createdAt: '2026-12-03T00:00:00Z',
 };
+const retry = {
+  ...ref, action: 'retrySummary', workItemId: task.id, operationId: expect.any(String),
+  expectedRunRevision: task.standalone.runRevision, expectedWorkItemRevision: task.standalone.workItemRevision,
+};
 const run = { ...ref, taskTitle: '清晨短文', requestId: 'req', name: '写作', createdAt: task.createdAt, definitionVersion: 1,
   status: 'running', message: '窗上的雾气', tasks: [task] };
 const empty = { projects: [], taskCount: 0 };
@@ -53,6 +57,7 @@ function mockBoard(board: unknown = empty, custom?: (url: string, init?: Request
     if (init?.body) {requests.push(JSON.parse(String(init.body)) as Record<string, unknown>);}
     const override = custom?.(url, init);
     if (override) {return override;}
+    if (init?.method === 'POST' && requests.at(-1)?.['action'] === 'retrySummary') {return reply({ status: 'ordinary' });}
     if (url.includes('view=launchable')) {return reply({ data: published });}
     if (url.includes('/runs')) {return reply(ledger);}
     if (url.includes('runId=')) {return reply(detail);}
@@ -186,7 +191,8 @@ describe('运行恢复与验收', () => {
     fireEvent.click(screen.getByText('查看详情')); expect(requests).toEqual([]); click('重试此任务');
     await waitFor(() => expect(screen.queryByText('模型不可用')).toBeNull());
     expect(screen.queryByText('继续执行')).toBeNull();
-    expect(requests).toEqual([{ ...ref, action: 'execute', workItemId: 'outline', operationId: expect.any(String) }, { ...ref, action: 'advance' }]);
+    expect(requests).toEqual([retry, { ...ref, action: 'execute', workItemId: 'outline', operationId: requests[0]?.['operationId'] },
+      { ...ref, action: 'advance' }]);
   });
 });
 
@@ -328,7 +334,7 @@ describe('重新进入看板', () => {
     fireEvent.click(await screen.findByText('查看并重试')); expect(requests).toEqual([]);
     click('重试此任务');
     await waitFor(() => expect(requests).toEqual([
-      { ...ref, action: 'execute', workItemId: 'outline', operationId: expect.any(String) }, { ...ref, action: 'advance' },
+      retry, { ...ref, action: 'execute', workItemId: 'outline', operationId: requests[0]?.['operationId'] }, { ...ref, action: 'advance' },
     ]));
   });
 });
@@ -513,6 +519,36 @@ describe('ACB.9 后台批次', () => {
   const accepted = { status: 'accepted', ...ref, definitionVersion: 1 };
   const host = window as Window & { electron?: unknown };
   afterEach(() => { delete host.electron; vi.useRealTimers(); });
+
+  it.each(['Web', '桌面'])('ACB.10-C7 %s 重试只提交打开详情时的版本，受理后只读刷新', async mode => {
+    const failed = { ...task, id: 'run1:report', status: 'revision', acceptance: undefined, dependsOn: ['run1:model'] };
+    const dispatch = vi.fn(async () => accepted);
+    if (mode === '桌面') {host.electron = { collaboration: { dispatchStandaloneBatch: dispatch } };}
+    let updated = false;
+    const api = mockBoard(empty, (url, init) => {
+      if (init?.method === 'POST') {return reply(accepted);}
+      if (url.includes('/runs?')) {
+        return reply({ data: { ...batch.data, revision: 11, workItems: [...batch.data.workItems, { id: failed.id, revision: 9 }] } });
+      }
+      if (url.includes('runId=')) {
+        const live = updated ? { ...failed, title: '新版汇总',
+          standalone: { ...failed.standalone, runRevision: 8, workItemRevision: 6 } } : failed;
+        return reply({ ...detail, standaloneRuns: [{ ...run, tasks: [live] }] });
+      }
+      return undefined;
+    });
+    render(<SupervisorTaskBoardWindow initialRun={ref} />);
+    fireEvent.click(await screen.findByText('查看详情'));
+    updated = true;
+    click('刷新');
+    await screen.findByText('新版汇总');
+    click('重试此任务');
+    await waitFor(() => expect(screen.queryByLabelText('任务详情')).toBeNull());
+    const expected = { ...retry, workItemId: failed.id };
+    expect(dispatch.mock.calls).toEqual(mode === '桌面' ? [[expected]] : []);
+    expect(requests).toEqual(mode === 'Web' ? [expected] : []);
+    expect(api).toHaveBeenCalledWith('/api/agent-collaborations/runs?definitionId=a&runId=run1', { cache: 'no-store' });
+  });
 
   it('Web 受理后不重复推进，手动继续仍可发送命令', async () => {
     const pending = { ...run, tasks: [{ ...task, status: 'pending' }] };

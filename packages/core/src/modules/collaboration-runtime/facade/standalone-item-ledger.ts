@@ -277,7 +277,13 @@ export function appendItemChanges(
     check(!ids.has(op.operationId));
     ids.add(op.operationId);
   }
-  const updated = { ...parent, revision: parent.revision + operations.length, batch: { ...parent.batch, items } };
+  // Replacing a generation invalidates the outstanding review in the same snapshot.
+  const superseded = parent.status === 'waiting_hitl' && operations[0]?.kind === 'item-claim';
+  check(parent.status === 'running' || superseded);
+  const updated = {
+    ...parent, revision: parent.revision + operations.length, batch: { ...parent.batch, items },
+    ...(superseded ? { status: 'running' as const, machineReceipt: undefined, workerReceipt: undefined } : {}),
+  };
   return {
     ...ledger, revision: ledger.revision + operations.length, operations: [...ledger.operations, ...operations],
     workItems: ledger.workItems.map(item => item === parent ? updated : item),

@@ -16,6 +16,8 @@ import {
   type StandaloneBatchToolParameters, type StandaloneItemCompletionProof, type StandaloneItemRecoveryTicket,
   type StandaloneBatchItemAttempt, type StandaloneBoardReconciliationRequest,
   type StandaloneBatchItem, type StandaloneItemToolParameters, type StandaloneRunLedger, type StandaloneBoardHostOptions,
+  type StandaloneSummaryRetryRequest, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+  type SupervisorTaskBoardProjection,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { Agent, type AgentEvent, type AgentTool, type AgentToolResult } from '@originos/pi-agent-adapter';
 import { Type } from '@sinclair/typebox';
@@ -42,7 +44,7 @@ const inputs = Array.from({ length: 20 }, (_, i) => {
 });
 const get = (query: Record<string, string>): Promise<Response> => GET(new Request(`${url}?${new URLSearchParams(query)}`));
 const send = (body: { action: string } & Record<string, unknown>, headers: Record<string, string> = { origin }): Promise<Response> => {
-  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry'].includes(body.action) ? 'POST' : 'PATCH';
+  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry', 'retrySummary'].includes(body.action) ? 'POST' : 'PATCH';
   return (method === 'POST' ? POST : PATCH)(new Request(url, { method, headers, body: JSON.stringify(body) }));
 };
 const lookup = (): Promise<Response> => get({ requestId: request.requestId });
@@ -68,11 +70,22 @@ async function receipt(response: Response, status = 200, definitionVersion = 1):
   return data;
 }
 
-// Use a real Pi loop, tool capture, input/output files, session and execution stores.
-// The model stream and private tool are controlled. The test never issues an item claim.
+async function writeSummary(request: StandaloneWorkerRequest): Promise<StandaloneWorkerResult> {
+  const sessionId = request.item.workerAttempts!.at(-1)!.expectedSessionId;
+  await request.onSessionStarted!(sessionId);
+  const collection = request.upstreamArtifacts[0]!.collection!;
+  await collection.recheck();
+  const evidenceText = JSON.stringify({ count: collection.manifest.items.length, round: collection.manifest.roundId });
+  await writeFile(path.join(request.artifactRoot, request.item.artifactPath!), evidenceText);
+  return { sessionId, evidenceText };
+}
+
+// Manifest and item workers use a real Pi loop and tool capture. The formal worker
+// confirms its own attempt and writes the frozen report file for machine acceptance.
 function controlledHost(limit: number, count = inputs.length): {
   starts: number[]; active: Set<number>; peak: () => number; options: StandaloneBoardHostOptions;
   errors: StandaloneBoardHostOptions['onError']; listInputs: () => Promise<typeof inputs>; capacity: StandaloneItemCapacity;
+  summarize: typeof writeSummary;
 } {
   const active = new Set<number>();
   const starts: number[] = [];
@@ -120,8 +133,15 @@ function controlledHost(limit: number, count = inputs.length): {
     sessions.set(sessionId, session);
     return session;
   });
+  const summarize = vi.fn(writeSummary);
   const options: StandaloneBoardHostOptions = {
     capabilities, capacity, onError: errors,
+    ports: {
+      resolveIdentity: async item => ({
+        entryId: item.assignedAgentId, entryType: 'agent', agentBaseDir: path.join(root, 'agents', item.assignedAgentId),
+      }),
+      worker: { execute: summarize },
+    },
     dependencies: {
       standaloneBatchHost: {
         userId, toolName, authorize: async scope => ({
@@ -136,7 +156,7 @@ function controlledHost(limit: number, count = inputs.length): {
       },
     },
   };
-  return { options, starts, active, peak: (): number => peak, errors, capacity, listInputs };
+  return { options, starts, active, peak: (): number => peak, errors, capacity, listInputs, summarize };
 }
 
 // The Core launcher resolves its Agent directory at module initialization. Keep one
@@ -211,7 +231,7 @@ async function disconnect(): Promise<StandaloneRunLedger> {
 }
 
 describe('ACB.9-C5 Web 长驻服务', () => {
-  it('发起应答丢失后自动补位，重放和重复推进不多启动一次', async () => {
+  it('ACB.10-C5 发起应答丢失后自动补位，20 项全部完成才汇总一次，无人工待办', async () => {
     const host = controlledHost(2);
     service = registerWebBoardHost(host.options);
     const { runId, status } = await disconnect();
@@ -227,7 +247,12 @@ describe('ACB.9-C5 Web 长驻服务', () => {
     const replies = await Promise.all([lookup(), send(launch), send(advance), send(advance)]);
     for (const reply of replies) { expect((await receipt(reply)).runId).toBe(runId); }
     expect((await send({ ...launch, message: '另一条要求' })).status).toBe(409);
-    gates.forEach(gate => gate.resolve());
+    gates.slice(1).forEach(gate => gate.resolve());
+    await vi.waitFor(async () => {
+      expect(rows(await current(runId)).filter(row => row.status === 'submitted')).toHaveLength(19);
+    }, { timeout: 5000 });
+    expect(host.summarize).not.toHaveBeenCalled();
+    gates[0]!.resolve();
     await service.drain();
     expect(host.errors).not.toHaveBeenCalled();
     expect(host.peak()).toBe(4);
@@ -236,9 +261,22 @@ describe('ACB.9-C5 Web 长驻服务', () => {
     expect(new Set(host.starts).size).toBe(20);
     const ledger = await boardStore().inspectStandaloneRun(definitionId, runId);
     expect(rows(ledger).every(row => row.status === 'submitted' && row.workerAttempts?.length === 1)).toBe(true);
-    expect(ledger.workItems.map(item => item.status)).toEqual(['completed', 'running', 'pending']);
+    expect(ledger.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'completed']);
+    expect(ledger.operations.filter(op => op.kind === 'collection')).toHaveLength(1);
+    expect(ledger.operations.some(op => op.kind === 'decision')).toBe(false);
+    expect(ledger.workItems[2]!.workerAttempts).toHaveLength(1);
+    expect(host.summarize).toHaveBeenCalledOnce();
+    expect(vi.mocked(host.summarize).mock.calls[0]![0].upstreamArtifacts[0]!.collection!.manifest.items).toHaveLength(20);
+    const board: SupervisorTaskBoardProjection = await (await detail(new Request(
+      `${origin}/api/collaboration/task-board?${new URLSearchParams(target)}`, { headers: { origin } },
+    ))).json();
+    expect(board.standaloneRuns![0]!.tasks.filter(task => task.acceptance)).toHaveLength(0);
+    await Promise.all([send(advance), send(advance), send(launch)]);
+    await service.drain();
+    expect(host.summarize).toHaveBeenCalledOnce();
+    expect(host.starts).toHaveLength(20);
     expect((await receipt(await lookup())).revision).toBe(ledger.revision);
-  });
+  }, 15000);
 
   it('连续 GET、详情、拒绝的命令均不认领，显式推进后关停只允许在途项写回', async () => {
     const { ledger } = await launchStandaloneBoardRun(boardStore(), request, root, undefined, capabilities);
@@ -397,6 +435,175 @@ describe('ACB.9-C5 Web 长驻服务', () => {
 const attempt = (ledger: StandaloneRunLedger, index = 0): StandaloneBatchItemAttempt =>
   rows(ledger)[index]!.workerAttempts!.at(-1)!;
 const current = (runId: string): Promise<StandaloneRunLedger> => boardStore().inspectStandaloneRun(definitionId, runId);
+
+function retrySummary(ledger: StandaloneRunLedger): StandaloneSummaryRetryRequest & { action: 'retrySummary' } {
+  const report = ledger.workItems[2]!;
+  return {
+    action: 'retrySummary', definitionId, runId: ledger.runId, workItemId: report.id, operationId: randomUUID(),
+    expectedRunRevision: ledger.revision, expectedWorkItemRevision: report.revision,
+  };
+}
+
+async function failedSummary(): Promise<{
+  host: ReturnType<typeof controlledHost>; ledger: StandaloneRunLedger; retry: ReturnType<typeof retrySummary>;
+}> {
+  const host = controlledHost(2, 2);
+  vi.mocked(host.summarize).mockImplementationOnce(async request => {
+    await request.onSessionStarted!(request.item.workerAttempts!.at(-1)!.expectedSessionId);
+    throw new Error('汇总失败');
+  });
+  service = registerWebBoardHost(host.options);
+  gates.forEach(gate => gate.resolve());
+  const { runId } = await receipt(await send(launch), 201);
+  await service.drain();
+  const ledger = await current(runId);
+  expect(ledger.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'revision']);
+  expect(host.summarize).toHaveBeenCalledOnce();
+  return { host, ledger, retry: retrySummary(ledger) };
+}
+
+describe('ACB.10 看板正式交付', () => {
+  it('C7 失败后重连只读，重试应答丢失、并发提交和操作重放都只执行一次汇总', async () => {
+    const { host, ledger, retry } = await failedSummary();
+    const { runId } = ledger;
+    const target = { definitionId, runId };
+    await receipt(await lookup());
+    await receipt(await get(target));
+    await receipt(await send({ action: 'advance', ...target }));
+    await service!.drain();
+    expect(await current(runId)).toEqual(ledger);
+    const wake = vi.spyOn(StandaloneBoardHost.prototype, 'advance');
+    const pending = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.mocked(host.summarize).mockImplementationOnce(async request => {
+      pending.resolve();
+      await resume.promise;
+      return writeSummary(request);
+    });
+    const controller = new AbortController();
+    const first = POST(new Request(url, {
+      method: 'POST', headers: { origin }, body: JSON.stringify(retry), signal: controller.signal,
+    }));
+    const second = send(retry);
+    try {
+      await pending.promise;
+      controller.abort();
+      await controlReply(await send({ ...retry, operationId: randomUUID() }), 409);
+    } finally { resume.resolve(); }
+    await first;
+    const expected = { status: 'accepted', ...target, definitionVersion: 1 };
+    expect(await (await second).json()).toEqual(expected);
+    expect(await (await send(retry)).json()).toEqual(expected);
+    await controlReply(await send({ ...retry, operationId: randomUUID() }), 409);
+    await service!.drain();
+    const after = await current(runId);
+    expect(after.status).toBe('completed');
+    expect(after.workItems.slice(0, 2)).toEqual(ledger.workItems.slice(0, 2));
+    expect(after.workItems[2]!.workerAttempts).toHaveLength(2);
+    expect(host.summarize).toHaveBeenCalledTimes(2);
+    expect(host.starts.toSorted()).toEqual([1, 2]);
+    expect(host.listInputs).toHaveBeenCalledOnce();
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it('C7 取消先于重试认领落账时返回未确认，不回退或补发汇总', async () => {
+    const { host, ledger, retry } = await failedSummary();
+    const cancel = {
+      action: 'cancel', definitionId, runId: ledger.runId, operationId: randomUUID(), expectedRunRevision: ledger.revision,
+    };
+    const retries = vi.spyOn(StandaloneBoardHost.prototype, 'retrySummary');
+    const inspect = CollaborationExecutionStore.prototype.inspectStandaloneRunForExecution;
+    vi.spyOn(CollaborationExecutionStore.prototype, 'inspectStandaloneRunForExecution').mockImplementationOnce(
+      async function (this: CollaborationExecutionStore, ...args: Parameters<typeof inspect>) {
+        const before = await inspect.apply(this, args);
+        await controlReply(await send(cancel));
+        return before;
+      },
+    );
+
+    const response = await send(retry);
+    await service!.drain();
+    const stopped = await current(ledger.runId);
+    expect(stopped.operations.slice(ledger.revision)).toMatchObject([
+      { kind: 'batch-stop', operationId: cancel.operationId },
+    ]);
+    expect(stopped.workItems).toEqual(ledger.workItems);
+    expect(retries).toHaveBeenCalledOnce();
+    expect(await retries.mock.results[0]!.value).toEqual(stopped);
+    expect(host.summarize).toHaveBeenCalledOnce();
+    expect(host.starts.toSorted()).toEqual([1, 2]);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: '批量操作未确认，请刷新后核对当前状态' });
+  });
+
+  it('C7 拒绝伪造来源、错误目标、旧快照、授权失效和普通执行入口，不泄露宿主错误', async () => {
+    const { host, ledger, retry } = await failedSummary();
+    const before = await snapshot();
+    const denied: Record<string, string>[] = [
+      {}, { 'sec-fetch-site': 'same-origin' }, { origin: 'https://example.org' }, { origin, 'x-user-id': userId },
+      { origin, 'sec-fetch-site': 'cross-site' }, { origin, 'x-forwarded-for': '192.0.2.1' },
+    ];
+    for (const headers of denied) { await controlReply(await send(retry, headers), 403); }
+    for (const invalid of [
+      { ...retry, expectedRunRevision: undefined }, { ...retry, expectedWorkItemRevision: -1 },
+      { ...retry, userId }, { ...retry, operationId: '../private' }, { ...retry, workItemId: 'another:report' },
+      { ...retry, itemId: rows(ledger)[0]!.itemId }, { ...retry, receipt: 'PRIVATE' },
+    ]) { await controlReply(await send(invalid), 400); }
+    for (const stale of [
+      { ...retry, expectedRunRevision: ledger.revision - 1 }, { ...retry, expectedWorkItemRevision: 0 },
+      { ...retry, workItemId: ledger.workItems[0]!.id }, { ...retry, workItemId: ledger.workItems[1]!.id },
+      { ...retry, workItemId: `${ledger.runId}:missing` },
+    ]) { await controlReply(await send(stale), 409); }
+    for (const item of ledger.workItems) {
+      expect((await send({
+        action: 'execute', definitionId, runId: ledger.runId, workItemId: item.id, operationId: randomUUID(),
+      })).status).toBe(400);
+    }
+    const authorize = vi.spyOn(host.options.dependencies.standaloneBatchHost, 'authorize');
+    authorize.mockResolvedValueOnce(null);
+    await controlReply(await send(retry), 409);
+    authorize.mockRejectedValueOnce(new Error('PRIVATE_HOST /tmp/PRIVATE_FILE'));
+    await controlReply(await send(retry), 409);
+    service!.close();
+    await controlReply(await send(retry), 503);
+    expect(await snapshot()).toEqual(before);
+    expect(host.summarize).toHaveBeenCalledOnce();
+    expect(host.starts).toHaveLength(2);
+  });
+
+  it('C8 父节点审批沿用详情版本，过期决定不推进，新决定通过后只汇总一次', async () => {
+    const draft = await reviseAgentCollaboration(definitionId);
+    await saveAgentCollaboration({
+      ...draft, deliveries: draft.deliveries.map(item => item.id === 'model'
+        ? { ...item, requiresHitl: true, approverName: '用户' } : item),
+    });
+    const { version } = await publishAgentCollaboration(definitionId, root, undefined, capabilities);
+    const host = controlledHost(1, 1);
+    service = registerWebBoardHost(host.options);
+    gates[0]!.resolve();
+    const { runId } = await receipt(await send({ ...launch, version }), 201, version);
+    await service.drain();
+    const ledger = await current(runId);
+    const parent = ledger.workItems[1]!;
+    expect(parent.status).toBe('waiting_hitl');
+    const decide = {
+      definitionId, runId, action: 'decide', decision: 'approve', operationId: randomUUID(), workItemId: parent.id,
+      expectedRunRevision: ledger.revision, expectedWorkItemRevision: parent.revision,
+    };
+    expect((await send({ ...decide, expectedWorkItemRevision: parent.revision - 1 })).status).toBe(409);
+    expect((await send({ ...decide, expectedRunRevision: ledger.revision - 1 })).status).toBe(409);
+    await controlReply(await send(retrySummary(ledger)), 409);
+    expect(await current(runId)).toEqual(ledger);
+    expect(host.summarize).not.toHaveBeenCalled();
+    await receipt(await send(decide), 200, version);
+    const advance = { definitionId, runId, action: 'advance' };
+    await Promise.all([send(advance), send(advance)]);
+    await service.drain();
+    expect((await current(runId)).status).toBe('completed');
+    expect(host.summarize).toHaveBeenCalledOnce();
+  });
+});
+
 const proofDigest = createHash('sha256').update('trusted dispatch journal').digest('hex');
 function reconcile(ledger: StandaloneRunLedger): StandaloneBoardReconciliationRequest & { action: 'reconcile' } {
   const { workItemId, itemId, revision } = rows(ledger)[0]!;
@@ -540,6 +747,7 @@ describe('ACB.11-C4 启动恢复与安全续排', () => {
       expect((await send({ ...launch, requestId: randomUUID() })).status).toBe(400);
       expect((await send({ action: 'advance', definitionId, runId: other.runId })).status).toBe(400);
       await controlReply(await send(reconcile(ledger)), 503);
+      await controlReply(await send(retrySummary(ledger)), 503);
       await receipt(await lookup());
       expect(advance).not.toHaveBeenCalled();
       expect(await snapshot()).toEqual(before);
@@ -723,6 +931,8 @@ describe('ACB.11-C5 批次命令与只读边界', () => {
     });
     const { version } = await publishAgentCollaboration(definitionId);
     const { runId } = await receipt(await send({ ...launch, version }), 201, version);
+    const ordinary = retrySummary(await current(runId));
+    expect(await (await send(ordinary)).json()).toEqual({ status: 'ordinary' });
     const host = controlledHost(1);
     service = registerWebBoardHost(host.options);
     const target = { definitionId, runId, operationId: randomUUID() };

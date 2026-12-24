@@ -62,10 +62,14 @@ async function controlled(count: number, limit = 4, fault?: 'issues' | 'lost') {
   const active = new Set<number>();
   let peak = 0;
   const errors = vi.fn();
+  const downstream = vi.fn(async (request: StandaloneWorkerRequest) => {
+    await writeFile(path.join(request.artifactRoot, request.item.artifactPath!), '汇总');
+    return { sessionId: request.item.workerAttempts!.at(-1)!.expectedSessionId, evidenceText: '汇总' };
+  });
   const hosts: StandaloneBoardHost[] = [];
   function create(capacity?: StandaloneItemCapacity, beforeClaim?: (request: ClaimRequest) => Promise<void>) {
     const host = service(f, {
-      capacity, onError: errors,
+      capacity, onError: errors, ports: { resolveIdentity: f.ports.resolveIdentity!, worker: { execute: downstream } },
       onItemStarted: execution => gate(ordinal(execution.claim.itemId)).execution.resolve(execution),
       inspectIssue: async attempt => fault === 'issues' && ordinal(attempt.itemId) === 7
         ? { attempt, issue: { stopped: true, status: 'failed', reason: '工具执行失败' } } : null,
@@ -120,7 +124,7 @@ async function controlled(count: number, limit = 4, fault?: 'issues' | 'lost') {
     return f.store.inspectStandaloneRun(target.definitionId, target.runId);
   }
   return {
-    ...f, create, target, start, finish, drain, starts, exits, active, errors, peak: () => peak,
+    ...f, create, target, start, finish, drain, starts, exits, active, errors, downstream, peak: () => peak,
     releaseAll: () => gates.forEach(g => g.release.resolve()),
   };
 }
@@ -153,6 +157,10 @@ describe('独立协作长驻宿主', () => {
     expect(rows(done)[6]!.workerAttempts![0]!.issue).toMatchObject({ status: 'failed', reason: '工具执行失败' });
     expect(rows(done).every(row => row.workerAttempts?.length === 1)).toBe(true);
     expect(done.workItems.map(item => item.status)).toEqual(['completed', 'running', 'pending']);
+    // ACB.10-C4: a stable 18/1/1 stage never wakes the downstream, even after a repeated command.
+    await Promise.all([host.advance(f.target), f.create().advance(f.target)]);
+    expect(await f.drain()).toEqual(done);
+    expect(f.downstream).not.toHaveBeenCalled();
     expect(done.operations.some(op => op.kind === 'decision')).toBe(false);
     expect(await findStandaloneBoardRun(f.restart(), f.target.runId.slice('run-board-'.length), root)).toEqual(done);
   });

@@ -80,8 +80,11 @@ export {
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export {
   launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun,
+  retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
   type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
 } from './standalone-board';
+export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
+export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
 export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';
 export type {
   InspectStandaloneItemRecovery, StandaloneBatchCancellationRequest, StandaloneItemObservation,
