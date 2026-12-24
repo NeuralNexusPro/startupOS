@@ -63,7 +63,12 @@ import {
 } from './contract-execution-ledger';
 import { runAdvanceLedger } from './contract-execution-advance';
 import { runCommitAttemptStage, runCommitEvidence } from './contract-execution-stages';
-import { planStandaloneWorkItems, type StandaloneRunLedger, type StandaloneWorkItemState } from './standalone-work-item-plan';
+import {
+  planStandaloneWorkItems, standalonePlanFromState, type StandaloneRunLedger, type StandaloneWorkItemState,
+} from './standalone-work-item-plan';
+import {
+  reserveWorkerAttempt, verifyStandaloneWorkerAttempts, workerConfirmation, workerFailureHash,
+} from './standalone-worker-attempt';
 
 export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private readonly mutationLock: CollaborationMutationLockPort;
@@ -156,10 +161,10 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       || snapshot.definitionVersion !== binding.definitionVersion
       || !['prepared', 'running', 'completed'].includes(snapshot.status) || !Number.isSafeInteger(snapshot.revision)
       || !Array.isArray(snapshot.operations) || !Array.isArray(snapshot.workItems)
-      || JSON.stringify(snapshot.workItems.map(({ status, revision, claimOperationId, leaseExpiresAt, machineReceipt, approvalReceipt, workerReceipt, failureReason, ...plan }) => plan))
-        !== JSON.stringify(planStandaloneWorkItems(binding))) {
+      || JSON.stringify(snapshot.workItems.map(standalonePlanFromState)) !== JSON.stringify(planStandaloneWorkItems(binding))) {
       throw new Error('独立协作账本与冻结绑定不一致');
     }
+    verifyStandaloneWorkerAttempts(snapshot);
     if (snapshot.workItems.some((item) => item.status === 'completed'
       && (item.machineReceipt?.status !== 'accepted' && item.machineReceipt?.status !== 'pending_hitl'
         || item.requiresHitl && item.approvalReceipt?.decision !== 'approve'))) {
@@ -256,20 +261,58 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       if (item.status !== 'pending' && item.status !== 'revision' && item.status !== 'running') {
         throw new Error('交付工作项当前不可认领');
       }
+      const attempt = reserveWorkerAttempt(current.runId, item, input.operationId);
       const next: StandaloneRunLedger = {
         ...current, status: 'running', revision: current.revision + 1,
         workItems: current.workItems.map((entry) => entry.id === item.id ? {
           ...entry, status: 'running' as const, revision: entry.revision + 1,
           claimOperationId: input.operationId, failureReason: undefined,
+          workerAttempts: [...(entry.workerAttempts ?? []), attempt],
           leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString(),
         } : entry),
         operations: [...current.operations, {
           operationId: input.operationId, kind: 'claim', workItemId: item.id,
+          workerAttemptId: attempt.attemptId,
           payloadHash: input.payloadHash, recordedAt: now.toISOString(),
         }],
       };
       await this.replaceStandaloneRunLedger(next);
       return next;
+    });
+  }
+
+  /** A Worker can confirm only its own active reservation, never create one from a session ID. */
+  async confirmStandaloneWorkerSession(input: {
+    definitionId: string; runId: string; workItemId: string; claimOperationId: string;
+    assignedAgentId: string; sessionId: string;
+  }): Promise<void> {
+    await this.mutationLock.withLock(input.runId, async () => {
+      const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
+      const item = current.workItems.find((entry) => entry.id === input.workItemId);
+      const attempt = item?.workerAttempts?.at(-1);
+      const now = this.clock();
+      if (!item || item.status !== 'running' || item.claimOperationId !== input.claimOperationId
+        || !attempt || attempt.claimOperationId !== input.claimOperationId
+        || !item.leaseExpiresAt || !(Date.parse(item.leaseExpiresAt) > now.getTime())) {
+        throw new Error('Worker 启动确认不属于当前执行租约');
+      }
+      if (attempt.assignedAgentId !== input.assignedAgentId || attempt.expectedSessionId !== input.sessionId) {
+        throw new Error('Worker 启动确认与预期会话或 Agent 不一致');
+      }
+      if (attempt.confirmedAt) { return; }
+      const confirmation = workerConfirmation(item.id, attempt, now.toISOString());
+      if (current.operations.some((operation) => operation.operationId === confirmation.operationId)) {
+        throw new Error('协作操作 ID 与已有请求冲突');
+      }
+      await this.replaceStandaloneRunLedger({
+        ...current, revision: current.revision + 1,
+        workItems: current.workItems.map((entry) => entry.id === item.id ? {
+          ...entry, revision: entry.revision + 1,
+          workerAttempts: entry.workerAttempts?.map((record) => record === attempt
+            ? { ...record, confirmedAt: confirmation.recordedAt } : record),
+        } : entry),
+        operations: [...current.operations, confirmation],
+      });
     });
   }
 
@@ -298,6 +341,10 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       }
       if (current.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
         throw new CollaborationMutationConflictError('独立协作账本版本已变更');
+      }
+      const attempt = item.workerAttempts?.at(-1);
+      if (attempt?.confirmedAt && input.workerSessionId !== attempt.expectedSessionId) {
+        throw new Error('Worker 交付与已确认会话不一致');
       }
       const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, this.dataRoot), 'artifacts');
       const check = !item.artifactPath && !input.evidenceText?.trim()
@@ -354,7 +401,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     identifier(input.operationId, 'operationId');
     const reason = input.reason.trim().slice(0, 2_000);
     nonEmpty(reason, 'reason');
-    const requestHash = createHash('sha256').update(JSON.stringify({ claimOperationId: input.claimOperationId, reason })).digest('hex');
+    const requestHash = workerFailureHash(input.claimOperationId, reason);
     return this.mutationLock.withLock(input.runId, async () => {
       const current = await this.inspectStandaloneRun(input.definitionId, input.runId);
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
@@ -376,6 +423,8 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         workItems: current.workItems.map((entry) => entry.id === item.id ? {
           ...entry, status: 'revision' as const, revision: entry.revision + 1,
           leaseExpiresAt: undefined, failureReason: reason,
+          workerAttempts: entry.workerAttempts?.map((attempt) => attempt.claimOperationId === input.claimOperationId
+            ? { ...attempt, failureReason: reason } : attempt),
         } : entry),
         operations: [...current.operations, { operationId: input.operationId, kind: 'failure',
           workItemId: item.id, payloadHash: requestHash, recordedAt: now }],

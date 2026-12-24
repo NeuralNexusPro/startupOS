@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import { getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding } from '../../../lib/features/agent-collaboration';
+import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
-import { originOSStandaloneWorker, type StandaloneWorkerPort } from './standalone-agent-worker';
+import {
+  originOSStandaloneWorker, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+} from './standalone-agent-worker';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState, StandaloneRunLedger } from './standalone-work-item-plan';
 
@@ -30,6 +32,29 @@ interface StandaloneExecutionInput {
 
 const activeExecutions = new Map<string, Promise<StandaloneRunLedger>>();
 
+/** Close the callback as soon as the Worker settles, including the gap before the ledger submit/failure. */
+async function dispatchWorker(
+  store: CollaborationExecutionStore, input: StandaloneExecutionInput,
+  worker: StandaloneWorkerPort, request: StandaloneWorkerRequest,
+): Promise<StandaloneWorkerResult> {
+  const { definitionId, runId, workItemId, operationId: claimOperationId } = input;
+  const assignedAgentId = request.identity.entryId;
+  let active = true;
+  try {
+    return await worker.execute({
+      ...request,
+      onSessionStarted: async (sessionId) => {
+        if (!active) { throw new Error('Worker 启动确认晚于执行结束'); }
+        await store.confirmStandaloneWorkerSession({
+          definitionId, runId, workItemId, claimOperationId, assignedAgentId, sessionId,
+        });
+      },
+    });
+  } finally {
+    active = false;
+  }
+}
+
 /** Execute one ready delivery. The ledger, never the Worker reply, decides acceptance. */
 export function executeStandaloneWorkItem(
   store: CollaborationExecutionStore,
@@ -40,7 +65,7 @@ export function executeStandaloneWorkItem(
   const key = `${root}\0${input.definitionId}\0${input.runId}\0${input.workItemId}\0${input.operationId}`;
   const active = activeExecutions.get(key);
   if (active) return active;
-  const execution = runStandaloneWorkItem(store, input, root, ports);
+  const execution = runStandaloneWorkItem(store, { ...input }, root, ports);
   activeExecutions.set(key, execution);
   void execution.finally(() => {
     if (activeExecutions.get(key) === execution) activeExecutions.delete(key);
@@ -54,9 +79,7 @@ async function runStandaloneWorkItem(
   root: string,
   ports: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
-  const binding = await readAgentCollaborationRunBinding(input.definitionId, input.runId, root);
-  if (!binding) throw new Error('协作运行绑定不存在');
-  const before = await store.inspectStandaloneRun(input.definitionId, input.runId);
+  const { binding, ledger: before } = await store.inspectStandaloneRunWithBinding(input.definitionId, input.runId);
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
@@ -81,6 +104,10 @@ async function runStandaloneWorkItem(
   if (active.status !== 'running' || active.claimOperationId !== input.operationId) return claimed;
   try {
     const identity = await ports.resolveIdentity(active);
+    if (identity.entryId !== item.assignedAgentId
+      || identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')) {
+      throw new Error('Worker 身份与冻结计划不一致');
+    }
     const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
     const upstreamArtifacts = await Promise.all(active.dependsOn.map(async (parent) => {
       const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
@@ -90,7 +117,7 @@ async function runStandaloneWorkItem(
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return { name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined, evidence };
     }));
-    const result = await ports.worker.execute({
+    const result = await dispatchWorker(store, input, ports.worker, {
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
       ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
@@ -98,7 +125,7 @@ async function runStandaloneWorkItem(
     });
     const current = await store.inspectStandaloneRun(input.definitionId, input.runId);
     const currentItem = current.workItems.find((candidate) => candidate.id === item.id);
-    if (!currentItem || currentItem.claimOperationId !== input.operationId) {
+    if (currentItem?.status !== 'running' || currentItem.claimOperationId !== input.operationId) {
       throw new Error('Worker 结果晚于当前执行租约');
     }
     const submitted = await store.submitStandaloneDelivery({
@@ -132,7 +159,7 @@ async function runStandaloneWorkItem(
       await store.recordStandaloneWorkerFailure({
         ...input, claimOperationId: input.operationId,
         operationId: `${input.operationId}:failure`,
-        reason: error instanceof Error ? error.message : 'Worker 执行失败',
+        reason: error instanceof Error && error.message.trim() ? error.message : 'Worker 执行失败',
         expectedRunRevision: current.revision, expectedWorkItemRevision: failed.revision,
       });
     }

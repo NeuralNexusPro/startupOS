@@ -1,9 +1,12 @@
-import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
+import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { LaunchResult } from '../../../lib/features/services/launcher';
+
+export { standaloneWorkerSessionId };
 
 export interface StandaloneWorkerRequest {
   readonly runId: string;
@@ -17,6 +20,8 @@ export interface StandaloneWorkerRequest {
   readonly artifactRoot: string;
   readonly upstreamArtifacts: readonly { name: string; path?: string; evidence?: string }[];
   readonly identity: StandaloneWorkerIdentity;
+  /** Await after launch and before prompting. Legacy injected workers may omit this handshake. */
+  readonly onSessionStarted?: (sessionId: string) => Promise<void>;
 }
 
 export interface StandaloneWorkerResult {
@@ -26,13 +31,6 @@ export interface StandaloneWorkerResult {
 
 export interface StandaloneWorkerPort {
   execute(request: StandaloneWorkerRequest): Promise<StandaloneWorkerResult>;
-}
-
-export function standaloneWorkerSessionId(request: Pick<StandaloneWorkerRequest, 'runId' | 'item' | 'operationId'>): string {
-  const digest = createHash('sha256')
-    .update(`${request.runId}\0${request.item.id}\0${request.operationId}`)
-    .digest('hex').slice(0, 32);
-  return `acb-${digest}`;
 }
 
 export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest): string {
@@ -73,6 +71,16 @@ function messageText(message: unknown): string {
       ? (block as { text: string }).text : '').join('');
 }
 
+function verifyWorkerOwner(request: StandaloneWorkerRequest, launched: LaunchResult, runtimeOwner?: string): void {
+  const { assignedAgentId, agentType } = request.item;
+  // RoleAgent omits the optional entry metadata. A reused runtime still belongs to its original Agent.
+  if ([launched.entryId, launched.projectId, runtimeOwner].some((id) => id !== undefined && id !== assignedAgentId)
+    || launched.entryType !== undefined && launched.entryType !== request.identity.entryType
+    || launched.agentType !== undefined && launched.agentType !== agentType) {
+    throw new Error('独立协作 Worker 启动身份不一致');
+  }
+}
+
 /** Existing Assistant/RoleAgent launchers supply identity, tools and memory scope. */
 export const originOSStandaloneWorker: StandaloneWorkerPort = {
   async execute(request): Promise<StandaloneWorkerResult> {
@@ -91,6 +99,9 @@ export const originOSStandaloneWorker: StandaloneWorkerPort = {
     }
     const agent = agentManager.getAgent(sessionId);
     if (!agent) throw new Error('独立协作 Worker 会话不存在');
+    const runtime = agentManager.getStats?.().sessions.find((entry) => entry.sessionId === sessionId);
+    verifyWorkerOwner(request, launched, runtime?.projectId);
+    await request.onSessionStarted?.(launched.sessionId);
     const prompt = buildStandaloneWorkerPrompt(request);
     const prior = (await agent.getSessionState()).messages;
     const priorPromptIndex = prior.findIndex((message) => message && typeof message === 'object'

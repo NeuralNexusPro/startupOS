@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.14
+**版本：** 2.6.15
 **日期：** 2026-12-24
 **状态：** 强制执行
 
@@ -677,6 +677,7 @@ CognitiveManager
 看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
 
 - `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
+- 单次交付按认领操作登记 `workerAttempts`。预期会话号只用于启动核对，确认后仍需验证访问权限和会话归属。失败或重试保留旧尝试，禁止用看板运行号代替执行会话号。见 [ACB.6 架构](docs/specs/epic-ACB/story-ACB.6/architecture.md)。
 - 运行账本是执行与验收状态的唯一事实源。看板通过 `readSupervisorTaskBoard` 查询独立运行或真实项目，不虚构项目 ID。独立协作不创建项目，通知和历史按协作及运行 ID 只读定位。旧 `agent-collaboration` 项目引用仅兼容历史链接，不进入项目目录。普通会话输入不能代替人工批准。
 
 **已实施，位于 `packages/core/src/modules/collaboration-runtime/`（Epic 9 Phase 1+2 Complete），包含：**
@@ -1295,7 +1296,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-24（v2.6.14，补充独立协作的节点执行契约和宿主能力边界）
+**最后更新：** 2026-12-24（v2.6.15，补充独立协作执行尝试与会话确认边界）
+
+**历史更新：** 2026-12-24（v2.6.14，补充独立协作的节点执行契约和宿主能力边界）
 
 **历史更新：** 2026-12-24（v2.6.13，模块实现细节移至对应 Story 的架构文档）
 

@@ -26,10 +26,22 @@ export interface StandaloneRunLedger {
   readonly operations: readonly StandaloneRunOperation[];
 }
 
+/** The expected ID is a reservation only. A confirmed attempt survives failures and retries. */
+export interface StandaloneWorkerAttempt {
+  readonly attemptId: string;
+  readonly claimOperationId: string;
+  readonly assignedAgentId: string;
+  readonly itemId?: string;
+  readonly expectedSessionId: string;
+  readonly confirmedAt?: string;
+  readonly failureReason?: string;
+}
+
 export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
   readonly status: 'pending' | 'running' | 'revision' | 'waiting_hitl' | 'completed' | 'failed';
   readonly revision: number;
   readonly claimOperationId?: string;
+  readonly workerAttempts?: readonly StandaloneWorkerAttempt[];
   readonly leaseExpiresAt?: string;
   readonly machineReceipt?: {
     readonly operationId: string;
@@ -54,10 +66,22 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 
 export interface StandaloneRunOperation {
   readonly operationId: string;
-  readonly kind: 'claim' | 'submit' | 'decision' | 'failure';
+  readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure';
+  /** Marks claims that require a matching attempt, even if the Worker never launches. */
+  readonly workerAttemptId?: string;
   readonly workItemId: string;
   readonly payloadHash: string;
   readonly recordedAt: string;
+}
+
+/** Strip known execution state only. Unexpected fields must still fail the frozen plan comparison. */
+export function standalonePlanFromState(item: StandaloneWorkItemState): StandaloneWorkItemPlan {
+  const {
+    status: _status, revision: _revision, claimOperationId: _claim, leaseExpiresAt: _lease,
+    machineReceipt: _machine, approvalReceipt: _approval, workerReceipt: _worker,
+    workerAttempts: _attempts, failureReason: _failure, ...plan
+  } = item;
+  return plan;
 }
 
 /** Materialize immutable delivery edges without inventing ontology FactTypes or project IDs. */
