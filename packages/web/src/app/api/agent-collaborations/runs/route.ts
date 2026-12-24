@@ -3,22 +3,40 @@ import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 
 import { AgentCollaborationValidationError, BoardRequestConflictError, boardRequestId, normalizeBoardRequest, prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
-import { executeStandaloneWorkItem } from '@originos/core/modules/collaboration-runtime/facade';
+import {
+  executeStandaloneWorkItem, isStandaloneItemHistoryQuery, isStandaloneItemResumeRequest,
+  type StandaloneItemResumeRequest,
+} from '@originos/core/modules/collaboration-runtime/facade';
 
 import {
-  advanceBoardRun, boardReviewStore, boardStore, controlBoardBatch, launchBoardRun, lookupBoardRun, type BoardBatchCommand,
+  advanceBoardRun, boardItemHistory, boardReviewStore, boardStore, controlBoardBatch, launchBoardRun, lookupBoardRun, resumeBoardItem,
+  type BoardBatchCommand,
 } from '@/services/agent-collaboration/board-host';
 
-import { batchCommand, launchRequest, prepareRequest, runCommand, runQuery } from './request';
+import { batchCommand, launchRequest, matchesRun, prepareRequest, runCommand, runQuery } from './request';
 import { batchResponse, runError, runResponse } from './response';
 import { localWorkerUser } from '../../collaboration/task-board/worker-access';
 
 export const dynamic = 'force-dynamic';
 
+const privateHeaders = { 'Cache-Control': 'private, no-store', 'Cross-Origin-Resource-Policy': 'same-origin' };
+function itemError(status: number, error: string): NextResponse {
+  return NextResponse.json({ error }, { status, headers: privateHeaders });
+}
+
 export async function GET(request: Request): Promise<NextResponse> {
   const params = new URL(request.url).searchParams;
+  if (new Set(params.keys()).size !== params.size) { return itemError(400, '协作运行查询无效'); }
+  if (params.get('view') === 'itemHistory') {
+    const userId = localWorkerUser(request);
+    if (!userId) { return itemError(403, '无权查看该项'); }
+    const { view: _view, ...input } = Object.fromEntries(params);
+    if (!isStandaloneItemHistoryQuery(input) || !matchesRun(input)) { return itemError(400, '单项查询无效'); }
+    const data = await boardItemHistory(input, userId);
+    return NextResponse.json({ data }, { headers: privateHeaders });
+  }
   const query = runQuery.safeParse(Object.fromEntries(params));
-  if (!query.success || [...params.keys()].some((key) => params.getAll(key).length !== 1)) {
+  if (!query.success) {
     return NextResponse.json({ error: '协作运行查询无效' }, { status: 400 });
   }
   try {
@@ -41,6 +59,22 @@ export async function GET(request: Request): Promise<NextResponse> {
     // Request lookup's facade returns null for missing records. Thrown errors are faults.
     const missing = !('requestId' in query.data) && (error as NodeJS.ErrnoException)?.code === 'ENOENT';
     return NextResponse.json({ error: runError(error, '无法读取协作运行') }, { status: missing ? 404 : 500 });
+  }
+}
+
+async function postItemCommand(request: Request, command: StandaloneItemResumeRequest): Promise<NextResponse> {
+  if (new URL(request.url).search || !matchesRun(command)) { return itemError(400, '单项操作参数无效'); }
+  const userId = localWorkerUser(request);
+  if (!userId || !request.headers.has('origin')) { return itemError(403, '无权操作该项'); }
+  try {
+    const data = await resumeBoardItem(command, userId);
+    return data ? NextResponse.json({ data }, { headers: privateHeaders }) : itemError(503, '批量协作宿主暂不可用');
+  } catch (error) {
+    // Registrations can live in another server bundle. Never return the grant provider's diagnostics.
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'STANDALONE_ITEM_ACCESS_DENIED') { return itemError(403, '请核对该项及资料授权'); }
+    if (code === 'COLLABORATION_MUTATION_CONFLICT') { return itemError(409, '任务状态已变化，请刷新后核对当前项'); }
+    return itemError(500, '单项操作未确认，请查询当前状态');
   }
 }
 
@@ -84,6 +118,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   let raw: unknown;
   try { raw = await request.json(); }
   catch { return NextResponse.json({ error: '协作运行请求格式无效' }, { status: 400 }); }
+  if (isStandaloneItemResumeRequest(raw)) { return postItemCommand(request, raw); }
   const batch = batchCommand.safeParse(raw);
   if (batch.success) { return postBatchCommand(request, batch.data); }
   const launch = launchRequest.safeParse(raw);

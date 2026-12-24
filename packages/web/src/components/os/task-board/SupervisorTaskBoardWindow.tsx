@@ -34,6 +34,7 @@ import { ChatInputBar } from '@/components/ui/chat-input-bar';
 import { MarkdownContent, AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } from '@/components/ui/chat-message';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
 
+import { BatchItems } from './BatchItems';
 import { boardTasks, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
 import { TaskConversation } from './TaskConversation';
@@ -583,7 +584,10 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           task={selectedTask}
           run={drawer.selection?.run}
           workerEntry={selectedTask.source === 'standalone' && <div ref={batchEntry} tabIndex={-1} className="space-y-3">
-            <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />
+            {drawer.batchDetail
+              ? <BatchItems batch={drawer.batchDetail} viewing={Boolean(drawer.viewer)} onView={drawer.showSession}
+                onRefresh={() => { void runs.refresh(); void load(); }} />
+              : <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
             {drawer.batches.map(view => <Button type="button" variant="outline" size="sm" className="max-w-full"
               key={view.batch.query.workItemId} onClick={event => {
                 batchTrigger.current = event.currentTarget;
@@ -813,7 +817,7 @@ const TaskDetail = ({ task, run, workerEntry, onClose, onResolveHitl, onRetry }:
             </div>
           </section>
         )}
-        {(task.status === 'needs_review' || task.source === 'standalone' && (task.status === 'revision' || task.status === 'failed' || expiredTask(task))) && task.runId && (
+        {!task.standalone?.items && (task.status === 'needs_review' || task.source === 'standalone' && (task.status === 'revision' || task.status === 'failed' || expiredTask(task))) && task.runId && (
           <section aria-label="任务重试">
             <button
               type="button"

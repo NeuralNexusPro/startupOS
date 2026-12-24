@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { BoardRequestError, workerSessionSelection, type BoardProjection, type BoardRun, type BoardTask, type WorkerSessionSelection } from '@/services/agent-collaboration/board';
+import {
+  BoardRequestError, workerSessionSelection,
+  type BoardItem, type BoardProjection, type BoardRun, type BoardTask, type WorkerSessionSelection,
+} from '@/services/agent-collaboration/board';
 
 import { lostRunAccess, problem, readRun } from './useBoardRuns';
 
@@ -15,6 +18,17 @@ export interface SessionView {
 interface BatchView {
   batch: BatchSelection;
   title: string;
+}
+
+export interface BatchDetail {
+  definitionId: string;
+  runId: string;
+  definitionVersion: number;
+  workItemId: string;
+  agentId: string;
+  revision: number;
+  items: readonly BoardItem[];
+  running: boolean;
 }
 
 function upstreamBatches(run?: BoardRun, task?: BoardTask, live?: BoardTask): BatchView[] {
@@ -33,12 +47,31 @@ function upstreamBatches(run?: BoardRun, task?: BoardTask, live?: BoardTask): Ba
 
 // A retry can move the open attempt into history. Keep its original session pin,
 // but never follow a replacement binding or fall back to the new current attempt.
-function stillBound(task: BoardTask | undefined, opened: WorkerSessionSelection): boolean {
+function stillBound(task: BoardTask | undefined, opened: WorkerSessionSelection, batch?: BatchDetail): boolean {
+  if (opened.itemId && batch) { return batchSessionBound(batch, opened); }
   const next = task && workerSessionSelection(task, opened.attemptId);
   return Boolean(next && next.definitionId === opened.definitionId && next.runId === opened.runId
     && next.workItemId === opened.workItemId && next.itemId === opened.itemId
     && next.agentId === opened.agentId && next.agentType === opened.agentType
     && (!next.expectedSessionId || next.expectedSessionId === opened.expectedSessionId));
+}
+
+function batchSessionBound(batch: BatchDetail, opened: WorkerSessionSelection): boolean {
+  const row = batch.items.find(item => item.itemId === opened.itemId);
+  return batch.definitionId === opened.definitionId && batch.runId === opened.runId
+    && batch.workItemId === opened.workItemId && batch.agentId === opened.agentId && !!row
+    && (row.attemptId === opened.attemptId || !!row.previousAttemptIds?.includes(opened.attemptId));
+}
+
+function batchFor(run?: BoardRun, task?: BoardTask): BatchDetail | undefined {
+  const parent = task?.standalone;
+  if (!run || task?.source !== 'standalone' || !task.assignedTo || !parent?.items?.length
+    || !parent.requestId || parent.requestId !== run.requestId || parent.runRevision !== run.revision) { return; }
+  return {
+    definitionId: run.definitionId, runId: run.runId, definitionVersion: run.definitionVersion, revision: run.revision,
+    workItemId: task.id, agentId: task.assignedTo, items: parent.items,
+    running: run.status === 'running' && task.status === 'running',
+  };
 }
 
 interface TaskDrawer {
@@ -50,6 +83,7 @@ interface TaskDrawer {
   close: () => void;
   closeIfCurrent: () => void;
   sessionTask?: BoardTask;
+  batchDetail?: BatchDetail;
   reviewChanged: boolean;
   viewer?: SessionView;
   showSession: (view: SessionView) => void;
@@ -124,10 +158,11 @@ export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardPro
   const run = detail ?? latest;
   const live = selection && run ? delivery(run, selection) : undefined;
   const sessionTask = accessLost ? undefined : sessionFor(task, live);
+  const batchDetail = batchFor(run, sessionTask);
   const reviewChanged = Boolean(task?.status === 'waiting_hitl' && task.standalone && live?.standalone
     && (task.standalone.evidenceHash !== live.standalone.evidenceHash
       || task.standalone.workItemRevision !== live.standalone.workItemRevision));
-  const viewer = opened && 'selection' in opened && stillBound(sessionTask, opened.selection) ? opened : undefined;
+  const viewer = opened && 'selection' in opened && stillBound(sessionTask, opened.selection, batchDetail) ? opened : undefined;
   const batches = accessLost ? [] : upstreamBatches(run, task, live);
   const batchView = opened && 'batch' in opened && batches.some(({ batch }) =>
     batch.agentId === opened.batch.agentId && batch.query.workItemId === opened.batch.query.workItemId
@@ -142,5 +177,5 @@ export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardPro
     if (snapshot === owner.current) {close();}
   }
   return { selection, task, error, origin, open, close, closeIfCurrent, sessionTask, viewer, showSession: setOpened,
-    batches, batchView, showBatch: setOpened, reviewChanged, back };
+    batches, batchDetail, batchView, showBatch: setOpened, reviewChanged, back };
 }

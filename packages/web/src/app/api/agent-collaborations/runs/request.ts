@@ -11,6 +11,10 @@ const version = z.number().int().safe().positive();
 const revision = z.number().int().safe().nonnegative();
 const target = { definitionId: identifier, runId: identifier };
 
+export function matchesRun({ workItemId, runId }: { workItemId: string; runId: string }): boolean {
+  return workItemId.startsWith(`${runId}:`) && workItem.safeParse(workItemId).success;
+}
+
 export const prepareRequest = z.object({ definitionId: identifier, version }).strict();
 export const launchRequest = z.object({
   action: z.literal('launch'), requestId: z.string().uuid(),
@@ -30,7 +34,7 @@ export const batchCommand = z.discriminatedUnion('action', [
     action: z.literal('retrySummary'), ...target, workItemId: workItem, operationId: identifier,
     expectedRunRevision: revision, expectedWorkItemRevision: revision,
   }).strict(),
-]).refine(command => command.action === 'cancel' || command.workItemId.startsWith(`${command.runId}:`));
+]).refine(command => command.action === 'cancel' || matchesRun(command));
 
 export const runCommand = z.discriminatedUnion('action', [
   z.object({ action: z.literal('advance'), ...target }).strict(),

@@ -14,7 +14,7 @@ import {
 import {
   CollaborationExecutionStore, StandaloneBoardHost, StandaloneItemCapacity, launchStandaloneBoardRun,
   type StandaloneBatchToolParameters, type StandaloneItemCompletionProof, type StandaloneItemRecoveryTicket,
-  type StandaloneBatchItemAttempt, type StandaloneBoardReconciliationRequest,
+  type StandaloneBatchItemAttempt, type StandaloneBoardReconciliationRequest, type StandaloneItemHistoryQuery,
   type StandaloneBatchItem, type StandaloneItemToolParameters, type StandaloneRunLedger, type StandaloneBoardHostOptions,
   type StandaloneSummaryRetryRequest, type StandaloneWorkerRequest, type StandaloneWorkerResult,
   type SupervisorTaskBoardProjection,
@@ -44,7 +44,8 @@ const inputs = Array.from({ length: 20 }, (_, i) => {
 });
 const get = (query: Record<string, string>): Promise<Response> => GET(new Request(`${url}?${new URLSearchParams(query)}`));
 const send = (body: { action: string } & Record<string, unknown>, headers: Record<string, string> = { origin }): Promise<Response> => {
-  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry', 'retrySummary'].includes(body.action) ? 'POST' : 'PATCH';
+  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry', 'retrySummary', 'retryItem', 'supplementItem']
+    .includes(body.action) ? 'POST' : 'PATCH';
   return (method === 'POST' ? POST : PATCH)(new Request(url, { method, headers, body: JSON.stringify(body) }));
 };
 const lookup = (): Promise<Response> => get({ requestId: request.requestId });
@@ -82,13 +83,15 @@ async function writeSummary(request: StandaloneWorkerRequest): Promise<Standalon
 
 // Manifest and item workers use a real Pi loop and tool capture. The formal worker
 // confirms its own attempt and writes the frozen report file for machine acceptance.
-function controlledHost(limit: number, count = inputs.length): {
+function controlledHost(limit: number, count = inputs.length, withIssues = false): {
   starts: number[]; active: Set<number>; peak: () => number; options: StandaloneBoardHostOptions;
   errors: StandaloneBoardHostOptions['onError']; listInputs: () => Promise<typeof inputs>; capacity: StandaloneItemCapacity;
   summarize: typeof writeSummary;
+  supplements: string[];
 } {
   const active = new Set<number>();
   const starts: number[] = [];
+  const supplements: string[] = [];
   const errors = vi.fn();
   const capacity = new StandaloneItemCapacity(limit);
   const listInputs = vi.fn(async () => inputs.slice(0, count));
@@ -104,6 +107,14 @@ function controlledHost(limit: number, count = inputs.length): {
     active.add(i);
     peak = Math.max(peak, active.size);
     await gates[i - 1]!.promise;
+    if (withIssues && params.source.itemRevision === 1 && (i === 3 || i === 7)) {
+      await buffer(params.readInput());
+      active.delete(i);
+      const issue = i === 3 ? { status: 'needs_input', stopped: true, reason: '缺少尺寸' }
+        : { status: 'failed', stopped: true, reason: '导入失败' };
+      return { content: [], details: { source: params.source, issue } };
+    }
+    if (params.readSupplement) { supplements.push((await buffer(params.readSupplement())).toString()); }
     const output = await params.writeOutput('model.glb', params.readInput());
     active.delete(i);
     return { content: [], details: { source: params.source, input: params.input, outputs: [output] } };
@@ -156,7 +167,7 @@ function controlledHost(limit: number, count = inputs.length): {
       },
     },
   };
-  return { options, starts, active, peak: (): number => peak, errors, capacity, listInputs, summarize };
+  return { options, starts, active, peak: (): number => peak, errors, capacity, listInputs, summarize, supplements };
 }
 
 // The Core launcher resolves its Agent directory at module initialization. Keep one
@@ -864,6 +875,12 @@ describe('ACB.11-C5 批次命令与只读边界', () => {
     expect(rows(unknown)[0]!.status).toBe('unknown');
     const check = reconcile(unknown);
     const snapshotBefore = await snapshot();
+    await itemReply(await send({ ...check, action: 'retryItem' }), 409);
+    const query = itemTarget(unknown, 0);
+    const pendingHistory = await itemReply(await GET(new Request(`${url}?${query.search}`, { headers: { origin } })));
+    expect(pendingHistory).toMatchObject({ ...query.query, itemStatus: 'unknown', attemptId: check.attemptId });
+    expect(pendingHistory).not.toHaveProperty('resumeAction');
+    expect(await snapshot()).toEqual(snapshotBefore);
     inspect.mockRejectedValueOnce(new Error('PRIVATE_RECEIPT /tmp/PRIVATE_FILE'));
     await controlReply(await send(check), 409);
     expect(await snapshot()).toEqual(snapshotBefore);
@@ -1025,5 +1042,218 @@ describe('ACB.11-C6 批次取消优先', () => {
     expect(advance).not.toHaveBeenCalled();
     expect(await current(runId)).toEqual(after);
     expect(host.starts.toSorted()).toEqual([1, 2]);
+  });
+});
+
+function itemTarget(ledger: StandaloneRunLedger, index: number): {
+  query: StandaloneItemHistoryQuery; search: URLSearchParams; command: StandaloneBoardReconciliationRequest;
+} {
+  const { runId, workItemId, itemId, revision } = rows(ledger)[index]!;
+  const query = { definitionId, runId, workItemId, itemId };
+  return {
+    query, search: new URLSearchParams({ view: 'itemHistory', ...query }),
+    command: { ...query, attemptId: attempt(ledger, index).attemptId, expectedItemRevision: revision, operationId: randomUUID() },
+  };
+}
+
+async function itemReply(response: Response, status = 200): Promise<unknown> {
+  expect(response.status).toBe(status);
+  if (status === 200) { expect(response.headers.get('cache-control')).toContain('no-store'); }
+  const text = await response.text();
+  expect(text).not.toMatch(/PRIVATE|acb-[a-f0-9]{32}|sessionId|inputRef|operationId|ownerId|toolCallId|supplement"|reference|note"/i);
+  return JSON.parse(text).data;
+}
+
+async function withRunServer(check: (address: string) => Promise<void>): Promise<void> {
+  const server = createServer(async (incoming, outgoing) => {
+    try {
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(incoming.headers)) {
+        if (typeof value === 'string') { headers.set(key, value); }
+      }
+      const post = incoming.method === 'POST';
+      const request = new Request(`http://${incoming.headers.host}${incoming.url}`, {
+        method: incoming.method, headers, body: post ? (await buffer(incoming)).toString() : undefined,
+      });
+      const result = await (post ? POST : GET)(request);
+      outgoing.writeHead(result.status, Object.fromEntries(result.headers));
+      outgoing.end(await result.text());
+    } catch { outgoing.writeHead(500).end(); }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') { throw new Error('测试端口不可用'); }
+    await check(`http://127.0.0.1:${address.port}${new URL(url).pathname}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+describe('ACB.11 Web 单项命令与历史', () => {
+  it('C1/C2 附件在锁内撤权时不执行，同号异载荷竞争交由账本裁决', async () => {
+    const host = controlledHost(2, 3, true);
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const file = 'PRIVATE_FILE';
+    await writeFile(path.join(root, 'input', file), '38');
+    let calls = 0;
+    service = registerWebBoardHost({
+      ...host.options,
+      dependencies: {
+        ...host.options.dependencies,
+        standaloneItemHost: {
+          ...host.options.dependencies.standaloneItemHost,
+          authorizeSupplement: async scope => {
+            calls++;
+            if (calls === 2) { return null; }
+            if (calls === 3) { entered.resolve(); await proceed.promise; }
+            return { scope, inputRoot: path.join(root, 'input'), relativePath: file, inputBytes: 2,
+              digest: createHash('sha256').update('38').digest('hex') };
+          },
+        },
+      },
+    });
+    gates.forEach(gate => gate.resolve());
+    const { runId } = await receipt(await send(launch), 201);
+    await service.drain();
+    const before = await current(runId);
+    const { command } = itemTarget(before, 2);
+    const supply = { ...command, action: 'supplementItem', reference: 'PRIVATE_REF' };
+    await itemReply(await send(supply), 403);
+    expect(await current(runId)).toEqual(before);
+    const blocked = send(supply);
+    try {
+      await entered.promise;
+      await itemReply(await send({ ...command, action: 'supplementItem', note: '直径为三十八毫米' }));
+    } finally { proceed.resolve(); }
+    await itemReply(await blocked, 409);
+    await service.drain();
+    expect(host.starts.filter(index => index === 3)).toHaveLength(2);
+    expect(host.supplements).toEqual([]);
+    expect(rows(await current(runId))[2]!.status).toBe('submitted');
+  });
+
+  it('C1/C2 真实 HTTP 重放补料、同版竞争、重启查历史，保留其他项及原始输入', async () => {
+    const host = controlledHost(4, 20, true);
+    const attachment = 'diameter=38';
+    await writeFile(path.join(root, 'input', 'PRIVATE_FILE'), attachment);
+    const authorize = vi.fn();
+    const options: StandaloneBoardHostOptions = {
+      ...host.options,
+      dependencies: {
+        ...host.options.dependencies,
+        standaloneItemHost: {
+          ...host.options.dependencies.standaloneItemHost,
+          authorizeSupplement: async scope => {
+            authorize(scope);
+            if (scope.reference !== 'PRIVATE_REF' || scope.inputRef !== 'PRIVATE_3') { return null; }
+            return {
+              scope, inputRoot: path.join(root, 'input'), relativePath: 'PRIVATE_FILE', inputBytes: attachment.length,
+              digest: createHash('sha256').update(attachment).digest('hex'),
+            };
+          },
+        },
+      },
+    };
+    service = registerWebBoardHost(options);
+    gates.forEach(gate => gate.resolve());
+    const { runId } = await receipt(await send(launch), 201);
+    await service.drain();
+    service.close();
+    const before = await current(runId);
+    expect(rows(before).filter(row => row.status === 'submitted')).toHaveLength(18);
+    const third = itemTarget(before, 2);
+    const seventh = itemTarget(before, 6);
+    const supplement = { action: 'supplementItem', ...third.command, note: 'PRIVATE 尺寸', reference: 'PRIVATE_REF' };
+    const retry = { action: 'retryItem', ...seventh.command };
+    await withRunServer(async address => {
+      const headers = { origin: new URL(address).origin, 'content-type': 'application/json' };
+      const post = (command: object): Promise<Response> => fetch(address, { method: 'POST', headers, body: JSON.stringify(command) });
+      const read = (search: URLSearchParams): Promise<Response> => fetch(`${address}?${search}`, { headers });
+      const bytes = await snapshot();
+      await itemReply(await post(supplement), 503);
+      expect(await itemReply(await read(third.search))).toMatchObject({
+        ...third.query, status: 'available', resumeAction: 'supplementItem',
+        attempts: [{ attemptId: third.command.attemptId, confirmed: true, reason: '缺少尺寸' }],
+      });
+      expect(await snapshot()).toEqual(bytes);
+      service = registerWebBoardHost(options);
+      await itemReply(await post({ ...supplement, reference: 'unauthorized' }), 403);
+      await itemReply(await post({ ...retry, attemptId: third.command.attemptId }), 409);
+      await itemReply(await post({ ...retry, expectedItemRevision: 0 }), 409);
+      await itemReply(await post({ ...retry, itemId: third.query.itemId }), 409);
+      await itemReply(await post({ ...retry, ...itemTarget(before, 0).command }), 409);
+      expect(await snapshot()).toEqual(bytes);
+      expect(host.starts).toHaveLength(20);
+
+      const [first, duplicate] = await Promise.all([post(supplement), post(supplement)]);
+      const queued = await itemReply(first);
+      expect(queued).toMatchObject({ ...third.query, status: 'queued', itemRevision: third.command.expectedItemRevision + 1 });
+      expect(await itemReply(duplicate)).toEqual(queued);
+      await itemReply(await post({ ...supplement, note: '另一份说明' }), 409);
+      await service.drain();
+      expect(host.supplements).toEqual([attachment]);
+      expect(authorize.mock.calls.length).toBeGreaterThan(2);
+      const after = await current(runId);
+      expect(rows(after).filter(row => row.status === 'submitted')).toHaveLength(19);
+      expect(rows(after).filter(row => row.ordinal !== 3)).toEqual(rows(before).filter(row => row.ordinal !== 3));
+      expect(rows(after)[2]).toMatchObject({ itemId: third.query.itemId, workItemId: third.query.workItemId, digest: inputs[2]!.digest });
+
+      const pair = await Promise.all([post(retry), post({ ...retry, operationId: randomUUID() })]);
+      expect(pair.map(reply => reply.status).sort()).toEqual([200, 409]);
+      await service.drain();
+      expect(host.starts).toHaveLength(22);
+      expect(host.starts.slice(20)).toEqual([3, 7]);
+      expect(host.errors).not.toHaveBeenCalled();
+      expect(host.summarize).toHaveBeenCalledOnce();
+      const done = await current(runId);
+      expect(done.status).toBe('completed');
+      expect(rows(done).filter(row => ![3, 7].includes(row.ordinal)))
+        .toEqual(rows(before).filter(row => ![3, 7].includes(row.ordinal)));
+      const finalBytes = await snapshot();
+      expect(await itemReply(await post(supplement))).toEqual(queued);
+      for (const target of [third, seventh]) {
+        expect(await itemReply(await read(target.search))).toMatchObject({
+          ...target.query, status: 'available', itemStatus: 'submitted',
+          attempts: [{ attemptId: target.command.attemptId, confirmed: true }, { confirmed: true, status: 'submitted' }],
+        });
+      }
+      expect(await snapshot()).toEqual(finalBytes);
+    });
+  }, 20000);
+
+  it('C5 只接受本机可信主体、授权引用和严格作用域，拒绝越源、路径、强制重试及伪造身份', async () => {
+    const { ledger, host } = await interruptedClaim();
+    const target = itemTarget(ledger, 0);
+    const retry = { ...target.command, action: 'retryItem' };
+    const supply = { ...target.command, action: 'supplementItem', note: '补充尺寸' };
+    service = registerWebBoardHost(host.options);
+    const before = await snapshot();
+    const denied: Record<string, string>[] = [{}, { origin: 'https://example.com' },
+      { origin, 'sec-fetch-site': 'cross-site' }, { origin, 'x-user-id': 'default' }, { origin, 'x-real-ip': '192.0.2.1' }];
+    for (const headers of denied) {
+      await itemReply(await GET(new Request(`${url}?${target.search}`, { headers })), 403);
+      for (const command of [supply, retry]) { await itemReply(await send(command, headers), 403); }
+    }
+    await itemReply(await send(supply, { 'sec-fetch-site': 'same-origin' }), 403);
+    for (const extra of ['&itemId=other', '&userId=default', '&attemptId=old', '&view=itemHistory', '&sessionId=PRIVATE']) {
+      await itemReply(await GET(new Request(`${url}?${target.search}${extra}`, { headers: { origin } })), 400);
+    }
+    for (const fields of [
+      { userId }, { force: true }, { inputRef: 'PRIVATE' }, { path: '/PRIVATE' }, { sessionId: 'PRIVATE' },
+      { note: '   ' }, { note: '/PRIVATE' }, { reference: '../PRIVATE' }, { reference: 'file:///PRIVATE' },
+      { reference: 'C:\\PRIVATE' }, { workItemId: 'other:model' }, { expectedItemRevision: 1.5 },
+    ]) { await itemReply(await send({ ...supply, ...fields }), 400); }
+    await itemReply(await send({ ...retry, note: '覆盖原始输入' }), 400);
+    await itemReply(await POST(new Request(`${url}?force=true`, {
+      method: 'POST', headers: { origin }, body: JSON.stringify(retry),
+    })), 400);
+    await itemReply(await send(retry), 409);
+    await itemReply(await send(supply), 409);
+    expect(host.starts).toEqual([]);
+    expect(await snapshot()).toEqual(before);
   });
 });

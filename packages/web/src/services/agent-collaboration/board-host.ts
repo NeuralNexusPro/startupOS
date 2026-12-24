@@ -1,12 +1,15 @@
 import path from 'node:path';
 
-import { readBoardRequestIndex, type BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
+import { readAgentCollaborationRunBinding, readBoardRequestIndex, type BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
 import { SolutionExecutionContractStore, type SolutionExecutionContractPort } from '@originos/core/lib/features/solution';
 import { getDataRoot } from '@originos/core/lib/paths';
 import {
   CollaborationExecutionStore, StandaloneBoardHost, advanceStandaloneBoardRun, findStandaloneBoardRun,
   launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
   type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
+  readStandaloneItemHistory, StandaloneItemResumeAccessError, type StandaloneItemHistoryQuery, type StandaloneItemHistoryResult,
+  type StandaloneItemGrant, type StandaloneItemResumeReceipt, type StandaloneItemResumeRequest,
+  type StandaloneSupplementGrant, type StandaloneWorkerSessionAccess,
   type StandaloneRunLedger, type StandaloneSummaryRetryRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -86,6 +89,18 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
           return authorized() ? grant : null;
         },
       },
+      standaloneItemHost: {
+        userId: item.userId, toolName: itemTool,
+        isIsolatedTool: (execute): boolean => authorized() && item.isIsolatedTool(execute),
+        async authorize(scope, purpose, signal): Promise<StandaloneItemGrant | null> {
+          const grant = authorized() ? await item.authorize(scope, purpose, signal) : null;
+          return authorized() ? grant : null;
+        },
+        async authorizeSupplement(scope, signal): Promise<StandaloneSupplementGrant | null> {
+          const grant = authorized() ? await item.authorizeSupplement?.(scope, signal) : null;
+          return authorized() ? grant ?? null : null;
+        },
+      },
     },
     onError(target, error): void | Promise<void> {
       // Core retains the slot and reports an invalid proof without rejecting the sweep.
@@ -154,6 +169,33 @@ export function boardStore(root = getDataRoot()): CollaborationExecutionStore {
 function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
   const registration = userId && hosts.get(scopeKey(root, userId));
   return registration && registration.ready && registration.current() ? registration.host : undefined;
+}
+
+// A client may select a run. Only its verified binding can supply the access scope.
+async function itemAccess(root: string, userId: string, target: Target): Promise<StandaloneWorkerSessionAccess> {
+  const binding = await readAgentCollaborationRunBinding(target.definitionId, target.runId, root);
+  if (!binding?.boardRequest || path.resolve(getDataRoot()) !== root) { throw new StandaloneItemResumeAccessError(); }
+  return { userId, definitionId: binding.scope.definitionId, runId: binding.runId };
+}
+
+export async function boardItemHistory(query: StandaloneItemHistoryQuery, userId: string): Promise<StandaloneItemHistoryResult> {
+  const root = path.resolve(getDataRoot());
+  try {
+    const access = await itemAccess(root, userId, query);
+    return await readStandaloneItemHistory(access, query, root);
+  } catch { return { status: 'unavailable' }; }
+}
+
+/** Let Core compare every payload under the ledger lock and wake only a new admission. */
+export async function resumeBoardItem(
+  command: StandaloneItemResumeRequest, userId: string,
+): Promise<StandaloneItemResumeReceipt | null> {
+  const root = path.resolve(getDataRoot());
+  const host = registeredHost(root, userId);
+  if (!host) { return null; }
+  const access = await itemAccess(root, userId, command);
+  if (host !== registeredHost(root, userId)) { return null; }
+  return host.resumeItem(access, command);
 }
 
 /** Only a verified non-batch board run can use the legacy retry. Never infer it from a missing host. */

@@ -10,18 +10,22 @@ export type BoardCommand = ({ action: 'launch' } & BoardLaunchRequest)
   | { action: 'advance'; definitionId: string; runId: string };
 
 const identifier = z.string().regex(collaborationIdPattern);
-const acceptance = z.object({
+export const acceptance = z.object({
   status: z.literal('accepted'), definitionId: identifier, runId: identifier,
   definitionVersion: z.number().int().positive().safe(),
 }).strict();
 export type BatchAcceptance = z.infer<typeof acceptance>;
+const rejected = z.object({
+  status: z.literal('rejected'), code: z.union([z.literal(400), z.literal(403), z.literal(409), z.literal(503)]),
+}).strict();
+export const batchFailure = z.discriminatedUnion('status', [
+  rejected,
+  z.object({ status: z.literal('uncertain') }).strict(),
+]);
 const result = z.discriminatedUnion('status', [
   acceptance,
   z.object({ status: z.literal('ordinary') }).strict(),
-  z.object({
-    status: z.literal('rejected'), code: z.union([z.literal(400), z.literal(403), z.literal(409), z.literal(503)]),
-  }).strict(),
-  z.object({ status: z.literal('uncertain') }).strict(),
+  ...batchFailure.options,
 ]);
 type Result = z.infer<typeof result>;
 interface BatchBridge {

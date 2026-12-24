@@ -193,3 +193,116 @@ describe('看板后台命令的专用桌面桥', () => {
     expect(dispatch).toHaveBeenCalledTimes(mode === 'absent' ? 0 : 2);
   });
 });
+
+const target = { ...ref, workItemId: 'run-1:model', itemId: `item-${'1'.repeat(64)}` };
+const command = { ...target, attemptId: 'old', expectedItemRevision: 3, operationId: 'single' };
+const retryItem = { ...command, action: 'retryItem' } as const;
+const supplement = { ...command, action: 'supplementItem', reference: 'extra' } as const;
+const cancel = { ...ref, action: 'cancel', expectedRunRevision: 6, operationId: 'stop' } as const;
+const reconcile = { ...command, action: 'reconcile' } as const;
+const queued = { ...target, status: 'queued', revision: 7, itemRevision: 4 };
+const history = {
+  ...target, status: 'available', ordinal: 3, itemRevision: 3, itemStatus: 'failed', stopped: false,
+  attemptId: 'old', resumeAction: 'retryItem', attempts: [{ attemptId: 'old', confirmed: true, status: 'failed', reason: '导入失败' }],
+};
+
+describe('ACB.11-C1/C2/C5 受控单项桥', () => {
+  it('桌面直传命令和历史定位，取消及核对沿用受理回执', async () => {
+    dispatch.mockResolvedValueOnce(queued).mockResolvedValueOnce(history).mockResolvedValueOnce({ status: 'unavailable' })
+      .mockResolvedValueOnce(accepted).mockResolvedValueOnce(accepted);
+    await expect(boardApi.submitItem(supplement, 2)).resolves.toEqual(queued);
+    await expect(boardApi.itemHistory(target)).resolves.toEqual(history);
+    await expect(boardApi.itemHistory(target)).resolves.toEqual({ status: 'unavailable' });
+    for (const input of [cancel, reconcile]) {
+      await expect(boardApi.submitItem(input, 2)).resolves.toEqual({ status: 'accepted' });
+    }
+    const query = { action: 'itemHistory', ...target };
+    expect(dispatch.mock.calls).toEqual([[supplement], [query], [query], [cancel], [reconcile]]);
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('Web 同源写入、历史仅 GET，保留控制命令原响应映射', async () => {
+    delete host.electron;
+    web.mockResolvedValueOnce(response(queued)).mockResolvedValueOnce(response(history))
+      .mockResolvedValueOnce(response({ ...ref, revision: 7, stopRequestedAt: new Date().toISOString(), unconfirmedItems: 1 }))
+      .mockResolvedValueOnce(response({ ...ref, revision: 8, itemStatus: 'unknown', itemRevision: 4 }));
+    await expect(boardApi.submitItem(retryItem, 2)).resolves.toEqual(queued);
+    await expect(boardApi.itemHistory(target)).resolves.toEqual(history);
+    for (const input of [cancel, reconcile]) {
+      await expect(boardApi.submitItem(input, 2)).resolves.toEqual({ status: 'accepted' });
+    }
+    expect(web.mock.calls.map(([url, init]) => [url, init.method, init.cache, init.redirect, init.body && JSON.parse(String(init.body))]))
+      .toEqual([
+        [runs, 'POST', 'no-store', 'error', retryItem],
+        [`${runs}?${new URLSearchParams({ view: 'itemHistory', ...target })}`, 'GET', 'no-store', 'error', undefined],
+        [runs, 'POST', 'no-store', 'error', cancel], [runs, 'POST', 'no-store', 'error', reconcile],
+      ]);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([400, 403, 409, 503])('只传回受控错误码 %i', async code => {
+    const reply = { status: 'rejected', code };
+    dispatch.mockResolvedValue(reply);
+    await expect(boardApi.submitItem(retryItem, 2)).resolves.toEqual(reply);
+    await expect(boardApi.itemHistory(target)).resolves.toEqual(reply);
+    delete host.electron;
+    web.mockResolvedValue(response('PRIVATE', code));
+    await expect(boardApi.submitItem(supplement, 2)).resolves.toEqual(reply);
+    expect(web).toHaveBeenCalledOnce();
+  });
+
+  it('拒绝额外身份、路径及非法字段，未向任何通道发送', async () => {
+    for (const value of [
+      { ...supplement, userId: 'default' }, { ...supplement, reference: '/tmp/PRIVATE' }, { ...retryItem, force: true },
+      { ...supplement, reference: undefined, note: ' ' }, { ...retryItem, expectedItemRevision: -1 },
+    ]) { await expect(boardApi.submitItem(value, 2)).resolves.toEqual({ status: 'rejected', code: 400 }); }
+    await expect(boardApi.itemHistory(command)).resolves.toEqual({ status: 'rejected', code: 400 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('不接受错项、错误代次、额外私有字段、跨域回执和不匹配的操作权限', async () => {
+    for (const wrong of [
+      { ...queued, itemRevision: 3 }, { ...queued, workItemId: 'other' }, { ...queued, itemId: `item-${'2'.repeat(64)}` },
+      { ...queued, runId: 'other' }, { ...queued, sessionId: 'PRIVATE' }, accepted, { status: 'ordinary' },
+    ]) {
+      dispatch.mockResolvedValueOnce(wrong);
+      await expect(boardApi.submitItem(supplement, 2)).resolves.toEqual({ status: 'uncertain' });
+    }
+    for (const wrong of [
+      { ...history, definitionId: 'other' }, { ...history, itemId: `item-${'2'.repeat(64)}` },
+      { ...history, stopped: true }, { ...history, attemptId: 'other' }, { ...history, attempts: [...history.attempts, ...history.attempts] },
+      { ...history, resumeAction: 'supplementItem' }, { ...history, note: 'PRIVATE' }, { ...history, itemStatus: 'unknown' },
+    ]) {
+      dispatch.mockResolvedValueOnce(wrong);
+      await expect(boardApi.itemHistory(target)).resolves.toEqual({ status: 'uncertain' });
+    }
+    dispatch.mockResolvedValueOnce({ ...accepted, definitionVersion: 1 }).mockResolvedValueOnce({ ...accepted, runId: 'other' });
+    await expect(boardApi.submitItem(cancel, 2)).resolves.toEqual({ status: 'uncertain' });
+    await expect(boardApi.submitItem(reconcile, 2)).resolves.toEqual({ status: 'uncertain' });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('桥丢失、超时、普通或未决回执均不回退 HTTP 或重发', async () => {
+    host.electron = {};
+    await expect(boardApi.submitItem(supplement, 2)).resolves.toEqual({ status: 'rejected', code: 503 });
+    await expect(boardApi.itemHistory(target)).resolves.toEqual({ status: 'rejected', code: 503 });
+    host.electron = { collaboration: { dispatchStandaloneBatch: dispatch } };
+    dispatch.mockRejectedValueOnce(new Error('PRIVATE')).mockResolvedValueOnce({ status: 'ordinary' })
+      .mockResolvedValueOnce({ status: 'uncertain' });
+    for (const input of [supplement, cancel, retryItem]) {
+      await expect(boardApi.submitItem(input, 2)).resolves.toEqual({ status: 'uncertain' });
+    }
+    vi.useFakeTimers();
+    try {
+      const gate = Promise.withResolvers<typeof queued>();
+      dispatch.mockReturnValueOnce(gate.promise);
+      const lost = boardApi.submitItem(retryItem, 2);
+      await vi.advanceTimersByTimeAsync(30000);
+      await expect(lost).resolves.toEqual({ status: 'uncertain' });
+      gate.resolve(queued);
+    } finally { vi.useRealTimers(); }
+    expect(dispatch).toHaveBeenCalledTimes(4);
+    expect(web).not.toHaveBeenCalled();
+  });
+});
