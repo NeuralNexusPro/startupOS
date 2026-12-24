@@ -1,5 +1,6 @@
 import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
 import type {
+  StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -16,7 +17,9 @@ export type StandaloneBatchProgressReply =
 
 export type StandaloneBatchCommand =
   | ({ action: 'launch' } & BoardLaunchRequest)
-  | { action: 'advance'; definitionId: string; runId: string };
+  | { action: 'advance'; definitionId: string; runId: string }
+  | ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
+  | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
 
 export type StandaloneBatchResult =
   | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }

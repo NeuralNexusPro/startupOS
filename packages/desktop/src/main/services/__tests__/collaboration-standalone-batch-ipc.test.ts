@@ -1,18 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { StandaloneRunLedger } from '@originos/core/modules/collaboration-runtime/facade';
+import type {
+  StandaloneItemRecoveryTicket, StandaloneRunLedger,
+} from '@originos/core/modules/collaboration-runtime/facade';
 import { IPC_CHANNELS as IPC, type StandaloneBatchResult } from '../../ipc-protocol';
+import type { DesktopBatchOptions } from '../collaboration-standalone-batch-ipc';
+import type { DesktopProofStorage } from '../collaboration-standalone-recovery';
 import { controlledTools } from './collaboration-batch-tools';
 
 const rendererUrl = 'http://127.0.0.1:3111/';
 const channel = IPC.COLLAB_STANDALONE_BATCH_DISPATCH;
 const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<StandaloneBatchResult>>();
 const windows: TestWindow[] = [];
+// Simulate the OS credential service only. No in-memory journal survives a service restart.
+const storage: DesktopProofStorage = {
+  isAsyncEncryptionAvailable: async () => true,
+  getSelectedStorageBackend: () => 'gnome_libsecret',
+  encryptStringAsync: async text => Buffer.from(Buffer.from(text).toString('base64')),
+  decryptStringAsync: async bytes => ({ result: Buffer.from(bytes.toString(), 'base64').toString(), shouldReEncrypt: false }),
+};
 const capabilities = { supportsForEach: true };
 const denied = { status: 'rejected', code: 403 };
 const disabled = { status: 'rejected', code: 503 };
@@ -43,14 +54,14 @@ class TestWindow extends EventEmitter {
   async loadURL(url: string) { this.webContents.mainFrame = { url, origin: new URL(url).origin, detached: false }; }
 }
 
-async function start() {
+async function start(grant?: DesktopBatchOptions) {
   handlers.clear();
   const { ElectronWindowManager } = await import('../../window-manager');
   const { CollaborationService } = await import('../collaboration-service');
   const manager = new ElectronWindowManager({ rendererUrl });
   const home = new TestWindow();
   manager.setMainWindow(home as unknown as BrowserWindow);
-  const service = new CollaborationService(event => manager.isTaskBoardSender(event));
+  const service = new CollaborationService(event => manager.isTaskBoardSender(event), { storage, grant });
   const invoke = handlers.get(channel)!;
   const dispatch = (command: unknown, win = home) => invoke(win.event(), command);
   async function board() {
@@ -63,7 +74,7 @@ async function start() {
   return { home, board, service, invoke, dispatch };
 }
 
-async function install(count: number, limit: number, lost?: number) {
+async function install(count: number, limit: number, lost?: number, overrides: Partial<DesktopBatchOptions> = {}) {
   const tools = await controlledTools(root, count, lost);
   const { agentManager } = await import('@originos/core/lib/features/agent/server');
   vi.spyOn(agentManager, 'getAgent').mockImplementation(tools.getAgent);
@@ -71,7 +82,8 @@ async function install(count: number, limit: number, lost?: number) {
   const capacity = new facade.StandaloneItemCapacity(limit);
   const onError = vi.fn();
   const signals: AbortSignal[] = [];
-  const options = { root, capabilities, dependencies: tools.dependencies, capacity, onError,
+  const options: DesktopBatchOptions = { root, capabilities, capacity, onError,
+    authorizeRun: () => true, ...overrides, dependencies: tools.dependencies,
     onItemStarted: (_: unknown, shutdown: AbortSignal) => { signals.push(shutdown); } };
   const grant = await desktop.service.standaloneBatches.install(options);
   cleanup.push(async () => { tools.finishAll(); await grant.drain(); });
@@ -79,7 +91,7 @@ async function install(count: number, limit: number, lost?: number) {
 }
 
 beforeAll(async () => {
-  root = await realpath(await mkdtemp(path.join(tmpdir(), 'acb9-ipc-')));
+  root = await realpath(await mkdtemp(path.join(tmpdir(), 'acb-ipc-')));
   vi.stubEnv('DATA_ROOT', root);
   vi.doMock('electron', () => ({
     BrowserWindow: TestWindow, ipcMain: { handle: handlers.set.bind(handlers), removeHandler: handlers.delete.bind(handlers) },
@@ -87,6 +99,7 @@ beforeAll(async () => {
   }));
   feature = await import('@originos/core/lib/features/agent-collaboration');
   facade = await import('@originos/core/modules/collaboration-runtime/facade');
+
   const { SolutionExecutionContractStore } = await import('@originos/core/lib/features/solution');
   const contracts = new SolutionExecutionContractStore(root);
   reader = new facade.CollaborationExecutionStore({
@@ -119,6 +132,8 @@ afterEach(async () => {
   desktop.service.dispose();
   await Promise.all(cleanup.splice(0).map(release => release()));
   windows.length = 0;
+  await rm(path.join(root, 'agent-collaborations', '.board-requests'), { force: true, recursive: true });
+  await rm(path.join(root, '.collaboration-completions'), { force: true, recursive: true });
 });
 afterAll(async () => {
   vi.unstubAllEnvs();
@@ -143,7 +158,7 @@ describe('ACB.9 桌面主进程后台批次', () => {
     }
     expect(await dispatch(request)).toEqual({ status: 'uncertain' });
     expect(await dispatch({ ...ordinary, requestId: request.requestId })).toEqual({ status: 'rejected', code: 409 });
-    const { grant, launches } = await install(2, 2);
+    const { grant, launches } = await install(2, 2, undefined, { authorizeRun: () => false });
     expect(await dispatch(ordinary)).toEqual({ status: 'ordinary' });
     expect(await dispatch(advance((await feature.readBoardRequestIndex(ordinary.requestId, root))!.runId, 'ordinary')))
       .toEqual({ status: 'ordinary' });
@@ -186,7 +201,7 @@ describe('ACB.9 桌面主进程后台批次', () => {
     expect(await feature.readBoardRequestIndex(command.requestId, root)).toBeNull();
   });
 
-  it('C5/C7 写账后关停只报告未决，重开不自动派发，篡改逐项节点不能转普通推进', async () => {
+  it('C5/C7 写账后关停只报告未决，冻结计划损坏时禁止恢复或转普通推进', async () => {
     const f = await install(3, 1);
     const request = launch();
     const create = facade.CollaborationExecutionStore.prototype.createStandaloneRunLedger;
@@ -199,8 +214,6 @@ describe('ACB.9 桌面主进程后台批次', () => {
     expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
     const prepared = await facade.findStandaloneBoardRun(reader, request.requestId, root);
     expect(prepared?.status).toBe('prepared');
-    const next = await desktop.service.standaloneBatches.install(f.options);
-    cleanup.push(next.drain);
     const runId = prepared!.runId;
     const file = path.join(feature.getAgentCollaborationRunDirectory('flow', runId, root), 'ledger.json');
     const original = await readFile(file);
@@ -208,11 +221,14 @@ describe('ACB.9 桌面主进程后台批次', () => {
     delete invalid.workItems[1]!.execution;
     const changed = JSON.stringify(invalid);
     await writeFile(file, changed);
+    await expect(desktop.service.standaloneBatches.install(f.options)).rejects.toThrow();
     expect(await desktop.dispatch(advance(runId))).toEqual({ status: 'rejected', code: 409 });
     expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
     expect(await readFile(file, 'utf8')).toBe(changed);
     expect(f.launches).not.toHaveBeenCalled();
     await writeFile(file, original);
+    const next = await desktop.service.standaloneBatches.install(f.options);
+    cleanup.push(next.drain);
     f.finishAll();
     expect(await desktop.dispatch(request)).toEqual({ status: 'accepted', definitionId: 'flow', runId, definitionVersion: 1 });
     await next.drain();
@@ -255,7 +271,7 @@ describe('ACB.9 桌面主进程后台批次', () => {
     expect(f.onError).not.toHaveBeenCalled();
   }, 30000);
 
-  it('C5/C6 确认退出即停新认领，重开只读核对，显式推进只补待执行项，失联项仍占位', async () => {
+  it('C5/C6 确认退出即停新认领，未授权重开只读，受信恢复只补待执行项，失联项仍占位', async () => {
     const { createAssistantExitHandler } = await import('../assistant-window-close');
     const f = await install(5, 2, 1);
     const request = launch();
@@ -277,16 +293,14 @@ describe('ACB.9 桌面主进程后台批次', () => {
     const paused = await reader.inspectStandaloneRun('flow', result.runId);
     expect(rows(paused).map(row => row.status)).toEqual(['unknown', 'submitted', 'pending', 'pending', 'pending']);
     desktop = await start();
-    const reopened = await desktop.service.standaloneBatches.install(f.options);
-    cleanup.push(reopened.drain);
     const file = path.join(feature.getAgentCollaborationRunDirectory('flow', result.runId, root), 'ledger.json');
     const before = await readFile(file);
     expect(await facade.findStandaloneBoardRun(reader, request.requestId, root)).toEqual(paused);
-    reopened.setLimit(4);
-    await reopened.drain();
     expect(await readFile(file)).toEqual(before);
     expect(f.starts).toHaveLength(2);
-    expect(await desktop.dispatch(advance(result.runId))).toEqual(result);
+    const reopened = await desktop.service.standaloneBatches.install(f.options);
+    cleanup.push(reopened.drain);
+    reopened.setLimit(4);
     await reopened.drain();
     const done = await reader.inspectStandaloneRun('flow', result.runId);
     expect(rows(done).map(row => row.status)).toEqual(['unknown', 'submitted', 'submitted', 'submitted', 'submitted']);
@@ -296,4 +310,367 @@ describe('ACB.9 桌面主进程后台批次', () => {
     expect(f.capacity.available).toBe(3);
     expect(f.onError).not.toHaveBeenCalled();
   }, 30000);
+});
+
+async function submitRequest() {
+  const result = await desktop.dispatch(launch());
+  if (result.status !== 'accepted') throw new Error('批次未受理');
+  return {
+    result,
+    read: () => reader.inspectStandaloneRun(result.definitionId, result.runId),
+    disk: () => readFile(path.join(feature.getAgentCollaborationRunDirectory('flow', result.runId, root), 'ledger.json')),
+  };
+}
+
+function cancel(ledger: StandaloneRunLedger) {
+  return { action: 'cancel', definitionId: ledger.scope.definitionId, runId: ledger.runId,
+    operationId: randomUUID(), expectedRunRevision: ledger.revision };
+}
+
+function reconcile(ledger: StandaloneRunLedger, index = 0) {
+  const row = rows(ledger)[index]!;
+  return { action: 'reconcile', definitionId: ledger.scope.definitionId, runId: ledger.runId, workItemId: row.workItemId,
+    itemId: row.itemId, attemptId: row.workerAttempts!.at(-1)!.attemptId,
+    operationId: randomUUID(), expectedItemRevision: row.revision };
+}
+
+async function restart(options: DesktopBatchOptions) {
+  desktop.service.dispose();
+  desktop = await start(options);
+  const grant = await desktop.service.batchStartup!;
+  cleanup.push(grant.drain);
+  return grant;
+}
+
+describe('ACB.11 桌面受信恢复', () => {
+  it.each(['before', 'after'])('C4 写入 %s 中断，重建主进程和容量两次，原文件仅接纳一次', async phase => {
+    const f = await install(1, 1);
+    const submit = facade.CollaborationExecutionStore.prototype.submitStandaloneItemResult;
+    vi.spyOn(facade.CollaborationExecutionStore.prototype, 'submitStandaloneItemResult')
+      .mockImplementationOnce(async function (this: typeof reader, ...args: Parameters<typeof submit>) {
+        if (phase === 'after') await submit.apply(this, args);
+        throw new Error('中断模拟');
+      });
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    expect(f.onError).toHaveBeenCalledOnce();
+    const first = rows(await run.read())[0]!;
+    expect(first.status).toBe(phase === 'before' ? 'running' : 'submitted');
+    const attempt = first.workerAttempts![0]!;
+    const folder = path.join(root, '.collaboration-completions');
+    const files = await readdir(folder);
+    expect(files).toHaveLength(1);
+    expect(await readFile(path.join(folder, files[0]!), 'utf8')).not.toContain(attempt.expectedSessionId);
+    const clock = () => new Date(Date.parse(attempt.leaseExpiresAt) + 1);
+    const lookup = vi.spyOn(storage, 'decryptStringAsync');
+    let accepted: Buffer | undefined;
+    for (let i = 0; i < 2; i++) {
+      const capacity = new facade.StandaloneItemCapacity(1);
+      const grant = await restart({ ...f.options, capacity, dependencies: { ...f.dependencies, clock } });
+      await grant.drain();
+      const current = await run.read();
+      expect(rows(current)[0]!.workerAttempts).toHaveLength(1);
+      expect(rows(current)[0]!.workerAttempts![0]!.submission?.receipt.outputs[0]?.digest).toBe(first.digest);
+      expect(current.operations.filter(op => op.kind === 'item-submit')).toHaveLength(1);
+      expect(capacity.available).toBe(1);
+      if (accepted) expect(await run.disk()).toEqual(accepted);
+      accepted = await run.disk();
+    }
+    expect(lookup).toHaveBeenCalledTimes(phase === 'before' ? 1 : 0);
+    expect(f.starts).toEqual([1]);
+    expect(f.scans()).toBe(1);
+  });
+
+  it('C4 持久回执损坏时保留原名额，不能用其他退出报告覆盖，修复后才可接纳', async () => {
+    const f = await install(1, 1);
+    vi.spyOn(facade.CollaborationExecutionStore.prototype, 'submitStandaloneItemResult')
+      .mockRejectedValueOnce(new Error('写入中断'));
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const bytes = await run.disk();
+    const attempt = rows(await run.read())[0]!.workerAttempts![0]!;
+    const folder = path.join(root, '.collaboration-completions');
+    const file = path.join(folder, (await readdir(folder))[0]!);
+    const original = await readFile(file);
+    await writeFile(file, 'damaged');
+    const inspect = vi.fn(async ({ attempt, ownerId }: StandaloneItemRecoveryTicket) =>
+      ({ attempt, ownerId, state: 'exited' as const, proofDigest: 'a'.repeat(64) }));
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const clock = () => new Date(Date.parse(attempt.leaseExpiresAt) + 1);
+    const options = { ...f.options, capacity, dependencies: { ...f.dependencies, clock, inspectStandaloneItemRecovery: inspect } };
+    await (await restart(options)).drain();
+    expect(await run.disk()).toEqual(bytes);
+    expect(capacity.available).toBe(0);
+    await writeFile(file, original);
+    await (await restart(options)).drain();
+    expect(rows(await run.read())[0]!.status).toBe('submitted');
+    expect(capacity.available).toBe(1);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C4/C5 认领未派发时只凭受信证明续排，过期、旧版本或旧尝试不能获得执行权', async () => {
+    const f = await install(1, 1);
+    const claim = facade.CollaborationExecutionStore.prototype.claimStandaloneItems;
+    vi.spyOn(facade.CollaborationExecutionStore.prototype, 'claimStandaloneItems')
+      .mockImplementationOnce(async function (this: typeof reader, ...args: Parameters<typeof claim>) {
+        const result = await claim.apply(this, args);
+        f.grant.close();
+        return result;
+      });
+    const run = await submitRequest();
+    await f.grant.drain();
+    const saved = await run.read();
+    const attempt = rows(saved)[0]!.workerAttempts![0]!;
+    expect(attempt.confirmedAt).toBeUndefined();
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const clock = () => new Date(Date.parse(attempt.leaseExpiresAt) + 1);
+    let verified = false;
+    const inspect = vi.fn(async ({ attempt, ownerId }: StandaloneItemRecoveryTicket) =>
+      verified ? { attempt, ownerId, state: 'not_dispatched' as const, proofDigest: 'a'.repeat(64) }
+        : { attempt, ownerId, state: 'unknown' as const });
+    const grant = await restart({ ...f.options, capacity,
+      dependencies: { ...f.dependencies, clock, inspectStandaloneItemRecovery: inspect } });
+    await grant.drain();
+    const pending = await run.read();
+    expect(rows(pending)[0]!.status).toBe('unknown');
+    expect(capacity.available).toBe(0);
+    expect(f.starts).toEqual([]);
+    const bytes = await run.disk();
+    const rejected = { status: 'rejected', code: 409 };
+    expect(await desktop.dispatch(reconcile(saved))).toEqual(rejected);
+    const command = reconcile(pending);
+    expect(await desktop.dispatch({ ...command, attemptId: 'attempt-stale' })).toEqual(rejected);
+    expect(await desktop.dispatch({ ...command, claimOperationId: attempt.claimOperationId })).toEqual({ status: 'rejected', code: 400 });
+    expect(await run.disk()).toEqual(bytes);
+    verified = true;
+    f.finishAll();
+    expect(await desktop.dispatch(command)).toEqual(run.result);
+    await grant.drain();
+    const done = rows(await run.read())[0]!;
+    expect(done.status).toBe('submitted');
+    expect(done.workerAttempts).toHaveLength(2);
+    expect(done.workerAttempts![0]).not.toHaveProperty('submission');
+    expect(await desktop.dispatch(command)).toEqual(run.result);
+    expect(await desktop.dispatch({ ...command, operationId: randomUUID() })).toEqual(rejected);
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(f.starts).toEqual([1]);
+    expect(f.scans()).toBe(1);
+  });
+
+  it('C6 先写停止，再按原派发请求中止，断线和重复命令不能提前释放或接纳迟到结果', async () => {
+    const observed: Array<string | undefined> = [];
+    const win = await desktop.board();
+    const stop = vi.fn(async (ticket: StandaloneItemRecoveryTicket) => {
+      const ledger = await reader.inspectStandaloneRun(ticket.attempt.definitionId, ticket.attempt.runId);
+      observed.push(ledger.stopRequestedAt);
+      win.close();
+      throw new Error('拒绝停止');
+    });
+    const f = await install(3, 1, undefined, { requestItemStop: stop });
+    const run = await submitRequest();
+    await vi.waitFor(() => expect(f.active.has(1)).toBe(true));
+    f.finish(1);
+    await vi.waitFor(() => expect(f.active.has(2)).toBe(true));
+    const before = await run.read();
+    const active = rows(before)[1]!.workerAttempts![0]!;
+    const command = cancel(before);
+    expect(await desktop.dispatch({ ...command, expectedRunRevision: 0 })).toEqual({ status: 'rejected', code: 409 });
+    expect(stop).not.toHaveBeenCalled();
+    expect(await desktop.dispatch(command, win)).toEqual({ status: 'uncertain' });
+    expect(observed).toEqual([(await run.read()).stopRequestedAt]);
+    expect(observed[0]).toBeTruthy();
+    const bytes = await run.disk();
+    expect(await desktop.dispatch(command)).toEqual(run.result);
+    expect(await run.disk()).toEqual(bytes);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(stop.mock.calls[0]![0]).toMatchObject({ ownerId: active.ownerId, attempt: {
+      claimOperationId: active.claimOperationId, attemptId: active.attemptId, sessionId: active.expectedSessionId,
+    }, stopRequestedAt: (await run.read()).stopRequestedAt });
+    f.finishAll();
+    await f.grant.drain();
+    expect(f.capacity.available).toBe(0);
+    const stopped = await run.read();
+    expect(rows(stopped).map(r => r.status)).toEqual(['submitted', 'unknown', 'pending']);
+    expect(rows(stopped)[0]!.workerAttempts).toEqual(rows(before)[0]!.workerAttempts);
+    expect(rows(stopped)[1]!.workerAttempts![0]!.submission).toBeUndefined();
+    expect(f.starts).toEqual([1, 2]);
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const grant = await restart({ ...f.options, capacity });
+    await grant.drain();
+    expect(capacity.available).toBe(0);
+    expect(stop).toHaveBeenCalledTimes(2);
+    const confirmed = await restart({ ...f.options, capacity, dependencies: {
+      ...f.dependencies, inspectStandaloneItemRecovery: async ({ attempt, ownerId }) =>
+        ({ attempt, ownerId, state: 'exited', proofDigest: 'a'.repeat(64) }),
+    } });
+    await confirmed.drain();
+    expect(rows(await run.read()).map(r => r.status)).toEqual(['submitted', 'canceled', 'pending']);
+    expect(capacity.available).toBe(1);
+    expect(f.starts).toEqual([1, 2]);
+  });
+});
+
+describe('ACB.11 启动与命令隔离', () => {
+  it('C4 启动先核对全部运行，关窗不打断恢复，重入与 IPC 不能提前补位', async () => {
+    const f = await install(1, 1, 1);
+    f.finishAll();
+    const first = await submitRequest();
+    await f.grant.drain();
+    const second = await submitRequest();
+    await f.grant.drain();
+    expect(rows(await first.read())[0]!.status).toBe('unknown');
+    expect(rows(await second.read())[0]!.status).toBe('pending');
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const proto = facade.StandaloneBoardHost.prototype;
+    const proceed = vi.spyOn(proto, 'advance');
+    const recover = proto.recover;
+    const gate = Promise.withResolvers<void>();
+    const recovering = vi.spyOn(proto, 'recover').mockImplementation(async function (
+      this: InstanceType<typeof facade.StandaloneBoardHost>, request,
+    ) {
+      if (recovering.mock.calls.length === 2) await gate.promise;
+      return recover.call(this, request);
+    });
+    desktop.service.dispose();
+    const options = { ...f.options, capacity };
+    desktop = await start(options);
+    try {
+      await vi.waitFor(() => expect(recovering).toHaveBeenCalledTimes(2));
+      await expect(desktop.service.standaloneBatches.install(options)).rejects.toThrow();
+      const fresh = launch();
+      expect(await desktop.dispatch(fresh)).toEqual(disabled);
+      expect(await feature.readBoardRequestIndex(fresh.requestId, root)).toBeNull();
+      expect(await desktop.dispatch(advance(second.result.runId))).toEqual(disabled);
+      expect(await desktop.dispatch(cancel(await second.read()))).toEqual(disabled);
+      expect(proceed).not.toHaveBeenCalled();
+      desktop.home.close();
+    } finally { gate.resolve(); }
+    const grant = await desktop.service.batchStartup!;
+    await grant.drain();
+    expect(proceed).toHaveBeenCalledTimes(2);
+    expect(capacity.available).toBe(0);
+    expect(f.starts).toEqual([1]);
+    expect(rows(await second.read())[0]!.status).toBe('pending');
+    grant.setLimit(2);
+    await grant.drain();
+    expect(f.starts).toEqual([1, 1]);
+    expect(rows(await second.read())[0]!.status).toBe('unknown');
+  });
+
+  it('C4 有效租约先占位，到期才核对原会话与回执，关闭旧宿主取消其延时任务', async () => {
+    const f = await install(1, 1);
+    vi.spyOn(facade.CollaborationExecutionStore.prototype, 'submitStandaloneItemResult')
+      .mockRejectedValueOnce(new Error('写入中断'));
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const first = rows(await run.read())[0]!.workerAttempts![0]!;
+    const deadline = Date.parse(first.leaseExpiresAt);
+    let now = deadline - 100;
+    const options = { ...f.options, dependencies: { ...f.dependencies, clock: () => new Date(now) } };
+    const lookup = vi.spyOn(storage, 'decryptStringAsync');
+    const old = await restart(options);
+    await old.drain();
+    old.close();
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const grant = await restart({ ...options, capacity });
+    await grant.drain();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(capacity.available).toBe(0);
+    now = deadline;
+    await vi.waitFor(() => expect(capacity.available).toBe(1));
+    await grant.drain();
+    expect(rows(await run.read())[0]!.status).toBe('submitted');
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C5 主进程授权缺失或撤销、旧凭据、未知命令、跨窗口、导航与跨根均不写入', async () => {
+    const f = await install(1, 1, 1);
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const pending = await run.read();
+    const check = reconcile(pending);
+    const stop = cancel(pending);
+    const bytes = await run.disk();
+    const recover = vi.spyOn(facade.StandaloneBoardHost.prototype, 'recover');
+    desktop.service.dispose();
+    desktop = await start();
+    expect(desktop.service.batchStartup).toBeUndefined();
+    expect(await desktop.dispatch(check)).toEqual(disabled);
+    expect(await desktop.dispatch(stop)).toEqual(disabled);
+    vi.spyOn(storage, 'isAsyncEncryptionAvailable').mockResolvedValueOnce(false);
+    await expect(desktop.service.standaloneBatches.install(f.options)).rejects.toThrow();
+    const authorizer = vi.fn(() => false);
+    const capacity = new facade.StandaloneItemCapacity(1);
+    const grant = await desktop.service.standaloneBatches.install({ ...f.options, capacity, authorizeRun: authorizer });
+    expect(recover).not.toHaveBeenCalled();
+    expect(capacity.available).toBe(0);
+    expect(await desktop.dispatch(check)).toEqual(denied);
+    expect(await desktop.dispatch(stop)).toEqual(denied);
+    expect(await desktop.dispatch(advance(run.result.runId))).toEqual(denied);
+    authorizer.mockReturnValue(true);
+    const invalid = { status: 'rejected', code: 400 };
+    for (const command of [
+      { ...stop, action: 'recover' }, { ...stop, action: 'retry' }, { ...stop, action: 'renew' },
+      { ...stop, userId: 'default' }, { ...stop, root }, { ...stop, expectedRunRevision: -1 },
+      { ...stop, operationId: '../private' }, { ...stop, expectedRunRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { ...check, attemptId: '../bad' }, { ...check, expectedItemRevision: 1.5 }, { ...check, claimOperationId: 'old' },
+      { ...check, sessionId: 'acb-private' }, { ...check, ownerId: 'host' }, { ...check, receipt: {} },
+      { ...check, observation: { state: 'exited' } }, { ...check, action: 'recover' },
+    ]) expect(await desktop.dispatch(command)).toEqual(invalid);
+    const { home, invoke } = desktop;
+    expect(await invoke(home.event(), check, {})).toEqual(invalid);
+    expect(await desktop.dispatch(stop, new TestWindow())).toEqual(denied);
+    expect(await invoke({ ...home.event(), senderFrame: { ...home.event().senderFrame } }, check)).toEqual(denied);
+    const win = await desktop.board();
+    const navigating = desktop.dispatch(check, win);
+    await win.loadURL(rendererUrl);
+    expect(await navigating).toEqual(denied);
+    const switched = desktop.dispatch(stop);
+    vi.stubEnv('DATA_ROOT', path.join(root, 'other'));
+    expect(await switched).toEqual(denied);
+    vi.stubEnv('DATA_ROOT', root);
+    expect(await desktop.dispatch(check)).toEqual(disabled);
+    await grant.drain();
+    expect(await run.disk()).toEqual(bytes);
+    expect(f.starts).toEqual([1]);
+  });
+
+  it('C4/C5 旧持有人回执不能释放容量，中途关闭宿主不继续恢复', async () => {
+    const f = await install(2, 1, 1);
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const bytes = await run.disk();
+    const capacity = new facade.StandaloneItemCapacity(2);
+    const grant = await restart({ ...f.options, capacity, dependencies: {
+      ...f.dependencies, inspectStandaloneItemRecovery: async ({ attempt }) =>
+        ({ attempt, ownerId: 'wrong', state: 'exited', proofDigest: 'b'.repeat(64) }),
+    } });
+    await grant.drain();
+    expect(capacity.available).toBe(1);
+    expect(f.onError).toHaveBeenCalledOnce();
+    expect(await run.disk()).toEqual(bytes);
+    const gate = Promise.withResolvers<void>();
+    const inspect = vi.fn(async ({ attempt, ownerId }: StandaloneItemRecoveryTicket) => {
+      await gate.promise;
+      return { attempt, ownerId, state: 'exited' as const, proofDigest: 'a'.repeat(64) };
+    });
+    desktop.service.dispose();
+    desktop = await start({ ...f.options, capacity, dependencies: { ...f.dependencies, inspectStandaloneItemRecovery: inspect } });
+    try {
+      await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce());
+      desktop.service.dispose();
+      desktop.service.dispose();
+    } finally { gate.resolve(); }
+    await expect(desktop.service.batchStartup).rejects.toThrow();
+    expect(handlers.has(channel)).toBe(false);
+    expect(await run.disk()).toEqual(bytes);
+    expect(capacity.available).toBe(1);
+  });
 });

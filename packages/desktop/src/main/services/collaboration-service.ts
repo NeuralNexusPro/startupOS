@@ -5,7 +5,8 @@ import type { IpcResponse } from '@originos/core/lib/integrations/electron';
 import { addElectronForwarder } from '@originos/core/modules/collaboration-runtime/facade/event-bus';
 import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
 import { loadProjectSolutionTopologyProjection } from '@originos/core/lib/features/solution';
-import { StandaloneBatchIpc } from './collaboration-standalone-batch-ipc';
+import { StandaloneBatchIpc, type DesktopBatchOptions } from './collaboration-standalone-batch-ipc';
+import type { DesktopProofStorage } from './collaboration-standalone-recovery';
 import { createOntologyCrossPackageService } from './ontology-cross-package-ipc';
 
 // Dynamic import wrapper — collaboration-runtime is a heavy module
@@ -50,8 +51,17 @@ export class CollaborationService {
 
   readonly standaloneBatches: StandaloneBatchIpc;
 
-  constructor(isTaskBoardSender: (event: IpcMainInvokeEvent) => boolean = () => false) {
-    this.standaloneBatches = new StandaloneBatchIpc(isTaskBoardSender);
+  readonly batchStartup?: ReturnType<StandaloneBatchIpc['install']>;
+
+  constructor(
+    isTaskBoardSender: (event: IpcMainInvokeEvent) => boolean = () => false,
+    startup?: { storage: DesktopProofStorage; grant?: DesktopBatchOptions },
+  ) {
+    this.standaloneBatches = new StandaloneBatchIpc(isTaskBoardSender, startup?.storage);
+    if (startup?.grant) {
+      this.batchStartup = this.standaloneBatches.install(startup.grant);
+      void this.batchStartup.catch(() => console.warn('[CollaborationService] 桌面批量恢复未完成，未开放派发'));
+    }
     this.registerHandlers();
     this.setupEventForwarding();
   }

@@ -1,5 +1,5 @@
 import './setup-data-root';
-import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
@@ -452,8 +452,8 @@ app.whenReady().then(() => {
   ipcServices.push(jevProviderService);
   ipcServices.push(new OntologyDataService());
   const isTaskBoardSender = (event: IpcMainInvokeEvent) => windowManager?.isTaskBoardSender(event) === true;
-  // No production batch grant until lease supervision and recovery are wired.
-  collaborationService = new CollaborationService(isTaskBoardSender);
+  // Only a verified main-process grant may start recovery and enable batch dispatch.
+  collaborationService = new CollaborationService(isTaskBoardSender, { storage: safeStorage });
   batchProgress = new StandaloneBatchProgressIpc(isTaskBoardSender);
   registerStandaloneWorkerSessionIpc(isTaskBoardSender);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();
