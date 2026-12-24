@@ -1,3 +1,4 @@
+import type { OriginOSAgent } from '../../core/agent';
 import { integrateAgentMemory } from '../../../../features/agent/cognitive/in-process';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
@@ -25,6 +26,7 @@ describe('AgentManager cognitive registration', () => {
     vi.spyOn(agentMod, 'createOriginOSAgent').mockReturnValue({
       isInitialized: () => true,
       setSystemPrompt: vi.fn(),
+      setChatImageRoot: vi.fn(),
       setTools: vi.fn(),
       setTurnContextProvider: vi.fn(),
       appendSessionContext: vi.fn(),
@@ -32,7 +34,7 @@ describe('AgentManager cognitive registration', () => {
       subscribe: vi.fn().mockReturnValue(() => {}),
       destroy: vi.fn(),
       abort: vi.fn(),
-    } as any);
+    } as unknown as OriginOSAgent);
 
     const toolsMod = await import('@/lib/integrations/pi-agent/tools/index');
     vi.spyOn(toolsMod, 'getAgentToolsForScope').mockReturnValue([]);
@@ -53,12 +55,13 @@ describe('AgentManager cognitive registration', () => {
     vi.spyOn(agentMod, 'createOriginOSAgent').mockReturnValue({
       isInitialized: () => true,
       setSystemPrompt: vi.fn(),
+      setChatImageRoot: vi.fn(),
       setTools: vi.fn(),
       registerTool: vi.fn(),
       subscribe: vi.fn().mockReturnValue(() => {}),
       destroy: vi.fn(),
       abort: vi.fn(),
-    } as any);
+    } as unknown as OriginOSAgent);
 
     const toolsMod = await import('@/lib/integrations/pi-agent/tools/index');
     vi.spyOn(toolsMod, 'getAgentToolsForScope').mockReturnValue([]);
@@ -79,12 +82,13 @@ describe('AgentManager cognitive registration', () => {
     vi.spyOn(agentMod, 'createOriginOSAgent').mockReturnValue({
       isInitialized: () => true,
       setSystemPrompt: vi.fn(),
+      setChatImageRoot: vi.fn(),
       setTools: vi.fn(),
       registerTool: vi.fn(),
       subscribe: vi.fn().mockReturnValue(() => {}),
       destroy: vi.fn(),
       abort: vi.fn(),
-    } as any);
+    } as unknown as OriginOSAgent);
 
     const toolsMod = await import('@/lib/integrations/pi-agent/tools/index');
     vi.spyOn(toolsMod, 'getAgentToolsForScope').mockReturnValue([]);

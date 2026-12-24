@@ -5,7 +5,8 @@
  * 借鉴 hermes-agent MemoryManager 模式。
  */
 
-import type { CognitiveProvider, TurnCognitiveData } from './types';
+import type { TurnCognitiveData } from './types';
+import type { AssistantMaintenance, SessionEndProvider } from './assistant-maintenance';
 import type { KnowledgeProvider } from './knowledge-provider';
 import type { UnifiedOntology } from './unified-ontology';
 import type { SleepTaskEntry } from './types';
@@ -52,22 +53,27 @@ export function renderRecalledContext(
 }
 
 export class CognitiveManager {
-  private providers = new Map<string, CognitiveProvider>();
+  private providers = new Map<string, SessionEndProvider>();
+  private assistant?: {
+    directory: string;
+    recorded?: Promise<void>;
+    prepared?: AssistantMaintenance;
+  };
 
   private providerPaths = new Map<string, string>();
 
-  constructor(_agentDir?: string) {
-    if (!_agentDir) {
+  constructor(private readonly agentDir?: string) {
+    if (!agentDir) {
       throw new Error('CognitiveManager requires a valid agentDir');
     }
   }
 
   /** 注册 Provider */
-  register(provider: CognitiveProvider): void {
+  register(provider: SessionEndProvider): void {
     this.providers.set(provider.name, provider);
     // 如果 Provider 有 agentDir 字段，记录其目录路径用于验证
-    if ('agentDir' in provider && typeof (provider as any).agentDir === 'string') {
-      this.providerPaths.set(provider.name, (provider as any).agentDir);
+    if ('agentDir' in provider && typeof provider.agentDir === 'string') {
+      this.providerPaths.set(provider.name, provider.agentDir);
     }
   }
 
@@ -76,30 +82,62 @@ export class CognitiveManager {
     this.providers.delete(name);
   }
 
+  /** Called only when the host pins a validated ordinary assistant. */
+  bindAssistantWindow(directory: string): void {
+    if (directory !== this.agentDir) throw new Error('ASSISTANT_OWNER_MISMATCH');
+    this.assistant = { directory };
+  }
+
+  takeAssistantMaintenance(): AssistantMaintenance | undefined {
+    const batch = this.assistant?.prepared;
+    if (batch && this.assistant) {
+      this.assistant.prepared = undefined;
+      this.assistant.recorded = undefined;
+    }
+    return batch;
+  }
+
   /** Turn 结束钩子 */
   async on_turn_end(data: TurnCognitiveData): Promise<void> {
-    // 异步执行，不阻塞主流程
-    setImmediate(async () => {
-      for (const [, provider] of this.providers) {
+    const assistant = this.assistant;
+    const sync = async () => {
+      for (const provider of this.providers.values()) {
         try {
           await provider.sync_turn(data);
-        } catch (e) {
-          console.error(`[CognitiveManager] ${provider.name} sync_turn error:`, e);
+        } catch (error) {
+          if (assistant) console.warn('[CognitiveManager] ASSISTANT_TURN_SYNC_FAILED');
+          else console.error(`[CognitiveManager] ${provider.name} sync_turn error:`, error);
         }
       }
-    });
+    };
+    if (!assistant) {
+      setImmediate(sync);
+      return;
+    }
+
+    // Record the promise synchronously. Close can arrive before this immediate runs.
+    // A cancelled preparation is superseded by the next turn, without consuming the batch.
+    assistant.prepared = undefined;
+    const scheduled = new Promise<void>(resolve => setImmediate(resolve));
+    assistant.recorded = Promise.all([assistant.recorded, scheduled]).then(sync);
   }
 
   /** Session 结束钩子（周期分析） */
   async on_session_end(messages: unknown[]): Promise<void> {
-    // 各 Provider 各自实现批量分析逻辑
-    for (const [, provider] of this.providers) {
+    if (this.assistant) {
+      const { directory, recorded } = this.assistant;
+      if (recorded) {
+        this.assistant.prepared = {
+          directory, recorded, memory: this.providers.get('memory'), pattern: this.providers.get('pattern'),
+        };
+      }
+      return;
+    }
+    for (const provider of this.providers.values()) {
       try {
-        if ('on_session_end' in provider) {
-          await (provider as any).on_session_end(messages);
-        }
-      } catch (e) {
-        console.error(`[CognitiveManager] ${provider.name} on_session_end error:`, e);
+        if (provider.on_session_end) await provider.on_session_end(messages);
+      } catch (error) {
+        console.error(`[CognitiveManager] ${provider.name} on_session_end error:`, error);
       }
     }
   }

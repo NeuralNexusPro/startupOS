@@ -5,6 +5,7 @@ import {
   assistantTurnRef, type AssistantExecutionV1, type AssistantStreamItemV1, type AssistantTurnV1,
   type AssistantWindowErrorCode, type AssistantWindowRequestV1,
 } from '../../../integrations/pi-agent/assistant-window';
+import { withChannelMessageSource } from '../../../integrations/pi-agent/channel-message-source';
 import { projectSessionMessageUsage } from '../../../integrations/pi-agent/session-restore';
 import type { AgentTaskRuntimeSnapshotV1 } from '../../../integrations/pi-agent/task-runtime';
 import { agentSessionService } from '../session-service';
@@ -39,6 +40,7 @@ export class AssistantWindowTurn {
   readonly command = new Promise<void>(resolve => { this.commandReady = resolve; });
   private readonly writes: Receipt[] = [];
   private userSaved?: AgentSession;
+  private userMessageId?: string;
   private readonly kind: 'chat' | 'task';
   private taskId?: string;
   private cancelId?: string;
@@ -159,7 +161,11 @@ export class AssistantWindowTurn {
           try { this.stream.consume(event, !!this.terminal); } catch { this.stream.failed = true; }
         });
         this.progress('running');
-        await this.dispatch(images);
+        // A restored runtime starts numbering turns at one again. The persisted user
+        // message distinguishes repeated requests even when their contents are equal.
+        await withChannelMessageSource({
+          sessionId: this.ref.sessionId, messageId: this.userMessageId,
+        }, () => this.dispatch(images));
       }
     } catch (error) {
       if (processStopFailed(error)) this.stream.stopFailed = true;
@@ -312,12 +318,13 @@ export class AssistantWindowTurn {
       const receipt = this.writes[0]!;
       const saved = await agentSessionService.saveAssistantTurn(this.ref, this.session.scope.projectId, receipt);
       this.session.assertSaved(saved);
-      const ok = saved.messages.some(message => message.metadata?.['assistantRequestId'] === this.ref.requestId
+      const accepted = saved.messages.find(message => message.metadata?.['assistantRequestId'] === this.ref.requestId
         && message.metadata?.['assistantStreamId'] === this.ref.streamId
         && (receipt.type === 'user' ? message.role === 'user' && message.content === receipt.content
           : receipt.type === 'tool' ? message.role === 'toolResult' && message.toolCallId === receipt.toolCallId
           : message.metadata?.['assistantTurnState'] === receipt.state));
-      requireWindow(ok, 'SAVE_FAILED');
+      requireWindow(accepted, 'SAVE_FAILED');
+      if (receipt.type === 'user') this.userMessageId = accepted.id;
       this.userSaved = saved;
       this.writes.shift();
     }

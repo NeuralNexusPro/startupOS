@@ -80,8 +80,8 @@ async function summarizeWithAgent(input: PatternSummaryInput): Promise<string> {
       messages: [{ role: 'user', content: buildSummaryPrompt(input), timestamp: Date.now() }],
     });
     return extractText(result.content);
-  } catch (error) {
-    console.error('[PatternRenderer] Agent summary failed:', error);
+  } catch {
+    console.warn('[PatternRenderer] SUMMARY_FAILED');
     return '';
   }
 }
