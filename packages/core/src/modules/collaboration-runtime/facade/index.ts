@@ -92,6 +92,7 @@ export {
 export type { StandaloneItemSupplement } from './standalone-item-schema';
 export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
 export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
+export { resolveStandaloneWorkerIdentity } from './standalone-worker-identity';
 export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';
 export type {
   InspectStandaloneItemRecovery, StandaloneBatchCancellationRequest, StandaloneItemObservation,

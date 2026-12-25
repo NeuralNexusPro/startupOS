@@ -3,7 +3,7 @@ import { z } from 'zod';
 import {
   AgentCollaborationValidationError, BoardRequestConflictError, getPublishedAgentCollaborationExecutionPlan,
   listLaunchableAgentCollaborations, normalizeBoardRequest, publishAgentCollaboration,
-  readAgentCollaborationRunBinding, readBoardRequestIndex,
+  readAgentCollaborationRunBinding, readBoardRequestIndex, type CollaborationExecutionCapabilities,
 } from '@originos/core/lib/features/agent-collaboration';
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
 import { SolutionExecutionContractStore, type SolutionExecutionContractPort } from '@originos/core/lib/features/solution';
@@ -83,6 +83,7 @@ interface Registration {
   readonly current: () => boolean;
   readonly authorized: (target: DesktopRun) => boolean;
   readonly canLaunch: () => boolean;
+  readonly permitsBatch?: CollaborationExecutionCapabilities['permitsBatch'];
   readonly canProtect: () => Promise<boolean>;
   ready: boolean;
 }
@@ -94,6 +95,7 @@ async function dispatchDefinition(
   const enabled = registration?.canLaunch() && await registration.canProtect();
   if (!valid()) return forbidden;
   const capabilities = {
+    permitsBatch: registration?.permitsBatch,
     get supportsForEach() { return !!enabled && valid() && registration?.canLaunch() === true; },
   };
   if (command.action === 'capabilities') return { status: 'capabilities', supportsForEach: capabilities.supportsForEach };
@@ -182,12 +184,16 @@ export class StandaloneBatchIpc {
     const { standaloneBatchHost: batch, standaloneItemHost: item } = dependencies;
     const batchTool = batch.toolName;
     const itemTool = item.toolName;
+    const dispatcher = batch.executionTool;
+    const modeler = item.executionTool;
     const current = () => {
       try {
         return root === getDataRoot() && batch.userId === desktopUser && item.userId === desktopUser
           && batch.toolName === batchTool && item.toolName === itemTool && options.capabilities?.supportsForEach === true
           && typeof batch.authorize === 'function' && typeof item.authorize === 'function'
           && typeof isolatedItemTool === 'function' && options.isolatedItemTool === isolatedItemTool
+          && (!dispatcher || dispatcher.name === batchTool && dispatcher === batch.executionTool)
+          && (!modeler || modeler.name === itemTool && modeler.execute === isolatedItemTool && item.executionTool === modeler)
           && item.isIsolatedTool(isolatedItemTool) === true;
       } catch { return false; }
     };
@@ -235,7 +241,7 @@ export class StandaloneBatchIpc {
           return report;
         },
         standaloneItemHost: {
-          userId: item.userId, toolName: itemTool,
+          userId: item.userId, toolName: itemTool, executionTool: modeler,
           isIsolatedTool: execute => execute === isolatedItemTool && current(),
           authorize: async (scope, purpose, signal) => {
             const grant = allowed(scope) ? await item.authorize(scope, purpose, signal) : null;
@@ -251,7 +257,7 @@ export class StandaloneBatchIpc {
         },
         // Core also checks this grant under the claim lock, including autonomous refills without an IPC call.
         standaloneBatchHost: {
-          userId: batch.userId, toolName: batchTool,
+          userId: batch.userId, toolName: batchTool, executionTool: dispatcher,
           authorize: async (scope, signal) => {
             if (!current() || !scope.runId.startsWith('run-board-')) return null;
             const index = await readBoardRequestIndex(scope.runId.slice('run-board-'.length), root);
@@ -263,7 +269,7 @@ export class StandaloneBatchIpc {
       },
     });
     const registration: Registration = {
-      host, batchTool, lifetime, current, authorized: allowed, ready: false,
+      host, batchTool, lifetime, current, authorized: allowed, ready: false, permitsBatch: options.capabilities?.permitsBatch,
       canProtect: () => canProtectCompletions(storage),
       canLaunch() {
         try { return this.ready && current() && options.authorizeRun({ action: 'capabilities' }) === true; }

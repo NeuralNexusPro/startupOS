@@ -5,6 +5,7 @@ import type { AssistantMessage, AssistantMessageEventStream, Model } from '@orig
 import { streamSimple } from '@originos/pi-agent-adapter/ai';
 import { CONTEXT_TOO_LARGE } from '../../context-budget';
 import { OriginOSAgent } from '../agent';
+import { getToolContext, removeToolContext, setToolContext } from '../../tools/context';
 
 // Use the shipped Pi loop and tool execution, substituting only the network boundary.
 vi.unmock('@originos/pi-agent-adapter');
@@ -47,6 +48,42 @@ describe('OriginOSAgent provider dispatch with real Pi', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     result.mockImplementation(async () => ({ content: [{ type: 'text' as const, text: original }], details: {} }));
     send.mockImplementation(success);
+  });
+
+  it('keeps the inner tool loop in its owner session and off the outer receipt stream', async () => {
+    const sessionId = 'isolated-worker';
+    setToolContext(sessionId, { sessionId, entryId: 'worker', agentType: 'assistant' });
+    const agent = new OriginOSAgent({ ...config, sessionId });
+    const events: string[] = [];
+    agent.subscribe(event => {
+      if (event.type === 'tool_execution_start') events.push(event.toolName);
+    });
+    const run = vi.fn(async () => {
+      expect(getToolContext().sessionId).toBe(sessionId);
+      return { content: [{ type: 'text' as const, text: 'private step' }], details: {} };
+    });
+    const controller = new AbortController();
+    const inner = { ...tool, name: 'private_step', execute: run };
+    let reply = '';
+    agent.setTools([{ ...tool, async execute() {
+      reply = await agent.runIsolatedToolTask([inner], 'private prompt', controller.signal);
+      return { content: [{ type: 'text', text: 'submitted' }], details: {} };
+    } }]);
+    try {
+      await expect(agent.runIsolatedToolTask([inner], 'early', controller.signal)).rejects.toThrow();
+      send.mockReturnValueOnce(stream('toolUse', [call]))
+        .mockReturnValueOnce(stream('toolUse', [{ ...call, id: 'nested', name: inner.name }]));
+      await agent.prompt('dispatch');
+      expect(reply).toBe('completed');
+      expect(run).toHaveBeenCalledOnce();
+      expect(events).toEqual(['inspect']);
+      expect(agent.getTools().map(entry => entry.name)).toEqual(['inspect']);
+      expect(JSON.stringify((await agent.getSessionState()).messages)).not.toContain('private');
+      expect(send.mock.calls[1]?.[1].tools?.map(t => t.name)).toEqual(['private_step']);
+    } finally {
+      agent.destroy();
+      removeToolContext(sessionId);
+    }
   });
 
   it.each(['length', 'error'] as const)('shrinks a %s retry after a tool, reuses recall, and resets on the next turn', async reason => {

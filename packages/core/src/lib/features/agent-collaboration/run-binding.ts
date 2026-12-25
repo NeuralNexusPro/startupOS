@@ -135,6 +135,10 @@ async function loadRunBinding(
   if (launch) {
     const issues = published.deliveries.flatMap((delivery, index) =>
       validateDeliveryExecution(delivery.execution, index, launch.capabilities));
+    if (published.deliveries.some(row => row.execution?.mode === 'forEach')
+      && launch.capabilities?.permitsBatch && !launch.capabilities.permitsBatch(published)) {
+      issues.push({ path: 'deliveries', message: '当前宿主未授权此批量流程' });
+    }
     if (issues.length) { throw new AgentCollaborationValidationError(issues); }
   }
   return binding;

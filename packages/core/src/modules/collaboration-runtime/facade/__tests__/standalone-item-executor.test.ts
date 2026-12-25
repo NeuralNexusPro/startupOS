@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CollaborationMutationConflictError, type CollaborationExecutionStore } from '../contract-execution';
@@ -101,6 +102,31 @@ async function controlled(count: number, limit: number, withIssues = false) {
 }
 
 describe('ACB.9-C1/C3 有界逐项执行', () => {
+  it.each([true, false])('宿主隔离函数经过登记与现场核验，同名普通工具无权替代，执行时有效 %s', async valid => {
+    const f = await setup(1);
+    let worker: Worker;
+    const execute = vi.fn((id: string, params: unknown) => worker.runTool(id, params));
+    const executionTool = { name: toolName, label: toolName, description: '', parameters: Type.Object({}), execute };
+    const isIsolatedTool = vi.fn((fn: unknown) => fn === execute);
+    const host = { ...f.host, executionTool, isIsolatedTool };
+    expect(() => f.restart({ standaloneItemHost: {
+      ...host, executionTool: { ...executionTool, execute: vi.fn() },
+    } })).toThrow('身份');
+    const store = f.restart({ standaloneItemHost: host });
+    const grant = await store.claimStandaloneItems(f.input);
+    worker = await f.worker(grant.claims[0]!);
+    if (!valid) isIsolatedTool.mockReturnValue(false);
+    const [task] = startStandaloneItems(store, grant, root, f.options);
+    const result = await task!.completion;
+    expect(rows(result)[0]!.status).toBe(valid ? 'submitted' : 'failed');
+    expect(isIsolatedTool).toHaveBeenLastCalledWith(execute);
+    expect(execute).toHaveBeenCalledTimes(valid ? 1 : 0);
+    expect(worker.execute).not.toHaveBeenCalled();
+    expect(worker.seen).toEqual(valid ? [[toolName]] : []);
+    expect(worker.session.getTools()).toEqual(worker.tools);
+    expect(JSON.stringify(result)).not.toContain('executionTool');
+  });
+
   it.each([false, true])('第 1 项最后退出，按单项落账补位，缺料与抛错注入 %s', async withIssues => {
     const f = await controlled(20, 4, withIssues);
     expect(await f.fill(f.materialized)).toEqual([1, 2, 3, 4]);

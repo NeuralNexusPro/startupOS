@@ -1,5 +1,5 @@
 import './setup-data-root';
-import { app, BrowserWindow, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
@@ -19,6 +19,8 @@ import { UserRegistryService } from './services/user-registry-service';
 import { MiscService } from './services/misc-service';
 import { OntologyDataService } from './services/ontology-data-service';
 import { CollaborationService } from './services/collaboration-service';
+import { createLocalBatchHost } from './services/local-batch-host';
+import { getDataRoot } from '@originos/core/lib/paths';
 import { StandaloneBatchProgressIpc } from './services/collaboration-batch-progress-ipc';
 import { registerStandaloneWorkerSessionIpc } from './services/collaboration-worker-session-ipc';
 import { AgentSessionService } from './services/agent-session-service';
@@ -453,7 +455,27 @@ app.whenReady().then(() => {
   ipcServices.push(new OntologyDataService());
   const isTaskBoardSender = (event: IpcMainInvokeEvent) => windowManager?.isTaskBoardSender(event) === true;
   // Only a verified main-process grant may start recovery and enable batch dispatch.
-  collaborationService = new CollaborationService(isTaskBoardSender, { storage: safeStorage });
+  const grant = await createLocalBatchHost({
+    root: getDataRoot(), profile: app.getPath('userData'), storage: safeStorage,
+    async confirmDirectory(directory) {
+      const answer = await dialog.showMessageBox({
+        type: 'question', buttons: ['取消', '允许本批读取'], defaultId: 0, cancelId: 0,
+        message: '允许本批次读取这个目录中的图纸？',
+        detail: directory + '\n仅读取该目录第一层的 DWG、DXF 和 PDF。每张图纸将交给配置的建模 Agent 处理。',
+      });
+      return answer.response === 1;
+    },
+  }).catch(() => {
+    console.warn('[CollaborationService] 本机批量工具或授权校验失败，未开放批量执行');
+    return undefined;
+  });
+  collaborationService = new CollaborationService(isTaskBoardSender, { storage: safeStorage, grant });
+  if (collaborationService.batchStartup) {
+    await collaborationService.batchStartup.then(
+      () => console.info('[CollaborationService] 桌面批量工具已就绪'),
+      () => undefined,
+    );
+  }
   batchProgress = new StandaloneBatchProgressIpc(isTaskBoardSender);
   registerStandaloneWorkerSessionIpc(isTaskBoardSender);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();

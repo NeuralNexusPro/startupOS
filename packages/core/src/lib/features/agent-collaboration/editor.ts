@@ -112,6 +112,10 @@ export function validateAgentCollaboration(
   if (!definition.finalDeliverable.trim()) add('finalDeliverable', '请输入最终交付物');
   if (definition.deliveries.length < 2) add('deliveries', '至少选择两个交付任务');
   issues.push(...validateDeliveryGraph(definition.deliveries));
+  if (definition.deliveries.some(row => row.execution?.mode === 'forEach')
+    && capabilities?.permitsBatch && !capabilities.permitsBatch(definition)) {
+    add('deliveries', '此流程与本机授权的批量工具或交接顺序不匹配');
+  }
   const artifactPaths = new Set<string>();
   for (const [index, delivery] of definition.deliveries.entries()) {
     const prefix = `deliveries[${index}]`;

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 
+import { writeStandaloneSummary } from './standalone-batch-files';
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
@@ -34,6 +35,8 @@ export interface StandaloneWorkerRequest extends WorkerOwner {
   }[];
   /** Trusted executor identity for a batch consumer, never taken from the board request. */
   readonly batchUserId?: string;
+  /** Supplied by the trusted execution port only for an authorized collection consumer. */
+  readonly summaryTool?: AgentTool;
   /** Await after launch and before prompting. Legacy injected workers may omit this handshake. */
   readonly onSessionStarted?: (sessionId: string) => Promise<void>;
 }
@@ -107,6 +110,18 @@ function verifyWorkerOwner(request: WorkerOwner, launched: LaunchResult, runtime
 
 class WorkerLaunchRejected extends Error {}
 
+/** Snapshot the actual function once. A same-name session tool cannot replace a host binding. */
+export function pinStandaloneExecutionTool(
+  tool: AgentTool | undefined, name: string, isolated?: (execute: unknown) => boolean,
+): AgentTool | undefined {
+  if (tool === undefined) return;
+  const execute = tool?.execute;
+  if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(name)
+    || /acb-[a-f0-9]{32}/i.test(name) || tool?.name !== name || typeof execute !== 'function'
+    || isolated && isolated(execute) !== true) throw new Error('独立协作工具名称或执行身份不匹配');
+  return Object.freeze({ ...tool, name, label: name, execute });
+}
+
 async function launchWorker(request: WorkerOwner, sessionId: string, userId?: string) {
   const { launch } = await import('../../../lib/features/services/launcher');
   const server = await import('../../../lib/features/agent/server');
@@ -134,16 +149,25 @@ async function launchWorker(request: WorkerOwner, sessionId: string, userId?: st
 
 // Pi awaits preparation and sanitizes tool errors. Check synchronously at the actual invocation
 // and remember whether the tool started, even when its response is lost.
-function guardTool(tool: AgentTool, shutdown: AbortSignal | undefined, started: () => void): AgentTool {
+function guardTool(tool: AgentTool, shutdown: AbortSignal | undefined, started?: () => void): AgentTool {
   const execute = tool.execute;
   return {
     ...tool,
     execute(...args) {
       shutdown?.throwIfAborted();
-      started();
+      started?.();
       return execute.call(tool, ...args);
     },
   };
+}
+
+function installWorkerTool(agent: Awaited<ReturnType<typeof launchWorker>>['agent'], tool: AgentTool): void {
+  const { name, execute } = tool;
+  agent.setTools([tool]);
+  const installed = agent.getTools();
+  if (installed.length !== 1 || installed[0]?.name !== name || installed[0]?.execute !== execute) {
+    throw new Error('独立协作工具执行身份不匹配');
+  }
 }
 
 // A deserialized Worker return, even with correct hashes, cannot establish live tool provenance.
@@ -158,7 +182,10 @@ export function createStandaloneBatchWorker(host: StandaloneBatchHost): Standalo
   if (!host?.userId?.trim() || !host.toolName?.trim() || typeof host.authorize !== 'function') {
     throw new Error('缺少分发工具宿主授权');
   }
-  const batch = { userId: host.userId, toolName: host.toolName, authorize: host.authorize.bind(host) };
+  const batch = {
+    userId: host.userId, toolName: host.toolName, authorize: host.authorize.bind(host),
+    executionTool: pinStandaloneExecutionTool(host.executionTool, host.toolName),
+  };
   return { execute: request => executeWorker(request, batch) };
 }
 
@@ -167,30 +194,49 @@ export const originOSStandaloneWorker: StandaloneWorkerPort = {
   execute: request => executeWorker(request),
 };
 
+function acceptSummary(details: unknown): string {
+  const report: unknown = details && typeof details === 'object' && Object.getPrototypeOf(details) === Object.prototype
+    && Reflect.ownKeys(details).length === 1 && Object.getOwnPropertyDescriptor(details, 'report')?.value;
+  if (typeof report !== 'string' || report.length > 100_000 || !report.trim() || report.includes('\0')) {
+    throw new Error('汇总工具报告格式无效');
+  }
+  return report;
+}
+
 async function executeWorker(
   request: StandaloneWorkerRequest, batch?: StandaloneBatchHost,
 ): Promise<StandaloneWorkerResult> {
   const sessionId = standaloneWorkerSessionId(request);
-  const { item, operationId, runId, shutdown } = request;
+  const { item, operationId, runId, shutdown, artifactRoot, summaryTool } = request;
+  const { artifactPath } = item;
   shutdown?.throwIfAborted();
+  const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
+  const summary = !batch && inputs.length && summaryTool !== undefined
+    ? pinStandaloneExecutionTool(summaryTool, summaryTool?.name) : undefined;
   const attempt = item.workerAttempts?.at(-1);
-  if (batch && (!attempt || item.status !== 'running' || item.id !== `${request.runId}:${item.deliveryId}`
+  if ((batch || summary) && (!attempt || item.status !== 'running' || item.id !== `${request.runId}:${item.deliveryId}`
     || item.claimOperationId !== operationId || attempt.claimOperationId !== operationId
     || attempt.attemptId !== operationId || attempt.expectedSessionId !== sessionId || attempt.itemId !== undefined
     || attempt.assignedAgentId !== item.assignedAgentId || request.identity.entryId !== item.assignedAgentId
     || request.identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')
     || !request.onSessionStarted)) {
-    throw new Error('分发工具缺少有效的 Worker 执行尝试');
+    throw new Error('独立协作工具缺少有效的 Worker 执行尝试');
   }
-  await fs.mkdir(request.artifactRoot, { recursive: true });
-  const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
+  if (summary) {
+    if (!request.batchUserId?.trim() || inputs.some(({ manifest }) =>
+      manifest.runId !== runId || !item.dependsOn.includes(manifest.workItemId))) {
+      throw new Error('正式汇总缺少本次上游集合授权');
+    }
+    for (const input of inputs) await input.recheck();
+  } else await fs.mkdir(artifactRoot, { recursive: true });
   const userId = batch?.userId ?? request.batchUserId;
   const { server, agent, launched } = await launchWorker(request, sessionId, userId);
   const { agentSessionService } = server;
   shutdown?.throwIfAborted();
   await request.onSessionStarted?.(launched.sessionId);
   shutdown?.throwIfAborted();
-  const prompt = buildStandaloneWorkerPrompt(request);
+  const prompt = summary ? `仅调用一次 ${summary.name} 汇总已授权的交付集合并提交报告，无需参数。`
+    : buildStandaloneWorkerPrompt(request);
   const state = await agent.getSessionState();
   shutdown?.throwIfAborted();
   const prior = state.messages;
@@ -212,14 +258,22 @@ async function executeWorker(
   const recorder = await agentSessionService.beginWorkerHistory({
     sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: userId ?? 'default',
   });
+  if (summary || batch?.executionTool) {
+    const current = await agent.getSessionState();
+    if (agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent || current.sessionId !== sessionId
+      || current.messages.length || current.projectContext?.userId !== undefined && current.projectContext.userId !== userId) {
+      throw new Error('独立协作工具需要本次执行的独立新会话');
+    }
+  }
   shutdown?.throwIfAborted();
   let messages: typeof prior = [];
   if (batch) {
     let receipt: StandaloneBatchReceipt;
-    const original = shutdown && [...agent.getTools()];
+    const original = (shutdown || batch.executionTool) && [...agent.getTools()];
     let invoked = false;
     try {
-      if (original) agent.setTools(original.map(tool => tool.name === batch.toolName
+      if (batch.executionTool) installWorkerTool(agent, guardTool(batch.executionTool, shutdown, () => { invoked = true; }));
+      else if (original) agent.setTools(original.map(tool => tool.name === batch.toolName
         ? guardTool(tool, shutdown, () => { invoked = true; }) : tool));
       shutdown?.throwIfAborted();
       receipt = await server.captureAgentToolReceipt(agent, {
@@ -243,6 +297,38 @@ async function executeWorker(
     }
     captured.add(receipt);
     return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
+  }
+  if (summary) {
+    const original = [...agent.getTools()];
+    const checks = inputs.map(input => input.recheck.bind(input));
+    const recheck = async () => {
+      for (const check of checks) await check();
+      shutdown?.throwIfAborted();
+      if (server.agentManager.getAgent(sessionId) !== agent) throw new Error('汇总工具会话已变更');
+    };
+    let report: string;
+    try {
+      installWorkerTool(agent, guardTool(summary, shutdown));
+      report = await server.captureAgentToolReceipt(agent, {
+        toolName: summary.name, prompt, observe: recorder.observe,
+        async prepare(_toolCallId, signal) {
+          await recheck();
+          signal.throwIfAborted();
+          return {
+            parameters: Object.freeze({ mode: 'collection-report-v1', collections: Object.freeze(inputs) }),
+            accept: acceptSummary,
+          };
+        },
+      });
+      const after = await agent.getSessionState();
+      if (after.sessionId !== sessionId || agent.isBusy()) throw new Error('汇总工具回执会话不匹配');
+      messages = after.messages.slice(before);
+    } finally {
+      agent.setTools(original);
+      await recorder.flush(messages);
+    }
+    await writeStandaloneSummary(artifactRoot, artifactPath, report, recheck);
+    return { sessionId, evidenceText: report };
   }
   const original = inputs.length ? [...agent.getTools()] : undefined;
   const unsubscribe = agent.subscribe(recorder.observe);
@@ -355,11 +441,13 @@ export async function executeStandaloneItemWorker(
   await request.assertCurrent();
   shutdown?.throwIfAborted();
   const original = [...agent.getTools()];
-  const selected = original.filter(tool => tool.name === toolName);
+  const selected = host.executionTool === undefined
+    ? original.filter(tool => tool.name === toolName) : [host.executionTool];
   const tool = selected[0];
   const execute = tool?.execute;
   if (agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent) return unknownExit;
-  if (selected.length !== 1 || !tool || !execute || host.isIsolatedTool(execute) !== true) {
+  if (selected.length !== 1 || tool?.name !== toolName || typeof execute !== 'function'
+    || host.isIsolatedTool(execute) !== true) {
     return { status: 'failed', stopped: true, reason: '逐项工具缺少隔离能力' };
   }
   let invocation: Awaited<ReturnType<typeof prepareStandaloneItemTool>> | undefined;
@@ -369,7 +457,7 @@ export async function executeStandaloneItemWorker(
   try {
     // Pin the attested implementation. The capture wrapper exposes only an empty parameter schema.
     const pinned = { ...tool, name: toolName, label: toolName, execute };
-    agent.setTools([guardTool(pinned, shutdown, () => { invoked = true; })]);
+    installWorkerTool(agent, guardTool(pinned, shutdown, () => { invoked = true; }));
     shutdown?.throwIfAborted();
     outcome = await server.captureAgentToolReceipt<StandaloneItemReceipt | StandaloneItemIssue>(agent, {
       toolName, prompt: [

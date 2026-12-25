@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Type } from '@sinclair/typebox';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { StandaloneWorkerRequest } from '../standalone-agent-worker';
@@ -25,6 +26,24 @@ afterEach(() => {
 });
 
 describe('standalone Agent Worker adapter', () => {
+  it('does not install the host summary tool for a delivery without a batch collection', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'acb-agent-worker-')); roots.push(root);
+    const summaryTool = { name: 'summary', label: 'summary', description: '', parameters: Type.Object({}), execute: vi.fn() };
+    const request = { ...fixtureRequest(), artifactRoot: root, summaryTool };
+    const sessionId = standaloneWorkerSessionId(request);
+    const messages: { role: string; content: string }[] = [];
+    const prompt = vi.fn(async () => { messages.push({ role: 'assistant', content: '普通交付' }); });
+    const setTools = vi.fn();
+    runtime.launch.mockResolvedValue({ success: true, sessionId });
+    runtime.getAgent.mockReturnValue({
+      getSessionState: async () => ({ sessionId, messages }), subscribe: () => () => undefined, prompt, setTools,
+    });
+    expect(await originOSStandaloneWorker.execute(request)).toEqual({ sessionId, evidenceText: '普通交付' });
+    expect(prompt).toHaveBeenCalledWith(buildStandaloneWorkerPrompt(request));
+    expect(setTools).not.toHaveBeenCalled();
+    expect(summaryTool.execute).not.toHaveBeenCalled();
+  });
+
   it('launches the assigned Agent, captures its answer, and reuses the same session on duplicate execution', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'acb-agent-worker-')); roots.push(root);
     const request: StandaloneWorkerRequest = {

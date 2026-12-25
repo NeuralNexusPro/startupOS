@@ -154,7 +154,10 @@ export class StandaloneBoardHost {
 
   constructor(contracts: SolutionExecutionContractPort, private readonly options: StandaloneBoardHostOptions) {
     this.root = path.resolve(options.root ?? getDataRoot());
-    this.capabilities = { supportsForEach: options.capabilities?.supportsForEach === true };
+    this.capabilities = {
+      supportsForEach: options.capabilities?.supportsForEach === true,
+      permitsBatch: options.capabilities?.permitsBatch,
+    };
     const { standaloneBatchHost, standaloneItemHost, ...ordinary } = options.dependencies;
     if (!standaloneBatchHost || !standaloneItemHost) {
       throw new Error('逐项后台执行宿主不可用');

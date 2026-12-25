@@ -12,6 +12,8 @@ export type DeliveryExecution =
 /** Supplied by the host, never part of a definition, request or frozen plan. */
 export interface CollaborationExecutionCapabilities {
   readonly supportsForEach: boolean;
+  /** Optional local policy, evaluated against the same snapshot that will be published or launched. */
+  readonly permitsBatch?: (definition: AgentCollaborationDefinition) => boolean;
 }
 
 export interface CollaborationDelivery {

@@ -15,8 +15,8 @@ import { CollaborationExecutionStore, FileCollaborationMutationLock, type Collab
 import { standaloneWorkerSessionId } from '../standalone-agent-worker';
 import { advanceStandaloneBoardRun, launchStandaloneBoardRun } from '../standalone-board';
 import { executeStandaloneWorkItem } from '../standalone-run-executor';
-import { installAgent, toolName } from './standalone-batch-fixture';
-import type { StandaloneBatchHost, StandaloneBatchScope } from '../standalone-batch-manifest';
+import { installAgent, toolDetails, toolName } from './standalone-batch-fixture';
+import type { StandaloneBatchHost, StandaloneBatchScope, StandaloneBatchToolParameters } from '../standalone-batch-manifest';
 import type { StandaloneRunLedger } from '../standalone-work-item-plan';
 
 const userId = 'default';
@@ -119,6 +119,38 @@ async function fixture(definitionId = 'auto', kind: 'attachment' | 'directory' =
 }
 
 describe('ACB.8-C1 分发验收与原子拆项', () => {
+  it('分发仅使用宿主固定的实现，拒绝错名，不让同名会话工具接触输入', async () => {
+    const f = await fixture();
+    const execute = vi.fn(async (_id: string, parameters: unknown) => ({
+      content: [], details: toolDetails(parameters as StandaloneBatchToolParameters),
+    }));
+    const executionTool = { ...f.pi.tools[0]!, execute };
+    expect(() => restart({ ...f.host, executionTool: { ...executionTool, name: 'foreign' } })).toThrow('身份');
+    const store = restart({ ...f.host, executionTool });
+    executionTool.execute = vi.fn();
+    const result = await f.run(store);
+    expect(result.workItems[1]?.batch?.items).toHaveLength(20);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(f.pi.execute).not.toHaveBeenCalled();
+    expect(f.pi.seen).toEqual([[toolName]]);
+    expect(f.pi.session.getTools()).toEqual(f.pi.tools);
+    expect(JSON.stringify(result)).not.toContain('executionTool');
+  });
+
+  it('安装后只剩同名普通实现时，在提示和读取前停止', async () => {
+    const f = await fixture();
+    const executionTool = { ...f.pi.tools[0]!, execute: vi.fn() };
+    const store = restart({ ...f.host, executionTool });
+    vi.spyOn(f.pi.session, 'setTools').mockImplementationOnce(() => {});
+    const result = await f.run(store);
+    expect(result.workItems[0]!.failureReason).toContain('执行身份不匹配');
+    expect(f.pi.session.prompt).not.toHaveBeenCalled();
+    expect(f.listInputs).not.toHaveBeenCalled();
+    expect(f.pi.execute).not.toHaveBeenCalled();
+    expect(executionTool.execute).not.toHaveBeenCalled();
+    expect(f.pi.session.getTools()).toEqual(f.pi.tools);
+  });
+
   it.each(['attachment', 'directory'] as const)('在三步机器验收流程中接纳 %s 的 20 项，保留两条排除原因', async kind => {
     const f = await fixture('auto', kind);
     const result = await f.run();

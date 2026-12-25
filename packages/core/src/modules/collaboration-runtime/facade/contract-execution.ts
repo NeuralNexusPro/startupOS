@@ -74,7 +74,7 @@ import {
   reserveWorkerAttempt, verifyStandaloneWorkerAttempts, workerConfirmation, workerFailureHash,
 } from './standalone-worker-attempt';
 import {
-  createStandaloneBatchWorker, verifyCapturedStandaloneItemResult,
+  createStandaloneBatchWorker, pinStandaloneExecutionTool, verifyCapturedStandaloneItemResult,
   type StandaloneItemWorkerResult, type StandaloneWorkerPort,
 } from './standalone-agent-worker';
 import {
@@ -145,6 +145,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         || typeof item.authorize !== 'function') throw new Error('逐项宿主与分发授权不一致');
       this.itemHost = Object.freeze({
         userId: item.userId, toolName: item.toolName, authorize: item.authorize.bind(item),
+        executionTool: pinStandaloneExecutionTool(item.executionTool, item.toolName, item.isIsolatedTool.bind(item)),
         isIsolatedTool: item.isIsolatedTool.bind(item), authorizeSupplement: item.authorizeSupplement?.bind(item),
       });
     }

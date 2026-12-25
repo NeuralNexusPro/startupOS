@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import type { AgentTool } from '@originos/pi-agent-adapter';
 
 import {
   inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
@@ -38,6 +39,8 @@ export interface StandaloneItemAccess {
 }
 
 export interface StandaloneItemHost extends StandaloneItemAccess {
+  /** Host-only implementation, subject to the same isolation check as a session tool. */
+  readonly executionTool?: AgentTool;
   /** Attest the loaded implementation, not a model-supplied name or a tool's self-description. */
   isIsolatedTool(execute: unknown): boolean;
 }

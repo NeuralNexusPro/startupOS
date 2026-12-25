@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { AgentTool } from '@originos/pi-agent-adapter';
 import { z } from 'zod';
 
 import { collaborationIdPattern } from '../../../lib/features/agent-collaboration/editor';
@@ -56,6 +57,8 @@ export interface StandaloneBatchGrant {
 export interface StandaloneBatchHost {
   readonly userId: string;
   readonly toolName: string;
+  /** Trusted host implementation for the fresh dispatch session only. */
+  readonly executionTool?: AgentTool;
   /** Resolve the run's intent against host-owned permissions, never against tool arguments. */
   authorize(scope: StandaloneBatchScope, signal: AbortSignal): Promise<StandaloneBatchGrant | null>;
 }
