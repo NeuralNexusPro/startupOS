@@ -82,6 +82,8 @@ export type DesktopBatchOptions = StandaloneBoardHostOptions<StandaloneItemExecu
 
 interface Registration {
   readonly host: StandaloneBoardHost;
+  readonly reader: Pick<Awaited<ReturnType<typeof readOnlyStore>>, 'inspectStandaloneRun' | 'inspectStandaloneRunWithBinding'>;
+  readonly awaitingDispatcher: Set<string>;
   readonly standaloneItemAccess: StandaloneItemAccess;
   readonly batchTool: string;
   readonly sessionTool?: string;
@@ -135,7 +137,7 @@ async function dispatchQuestion(
   const { definitionId, runId } = target;
   const allowed = () => valid() && registration.authorized({ definitionId, runId });
   if (!allowed() || !await registration.canProtect() || !allowed()) return unavailable;
-  const { binding, ledger } = await host.store.inspectStandaloneRunWithBinding(definitionId, runId);
+  const { binding, ledger } = await registration.reader.inspectStandaloneRunWithBinding(definitionId, runId);
   const batch = ledger.workItems.find(item => item.id === target.workItemId)?.batch;
   const row = batch?.items.find(item => item.itemId === target.itemId);
   const attempt = row?.workerAttempts?.at(-1);
@@ -176,16 +178,15 @@ async function dispatchItem(
     return authorized(query) ? result : forbidden;
   }
   if (!isStandaloneItemResumeRequest(command)) return invalid;
-  if (!host || !await registration?.canProtect()) return { status: 'rejected', code: 503 };
+  if (!host || !registration || !await registration.canProtect()) return { status: 'rejected', code: 503 };
   if (!authorized(command)) return forbidden;
   const conflict = { status: 'rejected', code: 409 } as const;
   // Inspect without an execution owner so a foreign batch is denied explicitly before calling the host.
-  const reader = await readOnlyStore(root);
-  const { binding, ledger } = await reader.inspectStandaloneRunWithBinding(command.definitionId, command.runId);
-  if (!await registration?.matches(ledger) || !authorized(command)) return forbidden;
+  const { binding, ledger } = await registration.reader.inspectStandaloneRunWithBinding(command.definitionId, command.runId);
+  if (!await registration.matches(ledger) || !authorized(command)) return forbidden;
   const batch = ledger.workItems.find(item => item.id === command.workItemId)?.batch;
   if (!binding.boardRequest || !batch || batch.source.userId !== desktopUser
-    || batch.source.toolName !== registration?.batchTool) return forbidden;
+    || batch.source.toolName !== registration.batchTool) return forbidden;
   const row = batch.items.find(item => item.itemId === command.itemId);
   // A replay can legitimately target an older attempt. Core checks the payload before the current revision.
   if (!row?.workerAttempts?.some(entry => entry.attemptId === command.attemptId)) return conflict;
@@ -224,7 +225,7 @@ export class StandaloneBatchIpc {
     const dispatcher = batch.executionTool;
     const authorizeBatch = batch.authorize;
     const authorizeRun = options.authorizeRun;
-    const modeler = item.executionTool;
+    const itemExecutionTool = item.executionTool;
     const mode = item.executionMode;
     const { authorize: authorizeItem, authorizeSupplement, isIsolatedTool } = item;
     const isSessionReader = mode === 'agent-session-v1' && item.isSessionReader;
@@ -247,7 +248,8 @@ export class StandaloneBatchIpc {
         }
         return mode === undefined && sessionReader === undefined && !('readSessionResult' in item)
           && !('isSessionReader' in item) && typeof isolatedItemTool === 'function'
-          && modeler === item.executionTool && (!modeler || modeler.name === itemTool && modeler.execute === isolatedItemTool)
+          && itemExecutionTool === item.executionTool && (!itemExecutionTool
+            || itemExecutionTool.name === itemTool && itemExecutionTool.execute === isolatedItemTool)
           && item.isIsolatedTool === isIsolatedTool && item.isIsolatedTool(isolatedItemTool) === true;
       } catch { return false; }
     };
@@ -256,7 +258,10 @@ export class StandaloneBatchIpc {
       || typeof options.authorizeRun !== 'function' || !batchTool?.trim() || !itemTool?.trim() || typeof options.onError !== 'function') {
       throw new Error('无法登记桌面批量执行宿主');
     }
+    const reader = await readOnlyStore(root);
     const journal = await openCompletionJournal(root, storage);
+    // Until the first dispatcher claim, only the registration that launched this request can identify it.
+    const awaitingDispatcher = new Set<string>();
     if (this.disposed || this.active() || !current()) throw new Error('桌面批量执行宿主已变更');
     const lifetime = new AbortController();
     const allowed = ({ definitionId, runId }: DesktopRun) => current() && options.authorizeRun({ definitionId, runId }) === true;
@@ -279,7 +284,7 @@ export class StandaloneBatchIpc {
       ...access, executionMode: mode, readSessionResult: item.readSessionResult,
       isSessionReader: fn => fn === sessionReader && current(),
     } : {
-      ...access, executionTool: modeler, isIsolatedTool: fn => fn === isolatedItemTool && current(),
+      ...access, executionTool: itemExecutionTool, isIsolatedTool: fn => fn === isolatedItemTool && current(),
     };
     const stop = options.requestItemStop;
     const inspect = dependencies.inspectStandaloneItemRecovery;
@@ -322,6 +327,7 @@ export class StandaloneBatchIpc {
             if (!current() || !scope.runId.startsWith('run-board-')) return null;
             const index = await readBoardRequestIndex(scope.runId.slice('run-board-'.length), root);
             if (!index || index.runId !== scope.runId || !await canProtectCompletions(storage) || !allowed(index)) return null;
+            awaitingDispatcher.delete(scope.runId);
             const grant = await authorizeBatch.call(batch, scope, signal);
             return allowed(index) ? grant : null;
           },
@@ -331,14 +337,26 @@ export class StandaloneBatchIpc {
     // A new grant must not wake a historical run under a different executor, even on an explicit replay.
     const permitsBatch = options.capabilities?.permitsBatch;
     async function matches(ledger: StandaloneRunLedger) {
-      if (ledger.workItems.some(parent => parent.batch?.items.some(row => row.workerAttempts?.some(attempt =>
-        attempt.executionMode !== mode || attempt.toolName !== itemTool)))) return false;
+      let claimed = false;
+      for (const { batchOwner, stopUserId } of ledger.operations) {
+        if (stopUserId !== undefined && stopUserId !== desktopUser) return false;
+        if (!batchOwner) continue;
+        if (batchOwner.userId !== desktopUser || batchOwner.toolName !== batchTool) return false;
+        claimed = true;
+      }
+      if (!claimed && !awaitingDispatcher.has(ledger.runId)) return false;
+      for (const { batch } of ledger.workItems) {
+        if (!batch) continue;
+        if (batch.source.userId !== desktopUser || batch.source.toolName !== batchTool
+          || batch.items.some(row => row.workerAttempts?.some(attempt =>
+            attempt.executionMode !== mode || attempt.toolName !== itemTool))) return false;
+      }
       if (!permitsBatch) return true;
       const definition = await getPublishedAgentCollaboration(ledger.scope.definitionId, ledger.definitionVersion, root);
       return !!definition && permitsBatch(definition);
     }
     const registration: Registration = {
-      host, batchTool, sessionTool: mode && itemTool, lifetime, current, authorized: allowed,
+      host, reader, awaitingDispatcher, batchTool, sessionTool: mode && itemTool, lifetime, current, authorized: allowed,
       ready: false, permitsBatch, matches,
       standaloneItemAccess: {
         userId: desktopUser, toolName: itemTool,
@@ -358,7 +376,7 @@ export class StandaloneBatchIpc {
     this.registration = registration;
     try {
       await recoverDesktopBatches(root, host, {
-        authorize: target => this.active() === registration && allowed(target),
+        reader, userId: desktopUser, authorize: target => this.active() === registration && allowed(target),
         inspections, capacity, matches, signal: lifetime.signal, clock: dependencies.clock, onError: options.onError,
       });
       if (!await registration.canProtect() || this.active() !== registration) throw new Error('桌面批量恢复已中止');
@@ -455,6 +473,7 @@ export class StandaloneBatchIpc {
       let batch: boolean;
       let review: StandaloneRunLedger['workItems'][number] | undefined;
       let reserved = false;
+      let replay: StandaloneRunLedger | null = null;
       if (command.action === 'launch') {
         // Replay must follow the original frozen binding, even if the Agent catalog has since changed.
         failure = uncertain;
@@ -468,14 +487,14 @@ export class StandaloneBatchIpc {
         if (!reserved) failure = { status: 'rejected', code: 400 };
         const plan = binding?.plan ?? await getPublishedAgentCollaborationExecutionPlan(definitionId, command.version, root);
         batch = plan.levels.some(level => level.some(step => step.execution?.mode === 'forEach'));
-        if (binding && batch && host && registration) {
-          const { findStandaloneBoardRun } = await import('@originos/core/modules/collaboration-runtime/facade');
-          const prior = await findStandaloneBoardRun(host.store, command.requestId, root);
-          if (prior && !await registration.matches(prior)) return uncertain;
+        if (reserved && batch && host && registration) {
+          if (!binding) return uncertain;
+          replay = await registration.reader.inspectStandaloneRun(definitionId, runId);
+          if (!await registration.matches(replay)) return uncertain;
         }
       } else {
         failure = { status: 'rejected', code: 409 };
-        const store = host?.store ?? await readOnlyStore(root);
+        const store = registration?.reader ?? await readOnlyStore(root);
         const { binding, ledger } = await store.inspectStandaloneRunWithBinding(definitionId, command.runId);
         batch = ledger.workItems.some(item => item.execution?.mode === 'forEach');
         if (batch && registration && !await registration.matches(ledger)) return forbidden;
@@ -512,8 +531,15 @@ export class StandaloneBatchIpc {
       // After crossing the command boundary, a failed response cannot establish non-acceptance.
       failure = uncertain;
       let ledger: StandaloneRunLedger;
-      if (command.action === 'launch') ledger = (await host.launch(command)).ledger;
-      else if (command.action === 'advance') ledger = await host.advance(command);
+      if (command.action === 'launch') {
+        // A replay reports the verified receipt only. Never re-register a previously reserved run.
+        if (replay) ledger = replay;
+        else {
+          const result = await host.launch(command);
+          ledger = result.ledger;
+          if (!result.replayed) registration.awaitingDispatcher.add(ledger.runId);
+        }
+      } else if (command.action === 'advance') ledger = await host.advance(command);
       else {
         try {
           if (command.action === 'decide') {

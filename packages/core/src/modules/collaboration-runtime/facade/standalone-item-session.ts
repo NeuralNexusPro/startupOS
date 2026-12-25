@@ -3,11 +3,14 @@ import type { AgentEvent } from '@originos/pi-agent-adapter';
 
 import type { ItemAgentSession } from '../../../lib/features/services/launcher';
 import { getDataRoot } from '../../../lib/paths';
+import { managedItemPath, managedItemResult } from './standalone-item-managed';
 import { type ItemQuestions, nativeQuestion, type StandaloneItemQuestion } from './standalone-item-questions';
-import { standaloneItemScope, type StandaloneItemAttempt } from './standalone-item-receipt';
+import { standaloneItemScope, type StandaloneItemAttempt, type StandaloneItemReceipt } from './standalone-item-receipt';
 import { toolId } from './standalone-item-schema';
-import { assertSessionReader, captureSessionFiles, type StandaloneItemSessionCall, type StandaloneItemSessionHost }
-  from './standalone-item-session-result';
+import {
+  assertSessionReader, captureSessionFiles, type StandaloneItemSessionCall,
+  type StandaloneItemSessionHost, type StandaloneItemSessionReader,
+} from './standalone-item-session-result';
 import { prepareSessionInputs } from './standalone-item-tool';
 import type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 
@@ -15,9 +18,36 @@ function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项会话归属、执行权或调用记录不一致');
 }
 
+type ReaderRequest = Parameters<StandaloneItemSessionReader>[0];
+interface Runtime {
+  session: ItemAgentSession;
+  root: string;
+  active: boolean;
+  managed?: {
+    request: ReaderRequest;
+    output: string;
+    assertCurrent(): Promise<void>;
+    recheck?(receipt: StandaloneItemReceipt): Promise<void>;
+  };
+}
 // A replacement host in this process may be the one that eventually verifies exit. Do not discard
 // an unresolved workspace on a lease timeout, an aborted wait, or an unacknowledged ledger write.
-const retained = new Map<string, { session: ItemAgentSession; root: string; active: boolean }>();
+const retained = new Map<string, Runtime>();
+
+/** Only the original, live host callback receives this capability. A replayed or reconstructed
+ * request (even one carrying valid file metadata from a sibling) never proves tool execution. */
+export const readManagedItemSessionResult: StandaloneItemSessionReader = async request => {
+  const runtime = retained.get(request.attempt.sessionId);
+  if (!runtime?.active || runtime.managed?.request !== request) return null;
+  const managed = runtime.managed;
+  const verified = await managedItemResult(request, managed.output, async () => {
+    check(runtime.managed?.request === request);
+    await managed.assertCurrent();
+  });
+  if (!verified) return null;
+  managed.recheck = verified.recheck;
+  return verified.result;
+};
 
 export function sessionInFlight(sessionId: string) {
   return retained.get(sessionId)?.active === true;
@@ -39,16 +69,20 @@ export async function releaseItemSessions(root: string, ledger: StandaloneRunLed
   }
 }
 
-function captureCalls(session: ItemAgentSession) {
+function captureCalls(session: ItemAgentSession, artifactPath?: string) {
   const tools = new Set(session.agent.getTools().map(tool => tool.name));
+  const output = managedItemPath(tools, artifactPath);
   const started = new Map<string, string>();
   const completed = new Map<string, StandaloneItemSessionCall>();
   let pending: StandaloneItemQuestion | undefined;
   let invalid = false;
   let accepting = false;
+  let stopped = false;
   const observe = (event: AgentEvent) => {
     if (event.type === 'agent_end') {
       if (!accepting) invalid = true;
+      const last = event.messages?.at(-1);
+      stopped = last?.role === 'assistant' && last.stopReason === 'stop';
       accepting = false;
       return;
     }
@@ -63,6 +97,7 @@ function captureCalls(session: ItemAgentSession) {
       }
       check(started.get(callId) === toolName && !completed.has(callId));
       const details: unknown = structuredClone(event.result?.details);
+      if (output && details && typeof details === 'object') Object.freeze(details);
       const isError = event.isError !== false;
       completed.set(callId, Object.freeze({ toolName, callId, details, isError }));
       if (!isError && toolName === 'ask_user_question') {
@@ -73,6 +108,8 @@ function captureCalls(session: ItemAgentSession) {
   };
   return {
     unsubscribe: session.agent.subscribe(observe),
+    output,
+    get stopped() { return stopped; },
     get accepting() { return accepting; },
     startTurn() {
       check(!invalid && !accepting);
@@ -91,6 +128,7 @@ function captureCalls(session: ItemAgentSession) {
 export interface ItemSessionTask {
   readonly questions: ItemQuestions;
   readonly displayName: string;
+  readonly artifactPath?: string;
   readonly text: string;
   readonly signal: AbortSignal;
   readonly shutdown: AbortSignal;
@@ -134,7 +172,7 @@ export async function runItemSession(request: {
     await assertCurrent();
     check(agentManager.getAgent(sessionId) === session.agent && !session.agent.isBusy());
   };
-  const runtime = { root, session, active: true };
+  const runtime: Runtime = { root, session, active: true };
   retained.set(sessionId, runtime);
   try {
     check(session.sessionId === sessionId);
@@ -148,12 +186,15 @@ export async function runItemSession(request: {
       return { status: 'failed', stopped: true, reason: '本项输入已变更或未获授权' } as const;
     }
     await assertCurrent();
-    events = captureCalls(session);
+    events = captureCalls(session, task.artifactPath);
     try {
       task.shutdown.throwIfAborted();
       events.startTurn();
       dispatched = true;
-      await session.dispatch(task.text, inputs.attachments);
+      const prompt = events.output
+        ? `${task.text}\n请将本项的最终交付文件保存到当前工作区的 ${events.output}。草稿和中间文件请另存。`
+        : task.text;
+      await session.dispatch(prompt, inputs.attachments);
       for (;;) {
         const question = events.finishTurn();
         await checkIdleSession();
@@ -165,12 +206,20 @@ export async function runItemSession(request: {
         await session.dispatch(answer);
       }
     } finally { events.unsubscribe(); }
-    return await captureSessionFiles(root, host, {
+    const result: ReaderRequest = {
       attempt, input: inputs.input, calls: events.calls(), signal,
       agentBaseDir: session.agentBaseDir, dataRoot: session.dataRoot,
-    }, checkIdleSession);
+    };
+    if (events.output && events.stopped) {
+      runtime.managed = { request: result, output: events.output, assertCurrent: checkIdleSession };
+    }
+    const receipt = await captureSessionFiles(root, host, result, checkIdleSession);
+    if (receipt) await runtime.managed?.recheck?.(receipt);
+    signal.throwIfAborted();
+    return receipt;
   } finally {
     events = undefined;
+    runtime.managed = undefined;
     runtime.active = false;
     await inputs?.close();
     if (!dispatched) {

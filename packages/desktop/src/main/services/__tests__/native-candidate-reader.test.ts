@@ -174,3 +174,48 @@ it('C9 reauthorizes the complete receipt from the actual tool and call on recove
   files.pop();
   expect(matchesCandidatePair(scope, [toolName])).toBe(false);
 });
+
+it('C12 selects the declared native export in an isolated workspace, then revalidates the group on reopen', async () => {
+  const { createFlowBatchTools } = await import('../flow-batch-tools');
+  const { request, call, step } = await setup();
+  const { assignedAgentId, toolName } = request.attempt;
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'registered-pair-')));
+  tmp.push(root);
+  const installed = path.join(root, 'agents', assignedAgentId);
+  await mkdir(path.join(installed, 'runtime'), { recursive: true });
+  const native = 'engine3d_execute_quality_chain';
+  const tools = '---\nruntimeModule: runtime/bound-session.cjs\nallowedTools: [' + native + ']\n---';
+  for (const dir of [installed, request.agentBaseDir]) {
+    await writeFile(path.join(dir, 'Agent.md'), assignedAgentId);
+    await writeFile(path.join(dir, 'Tool.md'), tools);
+  }
+  await writeFile(path.join(installed, 'runtime/bound-session.cjs'), 'exports.createTools = async () => []');
+  await writeFile(path.join(installed, 'runtime/board.cjs'), 'throw Error("Do not load item board")');
+  let fallback = 0;
+  const create = () => createFlowBatchTools({
+    root, itemTool: toolName, current: () => true, authorizeBatch: async () => null,
+    authorizeItem: async scope => ({ scope, inputRoot: root, relativePath: 'drawing.dxf', inputBytes: 3 }),
+    readManagedItemSessionResult: async () => { fallback++; return null; },
+  }).standaloneItemHost;
+  call.toolName = native;
+  const group = (await create().readSessionResult(request))!;
+  expect(group.expectedFiles).toEqual(['model.glb', 'model.step', 'quality.json']);
+  const { buildId, callId } = group.source;
+  const detailsDigest = sha(JSON.stringify(call.details));
+  const file = (displayName: string) => ({ displayName, callId, toolName: native, detailsDigest });
+  const files: [ReturnType<typeof file>, ...ReturnType<typeof file>[]] = [
+    file(group.expectedFiles[0]!), ...group.expectedFiles.slice(1).map(file),
+  ];
+  const scope = { ...request.attempt, toolCallId: callId, sessionResult: { buildId, detailsDigest, toolName: native, files } };
+  expect(await create().authorize(scope, 'submit', request.signal)).toBeTruthy();
+  expect(await create().authorize(scope, 'read', request.signal)).toBeTruthy();
+  files.pop();
+  expect(await create().authorize(scope, 'read', request.signal)).toBeNull();
+  files.push(file('quality.json'));
+  await rm(step.exported);
+  expect(await create().readSessionResult(request)).toBeNull();
+  await writeFile(path.join(installed, 'Tool.md'), tools.replace(native, 'inspect'));
+  expect(await create().authorize(scope, 'read', request.signal)).toBeNull();
+  expect(await create().readSessionResult(request)).toBeNull();
+  expect(fallback).toBe(0);
+});

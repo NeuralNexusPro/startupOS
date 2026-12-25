@@ -3,43 +3,58 @@ import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { readAgentCollaborationRunBinding } from '@originos/core/lib/features/agent-collaboration';
 import { z } from 'zod';
 
 import { canProtectCompletions, type DesktopProofStorage } from './collaboration-standalone-recovery';
+import {
+  createFlowBatchReader, resolveFlowBatchSource, type FlowBatchDirectoryInfo, type FlowBatchInputOptions,
+} from './local-batch-inputs-flow';
 
 import type {
-  StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneItemGrant, StandaloneItemHost,
+  StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneItemAccess, StandaloneItemGrant,
   StandaloneItemScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
-const maxDrawing = 32 * 1024 * 1024;
+export type { FlowBatchDirectoryInfo, FlowBatchInputOptions } from './local-batch-inputs-flow';
+
+const maxFileBytes = 32 * 1024 * 1024;
 const maxMetadata = 1024 * 1024;
 const maxInputs = 100;
+const maxDepth = 1;
+const maxEntries = 1000;
 const drawing = /\.(dwg|dxf|pdf)$/i;
+const extensions: readonly string[] = Object.freeze(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl',
+  '.dwg', '.dxf', '.pdf']);
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-interface Options {
-  root: string;
-  definitionId: string;
-  dispatchAgentId: string;
-  itemAgentId: string;
-  sessionTool?: string;
-  confirmDirectory(directory: string): Promise<boolean>;
-  storage: DesktopProofStorage;
+function check(ok: unknown): asserts ok {
+  if (!ok) { throw new Error('输入来源无效或授权已失效'); }
 }
 
-function check(ok: unknown): asserts ok {
-  if (!ok) { throw new Error('图纸来源无效或授权已失效'); }
+function safePart(name: string): boolean {
+  return !!name && name.trim() === name && !name.startsWith('.') && Buffer.byteLength(name) <= 255 &&
+    !/[\\/:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name);
 }
 
 function safeName(name: string): boolean {
-  return name.trim() === name && !name.startsWith('.') && Buffer.byteLength(name) <= 255 &&
-    !/[\\/:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) && drawing.test(name);
+  return safePart(name) && drawing.test(name);
+}
+
+function publicPart(name: string): boolean {
+  const normalized = name.normalize('NFKC');
+  return safePart(name) && safePart(normalized) && !normalized.endsWith('.')
+    && !/(?:password|passwd|credential|secret|token|api[-_ ]?key|private[-_ ]?key|id_(?:rsa|ed25519|ecdsa)|密码|口令|私钥|密钥|凭据|令牌)/i.test(normalized)
+    && !/(?:^|[._ -])(?:env|auth|cookies?|keychain|config|settings|pem|key|p12|pfx|kubeconfig|ssh)(?:[._ -]|$)/i.test(normalized)
+    && !/\.(?:sh|bash|zsh|command|bat|cmd|ps1|exe|dll|com|js|mjs|cjs|vbs|py|app|lnk|url)(?:\.|$)/i.test(normalized);
+}
+
+function flowFileName(value: string): boolean {
+  const parts = value.split('/');
+  return parts.length <= maxDepth + 1 && parts.every(publicPart) && extensions.includes(path.extname(value).toLowerCase());
 }
 
 const name = z.string().refine(safeName);
-const bytes = z.number().int().positive().max(maxDrawing);
+const bytes = z.number().int().positive().max(maxFileBytes);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const prepared = z.object({
   data: z.object({
@@ -50,12 +65,18 @@ const prepared = z.object({
     })).min(1).max(maxInputs),
   }),
 });
+const frozenRow = z.object({
+  displayName: name, fileName: name,
+  verified: z.object({ bytes, digest, version: digest }),
+});
 const frozen = z.object({
   binding: digest, attempt: digest, ref: z.string().uuid(),
-  rows: z.array(z.object({
-    displayName: name, fileName: name,
-    verified: z.object({ bytes, digest, version: digest }).optional(),
-  })).min(1).max(maxInputs),
+  rows: z.array(frozenRow).min(1).max(maxInputs),
+});
+const flowFrozen = frozen.extend({
+  rows: z.array(frozenRow.extend({
+    displayName: z.string(), fileName: z.string().refine(flowFileName),
+  }).refine(row => row.displayName === path.posix.basename(row.fileName))).min(1).max(maxInputs),
 });
 type Frozen = z.infer<typeof frozen>;
 type Row = Frozen['rows'][number];
@@ -96,22 +117,57 @@ interface Context {
   dispatchAgentId: string;
   itemAgentId: string;
   dispatchId: string;
-  parentId: string;
+  info: FlowBatchDirectoryInfo;
+  attempt: string;
+  ref?: string;
 }
 
-async function context(options: Options, runId: string, signal: AbortSignal): Promise<Context> {
+type InputOptions = FlowBatchInputOptions & { readFlow: ReturnType<typeof createFlowBatchReader> };
+type Purpose = Parameters<StandaloneItemAccess['authorize']>[1];
+
+async function context(
+  options: InputOptions, scope: StandaloneBatchScope | StandaloneItemScope, signal: AbortSignal, purpose?: Purpose,
+): Promise<Context> {
+  const { runId } = scope;
+  check(scope.userId === 'default');
   signal.throwIfAborted();
   check(await canProtectCompletions(options.storage));
   const root = await fs.realpath(options.root);
-  const binding = await readAgentCollaborationRunBinding(options.definitionId, runId, root);
-  check(binding?.boardRequest);
-  const { dispatchAgentId, itemAgentId, sessionTool } = options;
-  const steps = binding.plan.levels.flat();
-  const parent = steps.find(step => step.agentId === itemAgentId && step.execution?.mode === 'forEach');
-  check(parent && parent.dependsOn.length === 1);
-  const upstream = steps.find(step => step.deliveryId === parent.dependsOn[0]);
-  check(upstream?.agentId === dispatchAgentId);
-  const { directory, batchId } = source(binding.boardRequest.message);
+  check(root === options.root);
+  const { binding, message, itemAgentIds, dispatchScope, dispatchDeliveryId, multipleSources, receipt } =
+    await resolveFlowBatchSource(root, options, scope, purpose);
+  const { directory, batchId } = source(message);
+  const { scope: { definitionId }, definitionVersion } = binding;
+  const { assignedAgentId: dispatchAgentId, workItemId: dispatchId } = dispatchScope;
+  const itemAgentId = itemAgentIds[0]!;
+  check(safePart(dispatchAgentId) && itemAgentIds.every(safePart));
+  // A previously staged attachment names one specific receiving Agent in each session ID.
+  if (batchId) check(itemAgentIds.length === 1);
+  if (directory) {
+    check(directory.split(path.sep).every(part => !part || publicPart(part)));
+    const relative = path.relative(directory, root);
+    check(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative));
+  }
+  const { inputRoot, identity } = await locate(root, directory, itemAgentId);
+  const info: FlowBatchDirectoryInfo = {
+    definitionId, definitionVersion, runId, dispatchAgentId, dispatchDeliveryId, itemAgentIds,
+    extensions, maxDepth, maxEntries, maxInputs, maxFileBytes,
+  };
+  const id = hash(['desktop-batch-inputs-v1', root, 'default', definitionId, runId]);
+  const oldFile = path.join(root, '.collaboration-batch-inputs', id);
+  // Use the original slot to fence legacy records. Separate independent dispatchers by work item.
+  if (multipleSources) check(!await exists(oldFile));
+  const file = multipleSources ? path.join(path.dirname(oldFile), hash([id, dispatchId])) : oldFile;
+  signal.throwIfAborted();
+  return {
+    root, inputRoot, batchId, dispatchAgentId, itemAgentId, dispatchId, file,
+    binding: hash(['desktop-flow-inputs-v1', id, binding, dispatchId, dispatchScope.toolName, options.sessionTool,
+      inputRoot, identity, info]),
+    info, attempt: attemptKey(dispatchScope), ref: receipt?.source.input.ref,
+  };
+}
+
+async function locate(root: string, directory: string | undefined, itemAgentId: string) {
   const requested = directory ?? path.join(root, 'agents', itemAgentId);
   const inputRoot = await fs.realpath(requested);
   check(inputRoot.normalize() === requested.normalize());
@@ -120,21 +176,11 @@ async function context(options: Options, runId: string, signal: AbortSignal): Pr
     check(inputRoot !== path.parse(inputRoot).root && inputRoot !== homedir()
       && (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)));
   }
-  const identity = await directoryVersion(inputRoot);
-  const id = hash(['desktop-batch-inputs-v1', root, 'default', options.definitionId, runId]);
-  signal.throwIfAborted();
-  return {
-    root, inputRoot, batchId, dispatchAgentId, itemAgentId, file: path.join(root, '.collaboration-batch-inputs', id),
-    binding: hash([id, binding.definitionVersion, binding.preparedAt, binding.boardRequest.requestId,
-      binding.boardRequest.message, upstream.deliveryId, parent.deliveryId, inputRoot, identity,
-      // V1 ciphertext and identity stay byte-for-byte compatible. A V2 grant cannot adopt a V1 manifest.
-      ...(sessionTool ? ['agent-session-v1', dispatchAgentId, itemAgentId, sessionTool] : [])]),
-    dispatchId: `${runId}:${upstream.deliveryId}`, parentId: `${runId}:${parent.deliveryId}`,
-  };
+  return { inputRoot, identity: await directoryVersion(inputRoot) };
 }
 
 function fileVersion(stat: BigIntStats): string {
-  check(stat.isFile() && stat.nlink === 1n);
+  check(stat.isFile() && stat.nlink === 1n && (stat.mode & 0o111n) === 0n);
   return hash([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
 }
 
@@ -144,9 +190,9 @@ async function versionAt(file: string): Promise<string> {
   return fileVersion(stat);
 }
 
-/** Inspect one opened inode. Keep only the first KiB of drawings, and bound metadata separately. */
+/** Inspect one opened inode. Keep only the first KiB of inputs, and bound metadata separately. */
 async function inspect(file: string, signal: AbortSignal, metadata = false): Promise<{
-  data: Buffer; verified: NonNullable<Row['verified']>;
+  data: Buffer; verified: Row['verified'];
 }> {
   signal.throwIfAborted();
   const version = await versionAt(file);
@@ -155,16 +201,25 @@ async function inspect(file: string, signal: AbortSignal, metadata = false): Pro
   try {
     const stat = await handle.stat({ bigint: true });
     const size = Number(stat.size);
-    check(fileVersion(stat) === version && size > 0 && size <= (metadata ? maxMetadata : maxDrawing));
+    check(fileVersion(stat) === version && size > 0 && size <= (metadata ? maxMetadata : maxFileBytes));
     const data = Buffer.alloc(metadata ? size : Math.min(size, 1024));
     const buffer = Buffer.alloc(Math.min(size, 128 * 1024));
     const sha = createHash('sha256');
+    const text = !metadata && !drawing.test(file) ? new TextDecoder('utf-8', { fatal: true }) : undefined;
+    let tail = '';
     for (let offset = 0; offset < size;) {
       signal.throwIfAborted();
       const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
       check(bytesRead);
       if (offset < data.length) { buffer.copy(data, offset, 0, bytesRead); }
-      sha.update(buffer.subarray(0, bytesRead));
+      const chunk = buffer.subarray(0, bytesRead);
+      if (text) {
+        const value = tail + text.decode(chunk, { stream: offset + bytesRead < size });
+        check(!/[\x00-\x08\x0b\x0e-\x1f]/.test(value) && !value.startsWith('#!')
+          && !/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|passwd|api[_-]?key|access[_-]?key|token|secret|authorization|密码|密钥|令牌)["']?\s*[:=]/i.test(value));
+        tail = value.slice(-128);
+      }
+      sha.update(chunk);
       offset += bytesRead;
     }
     check(fileVersion(await handle.stat({ bigint: true })) === version && await versionAt(file) === version);
@@ -175,8 +230,9 @@ async function inspect(file: string, signal: AbortSignal, metadata = false): Pro
   }
 }
 
-async function verifyDrawing(ctx: Context, fileName: string, signal: AbortSignal): Promise<NonNullable<Row['verified']>> {
+async function verifyInput(ctx: Context, fileName: string, signal: AbortSignal): Promise<Row['verified']> {
   const { data, verified } = await inspect(path.join(ctx.inputRoot, fileName), signal);
+  if (!ctx.batchId && !drawing.test(fileName)) return verified;
   const header = data.toString('latin1');
   const ext = path.extname(fileName).toLowerCase();
   check((ext === '.dwg' && /^AC10\d{2}/.test(header))
@@ -197,7 +253,8 @@ async function preparedRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
     const ext = path.extname(originalName).toLowerCase();
     check(id === String(index + 1).padStart(3, '0') && item.sessionId === `agent-${ctx.itemAgentId}-${batchId}-${id}`
       && fileName === `${batchId}-${id}-${item.sha256.slice(7, 19)}${ext}`);
-    const verified = await verifyDrawing(ctx, fileName, signal);
+    check(publicPart(originalName));
+    const verified = await verifyInput(ctx, fileName, signal);
     check(`sha256:${verified.digest}` === item.sha256 && verified.bytes === item.bytes);
     rows.push({ fileName, displayName: originalName, verified });
   }
@@ -206,39 +263,72 @@ async function preparedRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
 
 async function directoryRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
   const names: string[] = [];
-  for await (const file of await fs.opendir(ctx.inputRoot)) {
-    signal.throwIfAborted();
-    if (safeName(file.name)) { names.push(file.name); }
-    check(names.length <= maxInputs);
+  let remaining = maxEntries;
+  async function collect(prefix: string, depth: number) {
+    const directory = path.resolve(ctx.inputRoot, prefix);
+    const version = await directoryVersion(directory);
+    for await (const file of await fs.opendir(directory)) {
+      signal.throwIfAborted();
+      const name = prefix + file.name;
+      check(--remaining >= 0);
+      if (!publicPart(file.name)) continue;
+      if (depth < maxDepth && file.isDirectory()) {
+        await collect(name + '/', depth + 1);
+        continue;
+      }
+      if (!file.isFile() || !flowFileName(name)) continue;
+      names.push(name);
+      check(names.length <= maxInputs);
+    }
+    check(await directoryVersion(directory) === version);
   }
+  await collect('', 0);
   const collator = new Intl.Collator('zh-CN', { numeric: true });
   names.sort((a, b) => collator.compare(a, b) || Buffer.compare(Buffer.from(a), Buffer.from(b)));
   const rows: Row[] = [];
   for (const fileName of names) {
-    // The dispatch tool can only exclude an unreadable or invalid drawing. No path is returned.
-    const verified = await verifyDrawing(ctx, fileName, signal).catch(() => { signal.throwIfAborted(); return undefined; });
-    rows.push({ fileName, displayName: fileName, verified });
+    // Skip unsafe files without disclosing even their names.
+    const verified = await verifyInput(ctx, fileName, signal).catch(() => { signal.throwIfAborted(); return undefined; });
+    if (verified) rows.push({ fileName, displayName: path.posix.basename(fileName), verified });
   }
-  check(rows.some(row => row.verified));
+  check(rows.length);
   return rows;
 }
 
-async function load(ctx: Context, storage: DesktopProofStorage, signal: AbortSignal): Promise<Frozen | undefined> {
-  try { await fs.lstat(ctx.file); }
+async function exists(file: string): Promise<boolean> {
+  try { await fs.lstat(file); return true; }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return; }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
+  }
+}
+
+/** Bind the whole ordered private snapshot, including names and versions, even before a receipt exists. */
+function snapshotBinding(ctx: Context, record: Omit<Frozen, 'binding'>): string {
+  const { attempt, ref, rows } = record;
+  return hash([ctx.binding, attempt, ref, rows.map(row => inputRef(ref, row))]);
+}
+
+async function load(ctx: Context, storage: DesktopProofStorage, signal: AbortSignal): Promise<Frozen | undefined> {
+  if (!await exists(ctx.file)) {
+    check(!ctx.ref);
+    return;
   }
   const { data } = await inspect(ctx.file, signal, true);
   const { result } = await storage.decryptStringAsync(data);
-  const saved = frozen.parse(JSON.parse(result));
-  check(saved.binding === ctx.binding);
+  const schema = ctx.batchId ? frozen : flowFrozen;
+  const saved = schema.parse(JSON.parse(result));
+  check(saved.binding === snapshotBinding(ctx, saved));
+  check(saved.attempt === ctx.attempt && (!ctx.ref || saved.ref === ctx.ref));
+  check(new Set(saved.rows.map(row => row.fileName)).size === saved.rows.length);
   signal.throwIfAborted();
   return saved;
 }
 
-async function save(ctx: Context, storage: DesktopProofStorage, record: Frozen, signal: AbortSignal): Promise<void> {
-  const sealed = await storage.encryptStringAsync(JSON.stringify(record));
+async function save(
+  ctx: Context, storage: DesktopProofStorage, record: Omit<Frozen, 'binding'>, signal: AbortSignal,
+): Promise<void> {
+  const sealed = await storage.encryptStringAsync(JSON.stringify({ binding: snapshotBinding(ctx, record), ...record }));
   check(sealed.length > 0 && sealed.length <= maxMetadata);
   const folder = path.dirname(ctx.file);
   await fs.mkdir(folder, { mode: 0o700, recursive: true });
@@ -261,41 +351,41 @@ function attemptKey(scope: StandaloneBatchScope): string {
 /** Bind the ledger's opaque handle to the exact private mapping, including the original display name. */
 function inputRef(ref: string, row: Row): string {
   const { fileName, displayName, verified } = row;
-  const id = hash([ref, fileName, displayName, verified?.version, verified?.digest, verified?.bytes]);
+  const id = hash([ref, fileName, displayName, verified.version, verified.digest, verified.bytes]);
   return id + path.extname(fileName).toLowerCase();
 }
 
-export function createLocalBatchInputs(options: Options): {
-  authorizeBatch: StandaloneBatchHost['authorize'];
-  authorizeItem: StandaloneItemHost['authorize'];
-  displayName(scope: StandaloneItemScope, signal: AbortSignal): Promise<string>;
-} {
+/** One service per desktop data root. Agent IDs and the definition come exclusively from the confirmed run. */
+export function createFlowBatchInputs(config: FlowBatchInputOptions) {
+  const options = { ...config, readFlow: createFlowBatchReader() };
   const { storage } = options;
   const pending = new Set<string>();
 
   const authorizeBatch: StandaloneBatchHost['authorize'] = async (scope, signal) => {
-    if (scope.userId !== 'default' || scope.assignedAgentId !== options.dispatchAgentId) { return null; }
     try {
-      const ctx = await context(options, scope.runId, signal);
+      const ctx = await context(options, scope, signal);
       check(ctx.dispatchId === scope.workItemId);
-      const attempt = attemptKey(scope);
+      const { attempt } = ctx;
       const saved = await load(ctx, storage, signal);
-      check(!saved || saved.attempt === attempt);
       // A lost record must never recreate the handle already pinned by the ledger.
       const ref = saved?.ref ?? randomUUID();
-      let first: Promise<Row[]> | undefined;
-      async function freeze(listSignal: AbortSignal): Promise<Row[]> {
+      let first: Promise<void> | undefined;
+      async function current(listSignal: AbortSignal) {
+        const now = await context(options, scope, listSignal);
+        check(now.binding === ctx.binding && now.attempt === attempt);
+        return now;
+      }
+      async function freeze(listSignal: AbortSignal): Promise<void> {
         check(!pending.has(ctx.file));
         pending.add(ctx.file);
         try {
           listSignal.throwIfAborted();
-          check(!await load(ctx, storage, listSignal));
-          if (!ctx.batchId) { check(await options.confirmDirectory(ctx.inputRoot) === true); }
-          check((await context(options, scope.runId, listSignal)).binding === ctx.binding);
+          check(!await load(await current(listSignal), storage, listSignal));
+          if (!ctx.batchId) check(await options.confirmDirectory(ctx.inputRoot, ctx.info) === true);
+          await current(listSignal);
           const rows = ctx.batchId ? await preparedRows(ctx, listSignal) : await directoryRows(ctx, listSignal);
-          check((await context(options, scope.runId, listSignal)).binding === ctx.binding);
-          await save(ctx, storage, { binding: ctx.binding, attempt, ref, rows }, listSignal);
-          return rows;
+          await current(listSignal);
+          await save(ctx, storage, { attempt, ref, rows }, listSignal);
         } finally {
           pending.delete(ctx.file);
         }
@@ -306,51 +396,41 @@ export function createLocalBatchInputs(options: Options): {
           const active = AbortSignal.any([signal, listSignal]);
           active.throwIfAborted();
           try {
-            const rows = saved?.rows ?? await (first ??= freeze(active));
+            if (!saved) await (first ??= freeze(active));
+            const record = await load(await current(active), storage, active);
+            check(record && record.ref === ref && record.attempt === attempt);
             active.throwIfAborted();
-            return rows.map(row => ({
-              displayName: row.displayName, inputRef: inputRef(ref, row),
-              ...(row.verified && { digest: row.verified.digest }),
+            return record.rows.map(row => ({
+              displayName: row.displayName, inputRef: inputRef(ref, row), digest: row.verified.digest,
             }));
           } catch {
             active.throwIfAborted();
-            throw new Error('未获准读取本批图纸');
+            throw new Error('未获准读取本批文件');
           }
         },
       };
     } catch { signal.throwIfAborted(); return null; }
   };
 
-  async function resolveItem(scope: StandaloneItemScope, signal: AbortSignal): Promise<{
-    displayName: string; grant: StandaloneItemGrant;
-  }> {
-    check(scope.userId === 'default' && scope.definitionId === options.definitionId && scope.assignedAgentId === options.itemAgentId);
-    const ctx = await context(options, scope.runId, signal);
+  async function resolveItem(scope: StandaloneItemScope, signal: AbortSignal, purpose: Purpose): Promise<StandaloneItemGrant> {
+    const ctx = await context(options, scope, signal, purpose);
     const saved = await load(ctx, storage, signal);
-    check(saved && ctx.parentId === scope.workItemId && scope.input.ref === saved.ref
+    check(saved && scope.input.ref === saved.ref
       && scope.input.kind === (ctx.batchId ? 'attachment' : 'directory') && scope.batchId === (ctx.batchId ?? `local-${saved.ref}`));
     const row = saved.rows.find(item => inputRef(saved.ref, item) === scope.inputRef);
-    check(row?.verified && row.verified.digest === scope.digest
+    check(row && row.verified.digest === scope.digest
       && scope.sourceKey === hash([scope.input.kind, saved.ref, scope.inputRef])
       && scope.itemId === `item-${hash([scope.runId, scope.workItemId, scope.manifestDigest, scope.sourceKey])}`);
     // Core streams and hashes the bytes before use. Under the ledger lock only recheck file identity.
     check(await versionAt(path.join(ctx.inputRoot, row.fileName)) === row.verified.version);
     signal.throwIfAborted();
-    return {
-      displayName: row.displayName,
-      grant: { scope, inputRoot: ctx.inputRoot, relativePath: row.fileName, inputBytes: row.verified.bytes },
-    };
+    return { scope, inputRoot: ctx.inputRoot, relativePath: row.fileName, inputBytes: row.verified.bytes };
   }
 
-  const authorizeItem: StandaloneItemHost['authorize'] = async (scope, _purpose, signal) => {
-    try { return (await resolveItem(scope, signal)).grant; }
+  const authorizeItem: StandaloneItemAccess['authorize'] = async (scope, purpose, signal) => {
+    try { return await resolveItem(scope, signal, purpose); }
     catch { signal.throwIfAborted(); return null; }
   };
 
-  async function displayName(scope: StandaloneItemScope, signal: AbortSignal): Promise<string> {
-    try { return (await resolveItem(scope, signal)).displayName; }
-    catch { signal.throwIfAborted(); throw new Error('未获准读取该图纸名称'); }
-  }
-
-  return { authorizeBatch, authorizeItem, displayName };
+  return { authorizeBatch, authorizeItem };
 }

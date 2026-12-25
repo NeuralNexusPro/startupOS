@@ -252,7 +252,13 @@ describe('ACB.9 桌面主进程后台批次', () => {
     const next = await desktop.service.standaloneBatches.install(f.options);
     cleanup.push(next.drain);
     f.finishAll();
-    expect(await desktop.dispatch(request)).toEqual({ status: 'accepted', definitionId: 'flow', runId, definitionVersion: 1 });
+    // Without a recorded dispatcher, a new registration has no proof of the original launch identity.
+    expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
+    expect(await desktop.dispatch(advance(runId))).toEqual(denied);
+    await next.drain();
+    expect(await readFile(file)).toEqual(original);
+    expect(f.scans()).toBe(0);
+    expect(await desktop.dispatch(launch())).toMatchObject({ status: 'accepted' });
     await next.drain();
     expect(f.starts).toEqual([1, 2, 3]);
     expect(f.scans()).toBe(1);
@@ -1663,5 +1669,248 @@ describe('ACB.10-C9/C10 看板交付物只读 IPC', () => {
     expect(await run.disk()).toEqual(before);
     expect(f.launches).toHaveBeenCalledTimes(launches);
     expect(advance).not.toHaveBeenCalled();
+  });
+});
+
+describe('ACB8-T4 主进程自动安装', () => {
+  async function localOptions(confirmDirectory = vi.fn(async () => true)) {
+    const { createLocalBatchHost } = await import('../local-batch-host');
+    const options = await createLocalBatchHost({ root, storage, confirmDirectory });
+    if (!options) throw new Error('未创建本机宿主');
+    return options;
+  }
+
+  async function publishNotes(id: string, downstream: boolean) {
+    const agentId = 'writer';
+    const base = path.join(root, 'agents', agentId);
+    await mkdir(base, { recursive: true });
+    await writeFile(path.join(base, 'Agent.md'), '---\nagentType: assistant\n---\n校对文稿');
+    const deliveries = ['list', 'edit', ...(downstream ? ['review'] : [])];
+    await feature.saveAgentCollaboration({
+      id, name: id, goal: '校对', status: 'draft', finalDeliverable: '文稿',
+      deliveries: deliveries.map((name, i) => ({
+        id: name, agentId, title: name, artifactName: name,
+        externalInputs: i ? [] : ['文档'], dependsOn: i ? [deliveries[i - 1]!] : [],
+        notificationConnectorIds: [],
+        ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency: downstream ? 2 : 1 } } : {}),
+        ...(i === 2 ? {
+          requiresHitl: true, approverName: '编辑',
+          criteria: [{ id: 'check', check: 'human' as const, description: '复核集合' }],
+        } : {
+          requiresHitl: false, artifactPath: i ? 'output/notes.md' : 'output/list.json',
+          criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '核验文件' }],
+        }),
+      })),
+    }, root);
+    expect(await desktop.dispatch({ action: 'publish', id })).toMatchObject({ status: 'published', data: { id, version: 1 } });
+    expect(await readdir(base)).not.toContain('Tool.md');
+  }
+
+  async function documents() {
+    const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'notes-')));
+    cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    for (const name of ['A', 'B']) {
+      await mkdir(path.join(directory, name));
+      await writeFile(path.join(directory, name, 'memo.txt'), '原文' + name);
+    }
+    return directory;
+  }
+
+  // Stub only the model stream. Pi executes the real manifest, isolated file tools and downstream reader.
+  async function noteModel() {
+    const { agentManager } = await import('@originos/core/lib/features/agent/server');
+    const { getModel, streamSimple } = await import('@originos/pi-agent-adapter/ai');
+    cleanup.push(async () => { agentManager.destroyAll(); });
+    vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
+    vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
+    const calls: string[] = [];
+    const collections: unknown[] = [];
+    const results: string[] = [];
+    vi.mocked(streamSimple).mockImplementation((model, context) => {
+      const prior = context.messages.filter(message => message.role === 'toolResult');
+      const tools = new Set(context.tools?.map(tool => tool.name));
+      const input = JSON.stringify(prior[0]?.content ?? '').includes('原文B') ? 'B' : 'A';
+      const filePath = 'output/notes.md';
+      const manifest = 'submit_flow_manifest_v1';
+      const collection = 'read_batch_collection';
+      const workItemId = /run-board-[0-9a-f-]+:edit/.exec(JSON.stringify(context.messages))?.[0];
+      const script = tools.has(manifest) ? [{ name: manifest, arguments: {} }]
+        : tools.has(collection) ? [{ name: collection, arguments: { workItemId, offset: 0 } }]
+        : [
+          { name: 'read_file', arguments: { filePath: 'memo.txt' } },
+          { name: 'write_file', arguments: { filePath, content: input + ' 初稿' } },
+          { name: 'edit_file', arguments: { filePath, oldString: '初稿', newString: '终稿' } },
+        ];
+      const next = script[prior.length];
+      if (prior.length) results.push(JSON.stringify(prior.at(-1)?.content));
+      if (prior[0]?.toolName === collection) collections.push(prior[0].details);
+      if (next) calls.push(next.name);
+      const message = {
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), role: 'assistant',
+        stopReason: next ? 'toolUse' : 'stop', content: next
+          ? [{ type: 'toolCall', id: 'notes-' + prior.length, ...next }]
+          : [{ type: 'text', text: '已核对' }],
+        usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      return {
+        async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; },
+        result: async () => message,
+      } as unknown as AssistantMessageEventStream;
+    });
+    return { calls, results, collections };
+  }
+
+  it('C10/C11 同一服务发布两个流程，复用无私有工具助手，逐项真实编辑并交付给看板和普通下游', async () => {
+    const confirmDirectory = vi.fn(async () => true);
+    const options = await localOptions(confirmDirectory);
+    const { calls, results, collections } = await noteModel();
+    const available: number[] = [];
+    const grant = await restart({ ...options, onItemStarted() { available.push(options.capacity.available); } });
+    await availability(true);
+    expect(await desktop.dispatch(launch('ordinary'))).toEqual({ status: 'ordinary' });
+    const message = await documents();
+    const request = { ...launch('notes'), message };
+    const next = { ...launch('with-review'), message };
+    await publishNotes('notes', false);
+    expect(confirmDirectory).not.toHaveBeenCalled();
+    const accepted = await desktop.dispatch(request);
+    expect(accepted.status).toBe('accepted');
+    await grant.drain();
+    const done = await reader.inspectStandaloneRun('notes', 'run-board-' + request.requestId);
+    expect(done.workItems.map(step => step.status), JSON.stringify({ calls, results })).toEqual(['completed', 'completed']);
+    expect(done.workItems[1]!.execution).toEqual({ mode: 'forEach', maxConcurrency: 1 });
+    expect(confirmDirectory).toHaveBeenCalledWith(message, expect.objectContaining({
+      definitionId: 'notes', runId: done.runId, dispatchAgentId: 'writer', itemAgentIds: ['writer'], maxDepth: 1,
+    }));
+    expect(rows(done)).toHaveLength(2);
+    const read = (command: unknown) =>
+      (handlers.get(IPC.COLLAB_DELIVERABLES_READ) as Handler<StandaloneDeliverablesReply>)(desktop.home.event(), command);
+    for (const [index, row] of rows(done).entries()) {
+      const receipt = row.workerAttempts![0]!.submission!.receipt;
+      expect(receipt.source).toMatchObject({ toolName: 'flow_item_session_v1', sessionResult: { toolName: 'edit_file' } });
+      const query = { definitionId: 'notes', runId: done.runId, itemId: row.itemId, workItemId: row.workItemId };
+      const list = await read({ action: 'list', query });
+      if (!('files' in list)) throw new Error('缺少交付');
+      expect(list.files[0]!.displayName).toBe('notes.md');
+      const file = await read({ action: 'file', query: { ...query, ref: list.files[0]!.ref, purpose: 'download' } });
+      expect(file).toMatchObject({ status: 'available', bytes: new Uint8Array(Buffer.from((index ? 'B' : 'A') + ' 终稿')) });
+    }
+    await publishNotes('with-review', true);
+    expect(await desktop.dispatch(next)).toMatchObject({ status: 'accepted' });
+    await grant.drain();
+    const review = await reader.inspectStandaloneRun('with-review', 'run-board-' + next.requestId);
+    expect(review.workItems.map(item => item.status), JSON.stringify({ calls, results }))
+      .toEqual(['completed', 'completed', 'waiting_hitl']);
+    expect(review.workItems[1]!.execution).toEqual({ mode: 'forEach', maxConcurrency: 2 });
+    expect(collections).toEqual([expect.objectContaining({ workItemId: review.workItems[1]!.id, total: 2 })]);
+    expect(available).toEqual([7, 7, 6, 6]);
+    expect(options.capacity.available).toBe(8);
+    expect(calls.filter(name => name === 'edit_file')).toHaveLength(4);
+    const prior = [...calls];
+    const fresh = await restart(await localOptions(confirmDirectory));
+    await fresh.drain();
+    expect(await desktop.dispatch(request)).toEqual(accepted);
+    await fresh.drain();
+    expect(confirmDirectory).toHaveBeenCalledTimes(2);
+    expect(calls).toEqual(prior);
+    expect(await reader.inspectStandaloneRun('notes', done.runId)).toEqual(done);
+  }, 30000);
+
+  it('C10/C11 无安全存储关闭批量，拒绝目录不读取资料，拒绝伪造授权和非看板调用', async () => {
+    const unavailable = vi.spyOn(storage, 'isAsyncEncryptionAvailable').mockResolvedValue(false);
+    const { createLocalBatchHost } = await import('../local-batch-host');
+    const confirmDirectory = vi.fn(async () => false);
+    expect(await createLocalBatchHost({ root, storage, confirmDirectory })).toBeUndefined();
+    await availability(false);
+    expect(await desktop.dispatch(launch('ordinary'))).toEqual({ status: 'ordinary' });
+    expect(await desktop.dispatch(launch())).toEqual(disabled);
+    unavailable.mockRestore();
+    const { calls } = await noteModel();
+    const grant = await restart(await localOptions(confirmDirectory));
+    await publishNotes('refuse', false);
+    const command = { ...launch('refuse'), message: await documents() };
+    expect(await desktop.dispatch(command, new TestWindow())).toEqual(denied);
+    expect(await desktop.dispatch({ ...command, module: 'runtime/private.cjs' })).toEqual({ status: 'rejected', code: 400 });
+    expect(await feature.readBoardRequestIndex(command.requestId, root)).toBeNull();
+    expect(await desktop.dispatch(command)).toMatchObject({ status: 'accepted' });
+    await grant.drain();
+    expect(confirmDirectory).toHaveBeenCalledOnce();
+    expect(calls).toEqual(['submit_flow_manifest_v1']);
+    const rejected = await reader.inspectStandaloneRun('refuse', 'run-board-' + command.requestId);
+    expect(rejected.workItems[1]!.batch).toBeUndefined();
+    expect(rejected.workItems[0]!.status).toBe('revision');
+  });
+
+  async function claimDispatcher(dependencies: DesktopBatchOptions['dependencies'], request: ReturnType<typeof launch>) {
+    const owner = await executionStore(dependencies);
+    const { ledger } = await facade.launchStandaloneBoardRun(owner, request, root, undefined, capabilities);
+    return owner.claimStandaloneWorkItem({
+      definitionId: request.definitionId, runId: ledger.runId, workItemId: ledger.workItems[0]!.id,
+      operationId: randomUUID(), payloadHash: 'claim', expectedRunRevision: 0, expectedWorkItemRevision: 0,
+    });
+  }
+
+  it('C12 不接管其他用户的分发认领，账本缺失绑定时关闭批量并保留普通流程', async () => {
+    const { dependencies } = await controlledTools(root, 0);
+    const ledger = await claimDispatcher({
+      standaloneBatchHost: { ...dependencies.standaloneBatchHost, userId: 'other' },
+      standaloneItemHost: { ...dependencies.standaloneItemHost, userId: 'other' },
+    }, launch());
+    const options = await localOptions();
+    const batches = desktop.service.standaloneBatches;
+    await expect(batches.install(options)).rejects.toThrow('不属于当前用户');
+    expect(await reader.inspectStandaloneRun('flow', ledger.runId)).toEqual(ledger);
+    await rm(path.join(feature.getAgentCollaborationRunDirectory('flow', ledger.runId, root), 'binding.json'));
+    await expect(batches.install(options)).rejects.toThrow('缺少看板绑定');
+    await availability(false);
+    expect(await desktop.dispatch(launch('ordinary'))).toEqual({ status: 'ordinary' });
+  });
+
+  it('C12 异名清单和旧尝试先按本机用户只读核验，保留未决占用，不接管历史或缺失账本的请求', async () => {
+    const legacy = await install(2, 1, 1);
+    legacy.finishAll();
+    const old = launch();
+    const accepted = await desktop.dispatch(old);
+    if (accepted.status !== 'accepted') throw new Error('未发起旧流程');
+    await legacy.grant.drain();
+    const original = await reader.inspectStandaloneRun('flow', accepted.runId);
+    expect(rows(original).map(row => row.status)).toEqual(['unknown', 'pending']);
+    const pending = launch();
+    expect(await desktop.dispatch(pending)).toMatchObject({ status: 'accepted' });
+    await legacy.grant.drain();
+    const queued = await reader.inspectStandaloneRun('flow', 'run-board-' + pending.requestId);
+    expect(rows(queued).every(row => !row.workerAttempts)).toBe(true);
+    // A claim alone already records the old owner, before there is a manifest or even a session.
+    const claimed = launch();
+    const reserved = await claimDispatcher(legacy.dependencies, claimed);
+    expect(reserved.operations[0]!.batchOwner?.toolName).toBe('drawings');
+    const interrupted = launch();
+    const { ledger } = await facade.launchStandaloneBoardRun(reader, interrupted, root, undefined, capabilities);
+    const file = path.join(feature.getAgentCollaborationRunDirectory('flow', ledger.runId, root), 'ledger.json');
+    await rm(file);
+    const recover = vi.spyOn(facade.StandaloneBoardHost.prototype, 'recover');
+    const relaunch = vi.spyOn(facade.StandaloneBoardHost.prototype, 'launch');
+    const confirmDirectory = vi.fn(async () => false);
+    const options = await localOptions(confirmDirectory);
+    const grant = await restart(options);
+    await availability(true);
+    expect(options.capacity.available).toBe(7);
+    for (const request of [old, pending, claimed, interrupted]) expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
+    for (const previous of [original, queued, reserved]) {
+      expect(await desktop.dispatch(advance(previous.runId))).toEqual(denied);
+      expect(await desktop.dispatch(cancel(previous))).toEqual(denied);
+      expect(await reader.inspectStandaloneRun('flow', previous.runId)).toEqual(previous);
+    }
+    const { definitionId, runId, workItemId, itemId } = reconcile(original);
+    expect(await desktop.dispatch({ action: 'itemHistory', definitionId, runId, workItemId, itemId }))
+      .toMatchObject({ status: 'available', attempts: [{ status: 'unknown' }] });
+    expect(await desktop.dispatch(reconcile(original))).toEqual(denied);
+    await grant.drain();
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(recover).not.toHaveBeenCalled();
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(confirmDirectory).not.toHaveBeenCalled();
+    expect(legacy.starts).toEqual([1]);
   });
 });

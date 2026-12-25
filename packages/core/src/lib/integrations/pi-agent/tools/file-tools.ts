@@ -241,7 +241,7 @@ const WriteFileTool: ToolRegistration = {
 			const target = resolveToolPath(params.filePath);
 			const { displayPath } = target;
 			const bytesWritten = Buffer.byteLength(params.content, "utf8");
-			const { type: operationType, version } = await changeManagedFile(target, signal, params.expectedVersion, ({ exists }) => {
+			const { type: operationType, version, written } = await changeManagedFile(target, signal, params.expectedVersion, ({ exists }) => {
 				const validation = validateFileContent(params.filePath, params.content);
 				if (!validation.valid) throw new Error(`文件写入校验失败: ${validation.error}`);
 				sendProgress(ctx, `${exists ? "更新" : "创建"}文件: ${displayPath}`, 0.6);
@@ -261,7 +261,7 @@ const WriteFileTool: ToolRegistration = {
 			};
 
 			return {
-				details: result,
+				details: written ? { ...result, ...written } : result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {
@@ -310,7 +310,7 @@ const EditFileTool: ToolRegistration = {
 			let replacementCount = 0;
 			let originalLength = 0;
 			let newLength = 0;
-			const { version } = await changeManagedFile(target, signal, params.expectedVersion, async ({ exists, read }) => {
+			const { version, written } = await changeManagedFile(target, signal, params.expectedVersion, async ({ exists, read }) => {
 				if (!exists) throw new Error(`File not found: ${displayPath}`);
 				sendProgress(ctx, `读取文件: ${displayPath}`, 0.2);
 				const originalContent = await read();
@@ -384,7 +384,7 @@ const EditFileTool: ToolRegistration = {
 			};
 
 			return {
-				details: result,
+				details: written ? { ...result, ...written } : result,
 				content: [{ type: "text" as const, text: JSON.stringify(result) }],
 			};
 		} catch (error) {

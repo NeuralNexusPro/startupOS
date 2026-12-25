@@ -3,12 +3,24 @@ import path from 'node:path';
 import { z } from 'zod';
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
 import type {
-  StandaloneItemScope, StandaloneItemSessionFile, StandaloneItemSessionReader,
+  StandaloneItemScope, StandaloneItemSessionCall, StandaloneItemSessionFile, StandaloneItemSessionReader,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { candidateFiles } from './native-candidate-files';
 
 // Native record namespace, independent of the installed Agent's ID and tool names.
 const namespace = 'engine3d';
+// These are the two ordinary export contracts that carry an operation receipt and quality audit.
+export const candidatePairTools = Object.freeze([
+  'engine3d_execute_staged_quality_chain', 'engine3d_execute_quality_chain',
+]);
+
+/** An incomplete export blocks managed-file fallback. Shape alone never authorizes native delivery. */
+export function hasCandidateExport({ toolName, details }: StandaloneItemSessionCall): boolean {
+  if (candidatePairTools.includes(toolName) || toolName === 'engine3d_build_candidate') return true;
+  if (!details || typeof details !== 'object' || !('deliverables' in details)) return false;
+  const files = details.deliverables;
+  return !!files && typeof files === 'object' && ('glb' in files || 'step' in files);
+}
 const expectedFiles = Object.freeze(['model.glb', 'model.step', 'quality.json']);
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).refine(value => !value.includes('..'));
 const build = z.string().regex(/^[a-f0-9]{32}$/);

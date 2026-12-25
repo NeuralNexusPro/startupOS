@@ -88,20 +88,11 @@ Core 运行门面 → Agent 公共工具回执接口与协作定义门面 → �
 
 ## 桌面本地授权和兼容
 
-`local-batch-host.ts` 只接受主进程私有配置目录的 `batch-host.json`。安装者需独立核实助手和版本，显式选择执行方式。本次不更改本机授权。V1 保留原有授权和凭证规则，摘要不符时拒绝启动。V2 不接管已有 V1 尝试，恢复时保留未确认退出的占用。切换回 V1 也必须匹配原授权。
+ACB8-T4 取代了旧版桌面的 V1、V2 安装步骤。已有的 `batch-host.json` 留在原处，不读取、不升级。启动服务无需列出协作号、三个助手或文件摘要。原助手继续使用自己的工具、技能和会话。独立 Web 部署仍由受信长驻进程登记宿主。
 
-V2 顶层字段为 `version: 2`、规范数据根 `root`、协作定义 `definitionId`、1 至 8 的整数容量 `capacity` 及三个不同助手的 `dispatch`、`item`、`report`。分发与汇总沿用 V1 的 `agentId`、`name`、`agent`、`tools`、`entry`、`runtime` 和 `board`。末五项依次为 Agent.md、Tool.md、其声明的 runtimeModule、runtime/entry.cjs、runtime/board.cjs 原始字节的 SHA-256，小写 64 位，不带前缀。逐项授权仅使用下列字段，若确实没有 runtime/entry.cjs 才能省略 runtime。
+- 主进程按本机用户和数据根装配服务。先核对系统安全存储并恢复占用，再开放发起。当前版本的节点决定清单来源、逐项助手和并发上限。同一桌面服务共享 8 个执行名额。单节点同时执行的数量也受该节点发布时的并发上限约束。
+- 每次发起按请求索引找到对应运行和已冻结的流程。读取用户目录前单独确认范围，后续按当前运行、认领及文件身份复查。助手不能凭消息自行取得另一个目录或流程的权限。
+- 普通助手使用平台提供的清单工具和原生会话。只使用内置工具的逐项助手按交付路径在当前工作区的 `output/` 中创建最终文件，省略路径时使用 `output/result.md`。Core 核对本会话实际创建、写入和编辑的版本链，以及最终文件的长度、版本和摘要。可选的分发、汇总模块须由其助手显式声明。原生多文件结果按对应格式整体核验，缺件时不得用中间文件补齐。
+- 旧账本保持可读。先以只读方式检查发布版本、操作和文件证据，避免新工具名导致旧清单无法读取。新服务不能认领旧工具的工作或自动重放旧请求，未核实退出的尝试继续占用容量。重启前未认领清单、无法证明执行身份的请求也不自动续派。回滚前停止新派发，保留历史账本和文件。
 
-```json
-{
-  "agentId": "engine-3d",
-  "agent": "<Agent.md 摘要>",
-  "tools": "<Tool.md 摘要>",
-  "entry": "<runtimeModule 摘要>",
-  "runtime": "<runtime/entry.cjs 摘要>",
-  "reader": "candidate-pair-v1",
-  "resultTools": ["engine3d_execute_staged_quality_chain", "engine3d_execute_quality_chain"]
-}
-```
-
-`resultTools` 指定哪些已有调用能提供最终记录，名称必须在原 allowedTools 中且不能重复。该列表不指示助手调用工具。受信读取器在主进程核验当前输入、实际调用、同一构建及两份文件，将已有审核记录随文件提交，保留质量结论。仅接受普通文件或经核实同属候选原件与会话导出的两个硬链接。未拿到完整证明时不放行汇总。主进程须能使用安全存储，安装后重启并核对目标协作的批量能力。授权变动即时失效，禁止自动重算并写回授权。文字应答通过 `dispatchStandaloneBatch` 传递。新附件需独立的 `authorizeSupplement`，不能继承原目录许可。
+见[运行和迁移设计](../../../../openspec/changes/generalize-collaboration-batch-execution/design.md)和[通用批量验收](testing.md#通用批量验收)。

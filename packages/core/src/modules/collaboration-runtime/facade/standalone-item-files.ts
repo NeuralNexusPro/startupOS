@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
+import { managedFileVersion } from '../../../lib/integrations/pi-agent/tools/managed-file';
 import type { StandaloneItemFile, StandaloneItemScope } from './standalone-item-receipt';
 
 function check(value: unknown): asserts value {
@@ -74,7 +75,11 @@ async function* chunks(handle: FileHandle, bytes: number, signal: AbortSignal): 
   }
 }
 
-type ExpectedFile = Pick<StandaloneItemFile, 'bytes' | 'digest'> & { readonly version?: string };
+type ExpectedFile = Pick<StandaloneItemFile, 'bytes' | 'digest'> & {
+  readonly version?: string;
+  /** Version returned by the isolated file tool, checked on the descriptor before reading any bytes. */
+  readonly managedVersion?: string;
+};
 
 /** Digest the opened inode, check both sides of the read and optionally spool exactly those bytes. */
 async function inspect(
@@ -83,6 +88,7 @@ async function inspect(
 ): Promise<StandaloneItemFile> {
   const stat = await handle.stat({ bigint: true });
   const identity = version(file, stat);
+  check(expected.managedVersion === undefined || managedFileVersion(stat) === expected.managedVersion);
   check(stat.size === BigInt(expected.bytes) && (expected.version === undefined || identity === expected.version));
   const metadata = Object.freeze({ bytes: expected.bytes, digest: expected.digest, version: identity });
   await recheckItemFile(file, metadata);

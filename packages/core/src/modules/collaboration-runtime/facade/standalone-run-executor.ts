@@ -418,6 +418,7 @@ async function captureBatchItem(
       item: { assignedAgentId: step.agentId, agentType: step.agentType },
       sessionTask: isSessionHost(host) && questions ? {
         questions, displayName: row.displayName, signal: cancellation, shutdown,
+        artifactPath: step.artifactPath,
         // Board messages may also carry a whole-directory grant or a short batch reference.
         text: [
           step.title, step.artifactName, ...step.criteria.map(criterion => criterion.description), binding.plan.goal,

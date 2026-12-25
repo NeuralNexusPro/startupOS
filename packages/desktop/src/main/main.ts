@@ -454,19 +454,24 @@ app.whenReady().then(() => {
   ipcServices.push(jevProviderService);
   ipcServices.push(new OntologyDataService());
   const isTaskBoardSender = (event: IpcMainInvokeEvent) => windowManager?.isTaskBoardSender(event) === true;
-  // Only a verified main-process grant may start recovery and enable batch dispatch.
   const grant = await createLocalBatchHost({
-    root: getDataRoot(), profile: app.getPath('userData'), storage: safeStorage,
-    async confirmDirectory(directory) {
+    root: getDataRoot(), storage: safeStorage,
+    async confirmDirectory(directory, info) {
       const answer = await dialog.showMessageBox({
         type: 'question', buttons: ['取消', '允许本批读取'], defaultId: 0, cancelId: 0,
-        message: '允许本批次读取这个目录中的图纸？',
-        detail: directory + '\n仅读取该目录第一层的 DWG、DXF 和 PDF。每张图纸将交给配置的建模 Agent 处理。',
+        message: '允许本批次读取这个目录中的文件？',
+        detail: [
+          directory,
+          `流程 ${info.definitionId}（第 ${info.definitionVersion} 版），清单步骤 ${info.dispatchDeliveryId}，助手 ${info.dispatchAgentId}`,
+          `逐项接收助手 ${info.itemAgentIds.join('、')}`,
+          `仅本目录及向下 ${info.maxDepth} 层子目录，文件类型为 ${info.extensions.join('、')}。`,
+          `最多检查 ${info.maxEntries} 个条目，读取 ${info.maxInputs} 个文件，每个不超过 ${info.maxFileBytes / 1024 / 1024} MiB。`,
+        ].join('\n'),
       });
       return answer.response === 1;
     },
   }).catch(() => {
-    console.warn('[CollaborationService] 本机批量工具或授权校验失败，未开放批量执行');
+    console.warn('[CollaborationService] 本机批量服务初始化失败，未开放批量执行');
     return undefined;
   });
   collaborationService = new CollaborationService(isTaskBoardSender, { storage: safeStorage, grant });

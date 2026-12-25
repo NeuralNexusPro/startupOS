@@ -7,6 +7,16 @@
 | ACB8-T1 | 接收受信清单并生成子项 | [`materialize-collaboration-batch-items`](../../../../openspec/changes/materialize-collaboration-batch-items/proposal.md) | [本地联合验收通过](../../../../openspec/changes/materialize-collaboration-batch-items/tasks.md) | AC1–3、AC6 |
 | ACB8-T2 | 隔离并核对每次执行的输入输出 | [`bind-collaboration-item-artifacts`](../../../../openspec/changes/bind-collaboration-item-artifacts/proposal.md) | [本地联合验收通过](../../../../openspec/changes/bind-collaboration-item-artifacts/tasks.md) | AC4–6 |
 | ACB8-T3 | 逐项复用原生 Agent 会话 | [`reuse-agent-sessions-for-collaboration-items`](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/proposal.md) | [本地集成](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/tasks.md) | AC7–9 |
+| ACB8-T4 | 按流程自动装配批量能力 | [通用批量运行](../../../../openspec/changes/generalize-collaboration-batch-execution/proposal.md) | [本地集成](../../../../openspec/changes/generalize-collaboration-batch-execution/tasks.md) | AC10–12 |
+
+## ACB8-T4 去掉独立授权
+
+1. Core 的 `standalone-item-managed.ts` 和 `standalone-item-session.ts` 通过公开的 `readManagedItemSessionResult` 核验最终写入。受控文件工具在隔离会话中记录写入前后的版本、字节数和内容摘要。
+2. 桌面 `local-batch-inputs-flow.ts` 和 `local-batch-inputs.ts` 按请求号核对冻结的执行计划、清单来源及当前尝试。首次列举前确认范围，保护本批的输入记录。
+3. 桌面 `flow-batch-tools.ts` 提供通用清单和普通下游，`flow-batch-assets.ts` 核对助手已声明的工具，`native-candidate-reader.ts` 复核原生导出。
+4. 桌面 `main.ts`、`local-batch-host.ts` 自动安装服务。`collaboration-standalone-batch-ipc.ts` 和 `collaboration-standalone-recovery.ts` 先通过只读接口核对历史记录，再按用户和工具身份判定能否继续。旧尝试仍占用未释放的名额。
+
+回滚时停止新派发，保留原文件和账本，不重放已提交项。以下各节为原实现基线。
 
 ## ACB8-T3 普通会话与协作交付
 

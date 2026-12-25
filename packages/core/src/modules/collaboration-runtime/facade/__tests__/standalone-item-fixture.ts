@@ -38,7 +38,7 @@ beforeAll(async () => {
 
 async function publish(
   definitionId: string, maxConcurrency: number, parallelReview = false, review?: 'parent' | 'sibling' | 'html',
-  rowDisplay?: ArtifactDisplay,
+  rowDisplay?: ArtifactDisplay, rowPath?: string,
 ) {
   await saveAgentCollaboration({
     id: definitionId, name: '建模', goal: '建模', finalDeliverable: '模型', status: 'draft',
@@ -48,7 +48,7 @@ async function publish(
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency } } : {}),
       ...(name === 'model' && rowDisplay ? {
-        artifactDisplay: rowDisplay, artifactPath: rowDisplay === 'markdown' ? 'output/model.md' : 'output/model.html',
+        artifactDisplay: rowDisplay, artifactPath: rowPath ?? (rowDisplay === 'markdown' ? 'output/model.md' : 'output/model.html'),
       } : {}),
       ...(review === 'html' && name === 'report' ? { artifactPath: 'output/report.html', artifactDisplay: 'html' as const } : {}),
       ...(review === 'parent' && name === 'model' ? { requiresHitl: true, approverName: '审核员' } : {}),
@@ -79,14 +79,16 @@ async function* bytes(value: Buffer) {
 
 async function fixture(
   count = 20, maxConcurrency = 4, parallelReview = false, review?: 'parent' | 'sibling' | 'html',
-  rowDelivery?: { display?: ArtifactDisplay; files: Record<string, string> },
+  rowDelivery?: { display?: ArtifactDisplay; files: Record<string, string>; path?: string; documents?: boolean },
 ) {
   const rowFiles = rowDelivery?.files;
   const definitionId = maxConcurrency === 4 && !parallelReview && !review && !rowDelivery?.display ? 'flow' : `flow-${randomUUID()}`;
-  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview, review, rowDelivery?.display);
+  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview, review, rowDelivery?.display, rowDelivery?.path);
   const inputRoot = path.join(root, randomUUID());
-  const names = ['A/01.dwg', 'B/01.dwg', ...Array.from({ length: 18 }, (_, i) => `A/${i + 2}.dwg`)].slice(0, count);
-  const inputs = names.map((_, i) => Buffer.alloc(i === 0 ? 300_001 : 20, 65 + i));
+  const names = ['A/01.dwg', 'B/01.dwg', ...Array.from({ length: 18 }, (_, i) => `A/${i + 2}.dwg`)].slice(0, count)
+    .map(name => rowDelivery?.documents ? name.replace('.dwg', '.txt') : name);
+  const inputs = names.map((_, i) => rowDelivery?.documents
+    ? Buffer.from(`附件-${i}`) : Buffer.alloc(i === 0 ? 300_001 : 20, 65 + i));
   for (const name of ['A', 'B']) await mkdir(path.join(inputRoot, name), { recursive: true });
   await Promise.all(names.map((name, i) => writeFile(path.join(inputRoot, name), inputs[i]!)));
   const listInputs = vi.fn(async () => [

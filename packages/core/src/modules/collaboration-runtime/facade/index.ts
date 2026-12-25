@@ -93,6 +93,7 @@ export type {
   StandaloneItemExecutionHost, StandaloneItemSessionCall, StandaloneItemSessionFile, StandaloneItemSessionHost, StandaloneItemSessionReader,
   StandaloneItemSessionResult, StandaloneItemSessionSource,
 } from './standalone-item-session-result';
+export { readManagedItemSessionResult } from './standalone-item-session';
 export {
   isStandaloneItemQuestionQuery, isStandaloneItemAnswer, type StandaloneItemQuestion, type StandaloneItemAnswer,
 } from './standalone-item-questions';

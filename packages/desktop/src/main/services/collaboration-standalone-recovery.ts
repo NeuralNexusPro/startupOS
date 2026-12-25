@@ -7,7 +7,7 @@ import {
   getAgentCollaborationRunDirectory, readAgentCollaborationRunBinding, readBoardRequestIndex,
 } from '@originos/core/lib/features/agent-collaboration';
 import type {
-  StandaloneBoardHost, StandaloneBoardHostOptions, StandaloneBoardRecoveryRequest,
+  CollaborationExecutionStore, StandaloneBoardHost, StandaloneBoardHostOptions, StandaloneBoardRecoveryRequest,
   StandaloneItemCapacity, StandaloneItemCompletionProof, StandaloneItemRecoveryTicket, StandaloneRunLedger,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -91,8 +91,8 @@ async function* boardRuns(root: string, signal: AbortSignal) {
     if (!index) continue;
     const { definitionId, runId } = index;
     const binding = await readAgentCollaborationRunBinding(definitionId, runId, root);
-    if (!binding?.boardRequest || !binding.plan.levels.flat().some(step => step.execution?.mode === 'forEach')) continue;
-    // An interrupted launch before ledger creation is resumable only by the original launch request.
+    if (binding && !binding.plan.levels.flat().some(step => step.execution?.mode === 'forEach')) continue;
+    // An interrupted reservation alone has no charges. An orphan ledger cannot be ignored safely.
     const ledger = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'ledger.json');
     try {
       if (!(await lstat(ledger)).isFile()) throw new Error('桌面批量账本无效');
@@ -100,11 +100,14 @@ async function* boardRuns(root: string, signal: AbortSignal) {
       if (missing(error)) continue;
       throw error;
     }
+    if (!binding?.boardRequest) throw new Error('桌面批量账本缺少看板绑定');
     yield { definitionId, runId };
   }
 }
 
 interface RecoveryOptions {
+  readonly reader: Pick<CollaborationExecutionStore, 'inspectStandaloneRun'>;
+  readonly userId: string;
   readonly inspections: Map<string, { failed: boolean }>;
   readonly capacity: StandaloneItemCapacity;
   readonly authorize: (target: DesktopRun) => boolean;
@@ -161,7 +164,13 @@ export async function recoverDesktopBatches(
 
   const recovered: Pending[] = [];
   for await (const target of boardRuns(root, signal)) {
-    const ledger = await host.store.inspectStandaloneRun(target.definitionId, target.runId);
+    // Verify the frozen plan, operations and evidence before comparing tool identities. The execution
+    // store intentionally rejects other dispatchers, including valid historical ones.
+    const ledger = await options.reader.inspectStandaloneRun(target.definitionId, target.runId);
+    if (ledger.operations.some(op => op.batchOwner && op.batchOwner.userId !== options.userId
+      || op.kind === 'batch-stop' && op.stopUserId !== options.userId)) {
+      throw new Error('桌面批量账本不属于当前用户');
+    }
     if (!authorize(target) || !await options.matches(ledger) || !authorize(target)) {
       signal.throwIfAborted();
       // Revoked execution rights cannot free a shared slot. Only read the same user's verified

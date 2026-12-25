@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { constants, promises as fs } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
@@ -59,11 +59,15 @@ function keyOf(file: string): string {
 	return process.platform === "win32" || process.platform === "darwin" ? file.normalize().toLowerCase() : file;
 }
 
+export function managedFileVersion(stat: BigIntStats): string {
+	return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-");
+}
+
 async function inspect(file: string) {
 	try {
 		const stat = await fs.stat(file, { bigint: true });
 		if (currentToolCall()?.context.isolated && stat.isFile() && stat.nlink !== 1n) throw new Error("Invalid item link");
-		return { stat, version: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-") };
+		return { stat, version: managedFileVersion(stat) };
 	} catch (error) {
 		if (!missing(error)) throw error;
 		return { stat: undefined, version: "missing" };
@@ -171,6 +175,7 @@ export function changeManagedFile(
 
 			check();
 			let type: "directory" | "file" | "create" | "update";
+			let written: { previousVersion: string; bytesWritten: number; digest: string } | undefined;
 			if (change === "delete") {
 				if (!stat) throw new Error(`File not found: ${target.displayPath}`);
 				if (file === await canonicalPath(target.boundary)) throw new Error("Cannot delete tool boundary");
@@ -200,12 +205,19 @@ export function changeManagedFile(
 				if (stat) await fs.access(file, constants.W_OK);
 				type = stat ? "update" : "create";
 				const content = await change({ exists: Boolean(stat), read: () => fs.readFile(file, "utf8") });
+				// Bind isolated writes to the exact UTF-8 payload, including edits. Never infer it by reopening the path.
+				if (currentToolCall()?.context.isolated) {
+					written = {
+						previousVersion: version, bytesWritten: Buffer.byteLength(content, "utf8"),
+						digest: createHash("sha256").update(content).digest("hex"),
+					};
+				}
 				await replaceFile(file, content, stat ? Number(stat.mode & 0o777n) : undefined, check, beforeCommit);
 			}
 			for (const pending of resolving) pending.add(key);
 			const next = (await inspect(file)).version;
 			versions.set(key, next);
-			return { type, version: next };
+			return { type, version: next, written };
 		} finally {
 			writing.delete(key);
 		}
