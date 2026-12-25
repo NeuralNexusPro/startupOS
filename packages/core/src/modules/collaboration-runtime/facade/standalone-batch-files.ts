@@ -113,6 +113,21 @@ export async function writeStandaloneSummary(
   }
 }
 
+/** Share the same write-once and path checks with single-file deliveries. */
+export async function writeStandaloneEvidence(
+  dataRoot: string, definitionId: string, runId: string, evidenceRef: string, text: string,
+): Promise<void> {
+  try {
+    const base = await fs.realpath(dataRoot);
+    const run = getAgentCollaborationRunDirectory(definitionId, runId, base);
+    const folder = await directory(base, path.relative(base, path.join(run, 'artifacts', 'evidence')), true);
+    check(path.dirname(evidenceRef) === 'evidence');
+    await verifyFile(path.join(folder, path.basename(evidenceRef)), text, true, true);
+  } catch {
+    throw new Error('交付证据写入失败或路径无效');
+  }
+}
+
 /** A short, write-once evidence artifact. A file by itself never registers a submission. */
 export async function checkItemEvidenceFile(
   dataRoot: string, receipt: StandaloneItemReceipt, evidenceText: string, create = false,

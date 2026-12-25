@@ -8,7 +8,6 @@ import {
 import { lostRunAccess, problem, readRun } from './useBoardRuns';
 
 import type { Card } from './boardTasks';
-import type { BatchSelection } from '@/services/batch-progress';
 
 export interface SessionView {
   selection: WorkerSessionSelection;
@@ -16,11 +15,6 @@ export interface SessionView {
   item?: { name: string; status: ItemHistory['attempts'][number]['status']; reason?: string };
   taskTitle?: string;
   failure?: string;
-}
-
-interface BatchView {
-  batch: BatchSelection;
-  title: string;
 }
 
 export interface BatchDetail {
@@ -32,20 +26,8 @@ export interface BatchDetail {
   revision: number;
   items: readonly BoardItem[];
   running: boolean;
-}
-
-function upstreamBatches(run?: BoardRun, task?: BoardTask, live?: BoardTask): BatchView[] {
-  if (!run || !task?.assignedTo || task.source !== 'standalone' || live?.source !== 'standalone'
-    || live.assignedTo !== task.assignedTo || task.runId !== run.runId || task.standalone?.definitionId !== run.definitionId) {return [];}
-  const { definitionId, runId } = run;
-  const agentId = task.assignedTo;
-  return run.tasks.filter(parent => parent.source === 'standalone' && parent.runId === runId
-    && parent.standalone?.definitionId === definitionId && parent.standalone.items?.length
-    && task.dependsOn?.includes(parent.id) && live.dependsOn?.includes(parent.id))
-    .map(parent => ({
-      title: parent.title,
-      batch: { agentId, query: { definitionId, runId, workItemId: parent.id, observerWorkItemId: task.id } },
-    }));
+  reviewing: boolean;
+  display: NonNullable<BoardTask['standalone']>['artifactDisplay'];
 }
 
 // A retry can move the open attempt into history. Keep its original session pin,
@@ -66,13 +48,14 @@ function batchSessionBound(batch: BatchDetail, opened: WorkerSessionSelection): 
     && (row.attemptId === opened.attemptId || !!row.previousAttemptIds?.includes(opened.attemptId));
 }
 
-function batchFor(run?: BoardRun, task?: BoardTask): BatchDetail | undefined {
+export function batchFor(run?: BoardRun, task?: BoardTask): BatchDetail | undefined {
   const parent = task?.standalone;
   if (!run || task?.source !== 'standalone' || !task.assignedTo || !parent?.items?.length
     || !parent.requestId || parent.requestId !== run.requestId || parent.runRevision !== run.revision) { return; }
   return {
     definitionId: run.definitionId, runId: run.runId, definitionVersion: run.definitionVersion, revision: run.revision,
     workItemId: task.id, agentId: task.assignedTo, items: parent.items,
+    reviewing: task.status === 'waiting_hitl', display: parent.artifactDisplay,
     running: run.status === 'running' && task.status === 'running',
   };
 }
@@ -91,9 +74,6 @@ interface TaskDrawer {
   reviewChanged: boolean;
   viewer?: SessionView;
   showSession: (view: SessionView) => void;
-  batches: BatchView[];
-  batchView?: BatchView;
-  showBatch: (view: BatchView) => void;
   back: () => void;
 }
 
@@ -113,13 +93,16 @@ function sessionFor(snapshot?: BoardTask, live?: BoardTask): BoardTask | undefin
   return live;
 }
 
+const requiresSnapshot = (task?: BoardTask): boolean =>
+  !!task && ['waiting_hitl', 'failed', 'revision', 'needs_review'].includes(task.status);
+
 // Preserve the review snapshot across polls. Read-only viewers follow the live binding.
 export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardProjection | undefined, accessLost: boolean): TaskDrawer {
   const [selection, setSelection] = useState<Card>();
   const [initialItemId, setInitialItemId] = useState<string>();
   const [task, setTask] = useState<BoardTask>();
   const [latest, setLatest] = useState<BoardRun>();
-  const [opened, setOpened] = useState<SessionView | BatchView>();
+  const [opened, setOpened] = useState<SessionView>();
   const [error, setError] = useState('');
   const owner = useRef(0);
   const origin = useRef<HTMLButtonElement>(null);
@@ -152,7 +135,8 @@ export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardPro
       const item = delivery(run, selection);
       if (!item) {throw new BoardRequestError('找不到对应的交付任务，请刷新看板。', 404);}
       setTask(snapshot => snapshot ?? item);
-      setLatest(run); setError('');
+      setLatest(previous => previous && previous.revision > run.revision ? previous : run);
+      setError('');
     }).catch((reason: unknown) => {
       if (disposed || owner.current !== request) {return;}
       if (lostRunAccess(reason)) {setLatest(undefined);}
@@ -164,11 +148,17 @@ export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardPro
   const run = detail ?? latest;
   const live = selection && run ? delivery(run, selection) : undefined;
   const sessionTask = accessLost ? undefined : sessionFor(task, live);
-  const batchDetail = batchFor(run, sessionTask);
-  const reviewChanged = Boolean(task?.status === 'waiting_hitl' && task.standalone && live?.standalone
-    && (task.standalone.evidenceHash !== live.standalone.evidenceHash
-      || task.standalone.workItemRevision !== live.standalone.workItemRevision));
-  const bound = opened && 'selection' in opened && stillBound(sessionTask, opened.selection, batchDetail) ? opened : undefined;
+  // Both acceptance and retry commands must stay pinned to the version the user opened.
+  const pinned = requiresSnapshot(task);
+  const displayed = pinned ? task : sessionTask ?? task;
+  useEffect(() => {
+    if (!pinned && requiresSnapshot(sessionTask)) { setTask(sessionTask); }
+  }, [sessionTask, pinned]);
+  const reviewChanged = Boolean(displayed?.status === 'waiting_hitl' && displayed.standalone
+    && (sessionTask?.status !== 'waiting_hitl' || displayed.standalone.evidenceHash !== sessionTask.standalone?.evidenceHash
+      || displayed.standalone.workItemRevision !== sessionTask.standalone?.workItemRevision));
+  const batchDetail = reviewChanged ? undefined : batchFor(run, sessionTask);
+  const bound = opened && stillBound(sessionTask, opened.selection, batchDetail) ? opened : undefined;
   const current = bound?.item && batchDetail?.items.find(row =>
     row.itemId === bound.selection.itemId && row.attemptId === bound.selection.attemptId);
   const viewer = bound && {
@@ -178,19 +168,13 @@ export function useTaskDrawer(detail: BoardRun | undefined, projection: BoardPro
     failure: !bound.item && sessionTask?.executionSession?.attemptId === bound.selection.attemptId
       ? sessionTask.failure?.reason : undefined,
   };
-  const batches = accessLost ? [] : upstreamBatches(run, task, live);
-  const batchView = opened && 'batch' in opened && batches.some(({ batch }) =>
-    batch.agentId === opened.batch.agentId && batch.query.workItemId === opened.batch.query.workItemId
-    && batch.query.observerWorkItemId === opened.batch.query.observerWorkItemId
-    && batch.query.runId === opened.batch.query.runId && batch.query.definitionId === opened.batch.query.definitionId)
-    ? opened : undefined;
   useEffect(() => {
-    if (opened && !bound && !batchView) {setOpened(undefined);}
-  }, [opened, bound, batchView]);
+    if (opened && !bound) {setOpened(undefined);}
+  }, [opened, bound]);
   const snapshot = owner.current;
   function closeIfCurrent(): void {
     if (snapshot === owner.current) {close();}
   }
-  return { selection, initialItemId, task, error, origin, open, close, closeIfCurrent, sessionTask, viewer, showSession: setOpened,
-    batches, batchDetail, batchView, showBatch: setOpened, reviewChanged, back };
+  return { selection, initialItemId, task: displayed, error, origin, open, close, closeIfCurrent, sessionTask, viewer, showSession: setOpened,
+    batchDetail, reviewChanged, back };
 }

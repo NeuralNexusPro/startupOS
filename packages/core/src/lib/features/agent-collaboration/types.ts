@@ -16,6 +16,12 @@ export interface CollaborationExecutionCapabilities {
   readonly permitsBatch?: (definition: AgentCollaborationDefinition) => boolean;
 }
 
+/** Omission keeps the original file behavior. Never infer a preview permission from the name. */
+export type ArtifactDisplay = 'default' | 'markdown' | 'html';
+
+/** Only inspection of an existing frozen plan may use the pre-display path rules. */
+export type CollaborationValidationPurpose = 'current' | 'inspect-frozen';
+
 export interface CollaborationDelivery {
   id: string;
   agentId: string;
@@ -23,6 +29,7 @@ export interface CollaborationDelivery {
   artifactName: string;
   /** Relative to this collaboration run's artifact directory. */
   artifactPath?: string;
+  artifactDisplay?: ArtifactDisplay;
   /** Inputs supplied by the user rather than an upstream delivery. */
   externalInputs?: string[];
   criteria: DeliveryCriterion[];

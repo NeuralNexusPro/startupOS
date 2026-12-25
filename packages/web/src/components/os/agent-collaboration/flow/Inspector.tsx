@@ -1,5 +1,6 @@
 import { useId } from 'react';
 
+import { isDeliveryArtifactPath, suggestArtifactDisplay } from '@originos/core/lib/features/agent-collaboration/editor';
 import { Plus, Trash2, Unlink, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -7,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { assistantType, taskName, outputName, type Assistant } from './graph';
 
 import type {
-  CollaborationDelivery as Delivery, CollaborationExecutionCapabilities, CollaborationValidationIssue, DeliveryCriterion, DeliveryExecution,
+  ArtifactDisplay, CollaborationDelivery as Delivery, CollaborationExecutionCapabilities, CollaborationValidationIssue, DeliveryCriterion, DeliveryExecution,
 } from '@originos/core/lib/features/agent-collaboration/types';
 
 export const inputClass = 'w-full rounded-lg border border-input bg-background px-2.5 py-2 text-sm font-normal text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring';
@@ -34,6 +35,46 @@ interface InspectorProps {
   disconnect: (source: string, target: string) => void;
 }
 
+const displayLabels: Record<ArtifactDisplay, string> = { default: '默认文件', markdown: 'Markdown', html: 'HTML' };
+
+const ArtifactFields = ({ task, locked, update, pathIssue, displayIssue }: Pick<InspectorProps, 'task' | 'locked' | 'update'> & {
+  pathIssue?: string; displayIssue?: string;
+}): React.JSX.Element | null => {
+  const id = useId();
+  const { artifactPath = '', artifactDisplay = 'default' } = task;
+  const path = artifactPath.trim();
+  const required = artifactDisplay !== 'default' || task.criteria.some(item => item.check === 'artifact_exists');
+  const hasFile = required || Boolean(path || displayIssue);
+  if (locked && !hasFile) {return null;}
+  const suggestion = !locked && task.artifactDisplay === undefined && isDeliveryArtifactPath(path)
+    ? suggestArtifactDisplay(path) : 'default';
+
+  return <div role="group" aria-labelledby={`${id}-heading`}>
+    <h4 id={`${id}-heading`} className="font-medium">交付文件</h4>
+    <label className="block space-y-1.5"><span>产物相对路径</span>
+      <input name="artifactPath" className={`${inputClass} scroll-mb-12`} value={artifactPath} required={required}
+        placeholder={required ? '例如：reports/summary.md' : '可选，非文件交付可留空'}
+        aria-invalid={Boolean(pathIssue)} aria-describedby={pathIssue ? `${id}-path` : undefined}
+        onChange={event => update({ artifactPath: event.target.value }, 'artifactPath')} />
+    </label>
+    {pathIssue && <p id={`${id}-path`} role="alert" className="text-xs text-destructive">{pathIssue}</p>}
+    {hasFile && <>
+      <label className="block space-y-1.5"><span>展示方式</span>
+        <select name="artifactDisplay" className={`${inputClass} scroll-mb-20`} value={artifactDisplay}
+          aria-invalid={Boolean(displayIssue)} aria-describedby={`${id}-display`}
+          onChange={event => update({ artifactDisplay: event.target.value as ArtifactDisplay })}>
+          {Object.entries(displayLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </label>
+      <div id={`${id}-display`} className="text-xs leading-4 text-muted-foreground">
+        {displayIssue && <p role="alert" className="text-destructive">{displayIssue}</p>}
+        {suggestion !== 'default' && <p>建议选择 {displayLabels[suggestion]} 预览。</p>}
+        <p>此设置仅决定预览方式。内容由 Agent 生成，系统不会自动转换文件。</p>
+      </div>
+    </>}
+  </div>;
+};
+
 export function Inspector({ task, tasks, agents, locked, executionEditor, issues, update, close, remove, connect, disconnect }: InspectorProps): React.JSX.Element {
   const id = useId();
   const prefix = `deliveries[${tasks.findIndex(item => item.id === task.id)}].`;
@@ -50,7 +91,7 @@ export function Inspector({ task, tasks, agents, locked, executionEditor, issues
   function setCriteria(criteria: DeliveryCriterion[], group?: string) {
     update({ criteria, requiresHitl: task.requiresHitl || criteria.some(item => item.check === 'human') }, group);
   }
-  function field(name: 'title' | 'artifactName' | 'artifactPath' | 'approverName', label: string, placeholder: string) {
+  function field(name: 'title' | 'artifactName' | 'approverName', label: string, placeholder: string) {
     return <label className="block space-y-1.5"><span>{label}</span>
       <input className={inputClass} name={name} placeholder={placeholder} value={task[name] || ''}
         onChange={event => update({ [name]: event.target.value }, name)} />
@@ -107,6 +148,7 @@ export function Inspector({ task, tasks, agents, locked, executionEditor, issues
               </p>}
           </>}
         </div>
+        <ArtifactFields task={task} locked={locked} update={update} pathIssue={issue('artifactPath')} displayIssue={issue('artifactDisplay')} />
         <div>
           <div tabIndex={-1} data-field="dependsOn" role="group" aria-label="输入来源" aria-describedby={sourceIssue ? `${id}-source` : undefined}
             className="space-y-1.5 rounded focus:ring-2 focus:ring-ring">
@@ -146,7 +188,6 @@ export function Inspector({ task, tasks, agents, locked, executionEditor, issues
                 value={criterion.description} placeholder="描述如何判断这项任务已完成" onChange={event => replace({ description: event.target.value }, criterion.id)} />
             </div>;
           })}
-          {task.criteria.some(item => item.check === 'artifact_exists') && field('artifactPath', '产物相对路径', '例如：reports/summary.md')}
           <label className="flex items-center gap-2"><input className="size-4 accent-primary" type="checkbox" name="requiresHitl" disabled={human}
             checked={task.requiresHitl} onChange={event => update({ requiresHitl: event.target.checked })} />交付后需要人工确认</label>
           {human && <p className="text-xs text-muted-foreground">包含人工判断标准，需指定审批人。</p>}

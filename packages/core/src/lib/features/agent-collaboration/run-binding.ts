@@ -13,7 +13,7 @@ import { AgentCollaborationValidationError, getPublishedAgentCollaboration } fro
 import { validateDeliveryExecution } from './editor';
 import { buildAgentCollaborationExecutionPlan, type AgentCollaborationExecutionPlan } from './execution-plan';
 
-import type { AgentCollaborationDefinition, CollaborationExecutionCapabilities } from './types';
+import type { AgentCollaborationDefinition, CollaborationExecutionCapabilities, CollaborationValidationPurpose } from './types';
 
 export interface AgentCollaborationRunBinding {
   readonly runId: string;
@@ -106,12 +106,14 @@ export function readAgentCollaborationRunBinding(
   definitionId: string,
   runId: string,
   root = getDataRoot(),
+  purpose: CollaborationValidationPurpose = 'inspect-frozen',
 ): Promise<AgentCollaborationRunBinding | null> {
-  return loadRunBinding(definitionId, runId, root);
+  return loadRunBinding(definitionId, runId, root, purpose);
 }
 
 async function loadRunBinding(
-  definitionId: string, runId: string, root: string, launch?: { capabilities?: CollaborationExecutionCapabilities },
+  definitionId: string, runId: string, root: string,
+  launch: CollaborationValidationPurpose | { capabilities?: CollaborationExecutionCapabilities },
 ): Promise<AgentCollaborationRunBinding | null> {
   const file = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'binding.json');
   let raw: string;
@@ -130,9 +132,9 @@ async function loadRunBinding(
   }
   const published = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion, root);
   if (!published) { throw new Error('协作运行绑定引用的已发布版本不存在'); }
-  verifyFrozenPlan(binding.plan, published);
+  verifyFrozenPlan(binding.plan, published, typeof launch === 'string' ? launch : 'current');
   // A board replay can still initialize a ledger, so check the current host before returning it.
-  if (launch) {
+  if (typeof launch === 'object') {
     const issues = published.deliveries.flatMap((delivery, index) =>
       validateDeliveryExecution(delivery.execution, index, launch.capabilities));
     if (published.deliveries.some(row => row.execution?.mode === 'forEach')
@@ -155,12 +157,14 @@ async function verifyBoardRequest(binding: AgentCollaborationRunBinding, root: s
   }
 }
 
-function verifyFrozenPlan(plan: AgentCollaborationExecutionPlan, published: AgentCollaborationDefinition): void {
+function verifyFrozenPlan(
+  plan: AgentCollaborationExecutionPlan, published: AgentCollaborationDefinition, purpose: CollaborationValidationPurpose,
+): void {
   const steps = plan.levels.flat();
   const agents = steps.map((step) => ({ id: step.agentId, agentType: step.agentType }));
   let expected: AgentCollaborationExecutionPlan;
   // Verify all recognized modes using frozen identities, even after a host downgrade.
-  try { expected = buildAgentCollaborationExecutionPlan(published, agents, { supportsForEach: true }); }
+  try { expected = buildAgentCollaborationExecutionPlan(published, agents, { supportsForEach: true }, purpose); }
   catch { throw new Error('协作运行绑定与已发布契约不一致'); }
   // Compare the persisted shape (undefined fields omitted), ignoring object key order only.
   if (!isDeepStrictEqual(plan, JSON.parse(JSON.stringify(expected)))) {

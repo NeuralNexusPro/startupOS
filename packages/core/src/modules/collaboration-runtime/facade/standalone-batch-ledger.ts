@@ -28,6 +28,11 @@ export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: strin
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
 }
 
+/** Dispatcher and forEach paths belong to internal manifests, even before the batch exists. */
+export function hasStandaloneFileDelivery(ledger: StandaloneRunLedger, item: StandaloneWorkItemState): boolean {
+  return !!item.artifactPath && item.execution?.mode !== 'forEach' && !isBatchDispatcher(ledger, item.id);
+}
+
 function verifiedReceipt(
   runId: string, item: StandaloneWorkItemState, claim: StandaloneRunOperation,
   value: unknown, evidenceHash: string,

@@ -51,20 +51,21 @@ function history(item: BoardItem, stopped = false): ItemHistory {
   };
 }
 
-function mount(initialItem?: { workItemId: string; itemId: string; attemptId: string }): {
+function mount(initialItem?: { workItemId: string; itemId: string; attemptId: string }, initialRows?: BoardItem[], display?: 'html'): {
   items: BoardItem[]; open: () => Promise<void>; session: Mock<[Record<string, string>], void>; state: { unconfirmed?: number };
-  read: Mock<[string], Promise<Response>>; submit: Mock<[ItemCommand], Promise<Response>>;
+  deliverables: Mock<[unknown], Promise<Response>>; read: Mock<[string], Promise<Response>>; submit: Mock<[ItemCommand], Promise<Response>>;
 } {
   const items = Array.from({ length: 7 }, (_, i) => row(i + 1, 'submitted'));
   items[2] = row(3, 'needs_input');
   items[4] = row(5, 'unknown');
   items[6] = { ...row(7, 'failed'), previousAttemptIds: ['original'] };
+  if (initialRows) { items.splice(0, items.length, ...initialRows); }
   const task: BoardTask = {
     source: 'standalone', id: workItemId, title: '逐图建模', status: 'running', description: '模型',
     sessionId: ref.runId, runId: ref.runId, projectName: '建模', assignedTo: agent.agentId, createdAt: '2026-12-24',
     artifacts: [], dataChanges: [],
     standalone: { definitionId: ref.definitionId, requestId: 'request', runRevision: 21, workItemRevision: 2,
-      artifactName: '模型', criteria: [], upstream: [], downstream: [], items },
+      artifactDisplay: display, artifactName: '模型', criteria: [], upstream: [], downstream: [], items },
   };
   const run: BoardRun = {
     ...ref, requestId: 'request', definitionVersion: 2, revision: 21, status: 'running', name: '建模',
@@ -75,8 +76,10 @@ function mount(initialItem?: { workItemId: string; itemId: string; attemptId: st
   const submit = vi.fn<[ItemCommand], Promise<Response>>();
   const read = vi.fn(async (id: string): Promise<Response> =>
     json(history(items.find(item => item.itemId === id)!, state.unconfirmed !== undefined)));
+  const deliverables = vi.fn<[unknown], Promise<Response>>();
   const web = vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const { pathname, searchParams } = new URL(url, location.origin);
+    if (pathname.endsWith('/deliverables')) { return deliverables(JSON.parse(String(init?.body))); }
     if (pathname.endsWith('/worker-session')) {
       const { after: _after, ...scope } = Object.fromEntries(searchParams);
       session(scope);
@@ -106,7 +109,7 @@ function mount(initialItem?: { workItemId: string; itemId: string; attemptId: st
     fireEvent.click(await screen.findByRole('button', { name: /逐图建模/ }));
     await screen.findByLabelText('筛选批次子项');
   }
-  return { items, submit, read, open, session, state };
+  return { items, submit, read, open, session, state, deliverables };
 }
 
 afterEach(() => {
@@ -297,11 +300,113 @@ describe('ACB.11 看板批次详情', () => {
     });
     fireEvent.click(button('确认取消整批'));
     await screen.findByText(/仍有 1 项尚未确认退出/);
+    expect(button(/逐图建模/)).toHaveTextContent('取消中');
     expect(screen.queryByText(/整批已取消/)).toBeNull();
     expect(screen.queryByRole('button', { name: /提交第 .*补料|重试第/ })).toBeNull();
     state.unconfirmed = 0;
     fireEvent.click(button('刷新状态'));
     await screen.findByText(/整批已取消/);
+    expect(button(/逐图建模/)).toHaveTextContent('已取消');
     expect(submit.mock.calls).toEqual([[{ ...ref, action: 'cancel', expectedRunRevision: 21, operationId: expect.any(String) }]]);
+  });
+});
+
+describe('ACB.10 执行节点进度与原行文件', () => {
+  it('C2 只为已选择的当前行查询文件，切换历史或撤权后禁止再用旧授权', async () => {
+    const { open, submit, deliverables } = mount(undefined, [
+      { ...row(1, 'submitted'), artifactRefs: [`file-${'e'.repeat(64)}`], previousAttemptIds: ['former'] },
+      row(3, 'needs_input'),
+    ]);
+    const expiresAt = Date.now() + 60_000;
+    const file = {
+      ref: `delivery-${expiresAt}-${'a'.repeat(64)}`, displayName: '零件.txt', digest: 'a'.repeat(64), bytes: 6,
+      expiresAt, revision: 3, state: 'candidate', artifactDisplay: 'default',
+    };
+    const list = (): Response => Response.json({ status: 'available', files: [file] });
+    deliverables.mockResolvedValueOnce(list()).mockResolvedValueOnce(new Response(new TextEncoder().encode('本项'),
+      { headers: { 'content-type': 'application/octet-stream' } })).mockResolvedValueOnce(list())
+      .mockResolvedValueOnce(Response.json({ status: 'unavailable' }, { status: 403 }));
+    await open();
+    await screen.findByLabelText('第 3 项补充说明');
+    expect(deliverables).not.toHaveBeenCalled();
+    fireEvent.click(button(/第 1 项 · 同名图纸/));
+    fireEvent.click(await screen.findByRole('button', { name: /查看文件/ }));
+    await screen.findByText('本项');
+    fireEvent.click(button('返回任务详情'));
+    const selector = screen.getByLabelText('第 1 项历史尝试');
+    fireEvent.change(selector, { target: { value: 'former' } });
+    expect(screen.queryByText('零件.txt')).toBeNull();
+    fireEvent.change(selector, { target: { value: 'attempt-1' } });
+    fireEvent.click(await screen.findByRole('button', { name: /下载/ }));
+    await screen.findByText(/文件已失效/);
+    expect(screen.queryByRole('button', { name: /查看文件/ })).toBeNull();
+    const query = { ...ref, workItemId, itemId: itemId(1) };
+    expect(deliverables.mock.calls.flat()).toEqual(['preview', 'download'].flatMap(purpose =>
+      [{ action: 'list', query }, { action: 'file', query: { ...query, ref: file.ref, purpose } }]));
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('C2 原行只有显式配置且匹配的文件可看页面，其余保持普通查看', async () => {
+    const { open, deliverables } = mount(undefined, [
+      { ...row(1, 'submitted'), artifactRefs: [`file-${'e'.repeat(64)}`, `file-${'d'.repeat(64)}`] },
+    ], 'html');
+    const expiresAt = Date.now() + 60_000;
+    const meta = { digest: 'a'.repeat(64), bytes: 6, expiresAt, revision: 3, state: 'candidate' };
+    deliverables.mockResolvedValueOnce(Response.json({ status: 'available', files: [
+      { ...meta, ref: `delivery-${expiresAt}-${'a'.repeat(64)}`, displayName: '零件.html', artifactDisplay: 'html' },
+      { ...meta, ref: `delivery-${expiresAt}-${'b'.repeat(64)}`, displayName: '模型.bin', artifactDisplay: 'default' },
+    ] }));
+    await open();
+    expect(await screen.findByRole('button', { name: '查看页面 零件.html' })).toBeVisible();
+    expect(button('查看文件 模型.bin')).toBeVisible();
+    expect(deliverables).toHaveBeenCalledOnce();
+  });
+
+  it('C1/C4 一轮 20 项跨页且重复刷新不增行，18 交付后等待两个问题项', async () => {
+    const rows = Array.from({ length: 20 }, (_, index) => row(index + 1, 'submitted'));
+    rows[2] = row(3, 'needs_input');
+    rows[6] = row(7, 'failed');
+    const { open, submit } = mount(undefined, rows);
+    await open();
+    await screen.findByLabelText('第 3 项补充说明');
+    const seen = new Set<string>();
+    for (let page = 1; page <= 4; page++) {
+      fireEvent.click(button('刷新状态'));
+      await screen.findByLabelText(`第 ${page === 1 ? 3 : 6 * (page - 1) + 1} 项历史尝试`);
+      for (const node of screen.getAllByRole('button', { name: /第 \d+ 项 · 同名图纸/ })) {
+        seen.add(node.textContent ?? '');
+      }
+      if (page < 4) { fireEvent.click(button('下一页')); }
+    }
+    expect(seen.size).toBe(20);
+    expect(button(/逐图建模/)).toHaveTextContent('已交付 18');
+    expect(button(/逐图建模/)).toHaveTextContent('等待处理 · 1 项失败，1 项待补料');
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('C4 卡片与详情在只剩问题时显示等待处理，不写账，保留两行各自的操作', async () => {
+    const { open, submit } = mount(undefined, [row(1, 'failed'), row(2, 'needs_input')]);
+    await open();
+    const status = '等待处理 · 1 项失败，1 项待补料';
+    expect(button(/逐图建模/)).toHaveTextContent(status);
+    expect(screen.getByLabelText('任务详情')).toHaveTextContent(status);
+    for (const label of ['总数 2', '已交付 0', '排队 0', '执行中 0', '待补料 1', '失败 1', '待核对 0', '取消 0']) {
+      expect(button(/逐图建模/)).toHaveTextContent(label);
+      expect(screen.getByLabelText('任务详情')).toHaveTextContent(label);
+    }
+    expect(await screen.findByRole('button', { name: '重试第 1 项' })).toBeVisible();
+    fireEvent.click(button(/第 2 项 · 同名图纸/));
+    expect(await screen.findByLabelText('第 2 项补充说明')).toBeVisible();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['running', '执行中 · 2 项待处理'], ['pending', '排队中 · 2 项待处理'],
+    ['unknown', '待核对'], ['canceled', '已取消'],
+  ] as const)('C4 %s 优先于等待处理', async (status, expected) => {
+    const { open } = mount(undefined, [row(1, 'failed'), row(2, 'needs_input'), row(3, status)]);
+    await open();
+    expect(button(/逐图建模/)).toHaveTextContent(expected);
+    expect(button(/逐图建模/)).not.toHaveTextContent('等待处理');
   });
 });

@@ -22,6 +22,7 @@ const executionSchema = z.unknown().transform((value, context) => {
 const deliverySchema = z.object({
   id: z.string(), agentId: z.string(), title: z.string(), artifactName: z.string(),
   artifactPath: z.string().optional(), externalInputs: z.array(z.string()).optional(),
+  artifactDisplay: z.enum(['default', 'markdown', 'html']).optional(),
   criteria: z.array(criterionSchema), dependsOn: z.array(z.string()),
   execution: executionSchema.optional(),
   requiresHitl: z.boolean(), approverName: z.string().optional(),

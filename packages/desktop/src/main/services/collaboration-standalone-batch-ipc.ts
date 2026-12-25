@@ -82,6 +82,7 @@ export type DesktopBatchOptions = StandaloneBoardHostOptions<StandaloneItemExecu
 
 interface Registration {
   readonly host: StandaloneBoardHost;
+  readonly standaloneItemAccess: StandaloneItemAccess;
   readonly batchTool: string;
   readonly sessionTool?: string;
   readonly matches: (ledger: StandaloneRunLedger) => Promise<boolean>;
@@ -339,6 +340,15 @@ export class StandaloneBatchIpc {
     const registration: Registration = {
       host, batchTool, sessionTool: mode && itemTool, lifetime, current, authorized: allowed,
       ready: false, permitsBatch, matches,
+      standaloneItemAccess: {
+        userId: desktopUser, toolName: itemTool,
+        async authorize(scope, purpose, signal) {
+          if (purpose !== 'read' || scope.userId !== desktopUser || scope.toolName !== itemTool
+            || lifetime.signal.aborted || signal.aborted || !allowed(scope)) return null;
+          const grant = await item.authorize(scope, purpose, signal);
+          return !lifetime.signal.aborted && !signal.aborted && allowed(scope) ? grant : null;
+        },
+      },
       canProtect: () => canProtectCompletions(storage),
       canLaunch() {
         try { return this.ready && current() && options.authorizeRun({ action: 'capabilities' }) === true; }
@@ -365,6 +375,22 @@ export class StandaloneBatchIpc {
         if (this.registration?.host === host) this.release();
       },
       drain: () => host.drain(),
+    };
+  }
+
+  /** Pin this registration without active(), which can stop a host. Expose no execution port. */
+  captureDeliverableAccess() {
+    const registration = this.registration;
+    if (!registration?.ready) return;
+    const { lifetime, authorized, standaloneItemAccess, host } = registration;
+    return {
+      signal: lifetime.signal, authorized, standaloneItemAccess,
+      // The registered store also checks the dispatcher identity against the frozen batch owner.
+      async inspectBinding(target: DesktopRun) {
+        if (lifetime.signal.aborted || !authorized(target)) return null;
+        const { binding } = await host.store.inspectStandaloneRunWithBinding(target.definitionId, target.runId);
+        return !lifetime.signal.aborted && authorized(target) ? binding : null;
+      },
     };
   }
 

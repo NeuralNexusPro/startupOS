@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { batchFile, currentArtifact, readBatchFile, type BatchSnapshot, type BatchState } from './batch-progress';
 import { loadedAgentViewer } from './conversation-workbench';
+import { downloadAttachment } from './download-attachment';
 
 export interface BatchSavePrompt {
   names: string[];
@@ -19,21 +20,6 @@ const message = z.discriminatedUnion('type', [
   z.object({ type: z.literal('batch:read'), scope: z.unknown(), requestId, file: batchFile }).strict(),
   z.object({ type: z.literal('batch:save'), scope: z.unknown(), requestId, files: z.array(z.unknown()).nonempty() }).strict(),
 ]);
-
-// Use the same inert MIME and download attribute as binary attachments. Only the host creates the URL.
-function download(name: string, bytes: Uint8Array): void {
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  anchor.rel = 'noopener noreferrer';
-  document.body.appendChild(anchor);
-  try { anchor.click(); }
-  finally {
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
-  }
-}
 
 /** One channel per verified document. The page echoes the ready scope on every request. */
 export function connectBatchViewer(
@@ -85,7 +71,7 @@ export function connectBatchViewer(
       const bytes = await readBatchFile(current, choice.file, owner.signal);
       if (!bytes || !currentArtifact(current(), choice.file)) { results.push('unavailable'); continue; }
       try {
-        download(choice.name, bytes);
+        downloadAttachment(choice.name, bytes);
         results.push('requested');
       } catch { results.push('failed'); }
     }

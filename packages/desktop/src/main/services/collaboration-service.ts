@@ -5,6 +5,7 @@ import type { IpcResponse } from '@originos/core/lib/integrations/electron';
 import { addElectronForwarder } from '@originos/core/modules/collaboration-runtime/facade/event-bus';
 import type { RuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/llm-config';
 import { loadProjectSolutionTopologyProjection } from '@originos/core/lib/features/solution';
+import { registerStandaloneDeliverablesIpc, type DesktopDeliverablesViewer } from './collaboration-deliverables-ipc';
 import { StandaloneBatchIpc, type DesktopBatchOptions } from './collaboration-standalone-batch-ipc';
 import type { DesktopProofStorage } from './collaboration-standalone-recovery';
 import { createOntologyCrossPackageService } from './ontology-cross-package-ipc';
@@ -49,15 +50,17 @@ function logRuntime(phase: string, data: Record<string, unknown>): void {
 export class CollaborationService {
   private cleanupFn: (() => void) | null = null;
 
+  private readonly disposeDeliverables: () => void;
   readonly standaloneBatches: StandaloneBatchIpc;
 
   readonly batchStartup?: ReturnType<StandaloneBatchIpc['install']>;
 
   constructor(
     isTaskBoardSender: (event: IpcMainInvokeEvent) => boolean = () => false,
-    startup?: { storage: DesktopProofStorage; grant?: DesktopBatchOptions },
+    startup?: { storage: DesktopProofStorage; grant?: DesktopBatchOptions; currentViewer?: DesktopDeliverablesViewer },
   ) {
     this.standaloneBatches = new StandaloneBatchIpc(isTaskBoardSender, startup?.storage);
+    this.disposeDeliverables = registerStandaloneDeliverablesIpc(isTaskBoardSender, this.standaloneBatches, startup?.currentViewer);
     if (startup?.grant) {
       this.batchStartup = this.standaloneBatches.install(startup.grant);
       void this.batchStartup.catch(() => console.warn('[CollaborationService] 桌面批量恢复未完成，未开放派发'));
@@ -401,6 +404,7 @@ export class CollaborationService {
   }
 
   dispose(): void {
+    this.disposeDeliverables();
     this.standaloneBatches.dispose();
     this.cleanupFn?.();
   }

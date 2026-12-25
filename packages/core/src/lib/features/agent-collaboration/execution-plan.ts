@@ -3,7 +3,7 @@ import { listUserAgents, type UserAgent } from '../user-registry';
 import { AgentCollaborationValidationError, getPublishedAgentCollaboration, validateAgentCollaboration } from './definition';
 
 import type {
-  AgentCollaborationDefinition, CollaborationDelivery, CollaborationExecutionCapabilities, DeliveryExecution,
+  AgentCollaborationDefinition, CollaborationDelivery, CollaborationExecutionCapabilities, CollaborationValidationPurpose, DeliveryExecution,
 } from './types';
 
 export interface CollaborationPlanStep {
@@ -13,6 +13,7 @@ export interface CollaborationPlanStep {
   readonly title: string;
   readonly artifactName: string;
   readonly artifactPath?: string;
+  readonly artifactDisplay?: CollaborationDelivery['artifactDisplay'];
   readonly externalInputs: readonly string[];
   readonly dependsOn: readonly string[];
   readonly execution?: Readonly<DeliveryExecution>;
@@ -49,10 +50,11 @@ export function buildAgentCollaborationExecutionPlan(
   definition: AgentCollaborationDefinition,
   availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[],
   capabilities?: CollaborationExecutionCapabilities,
+  purpose: CollaborationValidationPurpose = 'current',
 ): AgentCollaborationExecutionPlan {
   if (definition.status !== 'published') throw new Error('只能从已发布的交付契约启动协作');
   const agentById = new Map(availableAgents.map((agent) => [agent.id, agent]));
-  const issues = validateAgentCollaboration(definition, new Set(agentById.keys()), capabilities);
+  const issues = validateAgentCollaboration(definition, new Set(agentById.keys()), capabilities, purpose);
   if (issues.length > 0) { throw new AgentCollaborationValidationError(issues); }
   const invalidAgent = definition.deliveries.find((delivery) => {
     const type = agentById.get(delivery.agentId)?.agentType;
@@ -73,6 +75,7 @@ export function buildAgentCollaborationExecutionPlan(
       title: delivery.title,
       artifactName: delivery.artifactName,
       artifactPath: delivery.artifactPath?.trim() || undefined,
+      ...(delivery.artifactDisplay === undefined ? {} : { artifactDisplay: delivery.artifactDisplay }),
       externalInputs: delivery.externalInputs ?? [],
       dependsOn: delivery.dependsOn,
       ...(delivery.execution === undefined ? {} : { execution: { ...delivery.execution } }),

@@ -17,6 +17,7 @@ export interface StandaloneWorkItemPlan {
   readonly inputArtifactRefs: readonly string[];
   readonly outputArtifactRef: string;
   readonly artifactPath?: string;
+  readonly artifactDisplay?: CollaborationPlanStep['artifactDisplay'];
   readonly criteria: CollaborationPlanStep['criteria'];
   readonly requiresHitl: boolean;
   readonly approverName?: string;
@@ -135,6 +136,13 @@ export interface StandaloneWorkItemState extends StandaloneWorkItemPlan {
 }
 
 export interface StandaloneRunOperation {
+  /** Only the submitting operation owns the file identity. Evidence may be a different, short text. */
+  readonly artifact?: {
+    readonly version: string;
+    readonly digest: string;
+    readonly bytes: number;
+    readonly evidenceHash: string;
+  };
   readonly operationId: string;
   readonly kind: 'claim' | 'confirm' | 'submit' | 'decision' | 'failure' | 'materialize' | 'collection'
     | 'item-claim' | 'item-confirm' | 'item-submit' | 'item-issue' | 'item-reconcile' | 'item-resume' | 'item-resume-revoked' | 'batch-stop';
@@ -209,6 +217,7 @@ export function planStandaloneWorkItems(binding: AgentCollaborationRunBinding): 
       inputArtifactRefs: step.dependsOn.map((parent) => `artifact:${binding.runId}:${parent}`),
       outputArtifactRef: `artifact:${binding.runId}:${step.deliveryId}`,
       artifactPath: step.artifactPath,
+      ...(step.artifactDisplay === undefined ? {} : { artifactDisplay: step.artifactDisplay }),
       criteria: step.criteria,
       requiresHitl: step.requiresHitl,
       approverName: step.approverName,

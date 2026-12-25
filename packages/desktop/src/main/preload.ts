@@ -13,6 +13,7 @@ import type {
 import {
   IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult,
   type StandaloneBatchProgressCommand, type StandaloneBatchProgressReply,
+  type StandaloneDeliverablesCommand, type StandaloneDeliverablesReply,
 } from './ipc-protocol';
 
 type IpcListener = (...args: unknown[]) => void;
@@ -84,6 +85,7 @@ function subscribeAssistant(
 
 function assertGenericChannel(channel: string): void {
   if (typeof channel !== 'string' || channel === IPC_CHANNELS.COLLAB_WORKER_SESSION_READ
+    || channel === IPC_CHANNELS.COLLAB_DELIVERABLES_READ
     || channel === IPC_CHANNELS.COLLAB_BATCH_PROGRESS_READ
     || channel === IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH) {
     throw new Error('Unsupported IPC channel');
@@ -93,6 +95,14 @@ function assertGenericChannel(channel: string): void {
 const electronApi = {
   isElectron: true,
   collaboration: {
+    async readStandaloneDeliverables(command: StandaloneDeliverablesCommand): Promise<StandaloneDeliverablesReply> {
+      if (arguments.length !== 1) return { status: 'unavailable' };
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_DELIVERABLES_READ, command);
+      } catch {
+        return { status: 'unavailable' };
+      }
+    },
     async readStandaloneBatchProgress(command: StandaloneBatchProgressCommand): Promise<StandaloneBatchProgressReply> {
       if (arguments.length !== 1) return { status: 'unavailable' };
       try {

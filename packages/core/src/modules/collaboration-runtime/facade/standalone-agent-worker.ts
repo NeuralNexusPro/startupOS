@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
+import { deliverySummary } from './standalone-delivery-file';
 import { writeStandaloneSummary } from './standalone-batch-files';
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
@@ -330,7 +331,7 @@ async function executeWorker(
       await recorder.flush(messages);
     }
     await writeStandaloneSummary(artifactRoot, artifactPath, report, recheck);
-    return { sessionId, evidenceText: report };
+    return { sessionId, evidenceText: deliverySummary(item, report) };
   }
   const original = inputs.length ? [...agent.getTools()] : undefined;
   const unsubscribe = agent.subscribe(recorder.observe);

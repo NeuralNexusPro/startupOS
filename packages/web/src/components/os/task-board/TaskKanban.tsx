@@ -2,7 +2,7 @@ import { AlertCircle, Bot, CheckCircle2, Circle, Clock3, Database, FileText, Fol
 
 import { expiredTask, type BoardRun, type BoardTask } from '@/services/agent-collaboration/board';
 
-import { lane, mainLane, type Card, type Lane, type MainTask } from './boardTasks';
+import { batchCounts, batchStatus, lane, mainLane, type Card, type Lane, type MainTask } from './boardTasks';
 
 const columns = [
   { id: 'todo', title: '待执行', icon: Circle, color: 'text-muted-foreground' },
@@ -12,15 +12,17 @@ const columns = [
   { id: 'attention', title: '需处理', icon: AlertCircle, color: 'text-destructive' },
 ] as const;
 
-export function taskStatus(task: BoardTask): string {
+export function taskStatus(task: BoardTask, unconfirmed?: number): string {
   switch (task.status) {
     case 'planned': return '等待上游';
     case 'assigned': return '已分配';
     case 'pending': return '等待执行';
-    case 'running': return expiredTask(task) ? '执行超时' : '执行中';
+    case 'running': return batchStatus(task, unconfirmed)?.label ?? (expiredTask(task) ? '执行超时' : '执行中');
     case 'verifying': return '待自动验证';
     case 'reported': return '待 Supervisor 验收';
-    case 'waiting_hitl': return task.acceptance ? `等待${task.acceptance.approverName}确认` : '待人工确认';
+    case 'waiting_hitl':
+      if (task.standalone?.items) { return '已生成，待验收'; }
+      return task.acceptance ? `等待${task.acceptance.approverName}确认` : '待人工确认';
     case 'revision':
       if (task.standalone?.failureReason) {return '执行失败';}
       return task.standalone?.approval?.decision === 'reject' ? '已驳回' : '退回修改';
@@ -46,6 +48,7 @@ export function runLabel(run: BoardRun): string {
 }
 
 interface Props {
+  unconfirmed?: number;
   items: (MainTask | Card)[];
   onOpen: (parent: MainTask) => void;
   query: string;
@@ -62,7 +65,26 @@ function cardAction(task: BoardTask): string | undefined {
   return undefined;
 }
 
-const DeliveryCard = ({ card, selected, selectedRef, onSelect }: Pick<Props, 'onSelect' | 'selected' | 'selectedRef'> & { card: Card }): React.ReactElement => {
+const countLabels = {
+  total: '总数', submitted: '已交付', pending: '排队', running: '执行中',
+  needs_input: '待补料', failed: '失败', unknown: '待核对', canceled: '取消',
+} as const;
+
+export const BatchCounts = ({ task, withStatus }: { task: BoardTask; withStatus?: boolean }): React.ReactElement | null => {
+  const counts = batchCounts(task);
+  if (!counts) { return null; }
+  return <>
+    {withStatus && <span>{taskStatus(task)}</span>}
+    <span className="grid grid-cols-2 gap-x-2 gap-y-1 text-xs tabular-nums text-muted-foreground" aria-label="逐项进度">
+      {(Object.keys(countLabels) as (keyof typeof countLabels)[]).map(key =>
+        <span key={key} className={counts[key] && ['failed', 'unknown', 'needs_input'].includes(key) ? 'font-medium text-yellow-600' : undefined}>
+          {countLabels[key]} {counts[key]}
+        </span>)}
+    </span>
+  </>;
+};
+
+const DeliveryCard = ({ card, selected, selectedRef, onSelect, unconfirmed }: Pick<Props, 'unconfirmed' | 'onSelect' | 'selected' | 'selectedRef'> & { card: Card }): React.ReactElement => {
   const { task, source, run, key } = card;
   const Source = run && !task.projectId ? GitBranch : FolderKanban;
   const issue = task.standalone?.failureReason ?? task.failure?.reason;
@@ -77,11 +99,12 @@ const DeliveryCard = ({ card, selected, selectedRef, onSelect }: Pick<Props, 'on
     <span className="line-clamp-3 break-words text-sm font-semibold leading-5">{task.title}</span>
     {issue && <span className="line-clamp-2 break-words text-xs text-destructive">{issue}</span>}
     <span className="flex flex-wrap items-center gap-1.5 text-xs">
-      <span className="rounded-md bg-secondary px-1.5 py-0.5 text-secondary-foreground">{taskStatus(task)}</span>
+      <span className="rounded-md bg-secondary px-1.5 py-0.5 text-secondary-foreground">{taskStatus(task, unconfirmed)}</span>
       {action && <span className="ml-auto font-medium text-primary group-hover:underline">{action}</span>}
       {Boolean(task.artifacts?.length) && <span className="inline-flex items-center gap-1"><FileText className="size-3" />{task.artifacts.length} 个产物</span>}
       {Boolean(task.dataChanges?.length) && <span className="inline-flex items-center gap-1"><Database className="size-3" />{task.dataChanges.length} 条数据</span>}
     </span>
+    <BatchCounts task={task} />
     <span className="flex items-center gap-1.5 border-t border-border/70 pt-2 text-[11px] text-muted-foreground">
       <Bot aria-hidden className="size-3.5 shrink-0" />
       <span className="min-w-0 flex-1 truncate" title={agent}>{agent}</span>
@@ -120,6 +143,7 @@ const MainTaskCard = ({ parent, onOpen, onSelect, selected, selectedRef }: Omit<
       className="flex w-full items-center gap-2 border-t border-border bg-muted/30 px-3 py-2 text-left text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="min-w-0 flex-1">
         <span className="block truncate">{current.task.title}</span>
+        <BatchCounts task={current.task} withStatus />
         <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{current.task.agentName || current.task.assignedTo || '待分配'}</span>
       </span>
       {action && <span className="shrink-0 text-primary">{action}</span>}
@@ -133,7 +157,7 @@ function matches({ task, source, run }: Card, search: string): boolean {
     .some(value => value?.toLowerCase().includes(search));
 }
 
-export const TaskKanban = ({ items, query, onOpen, onSelect, selected, selectedRef }: Props): React.ReactElement => {
+export const TaskKanban = ({ items, query, onOpen, onSelect, selected, selectedRef, unconfirmed }: Props): React.ReactElement => {
   const search = query.trim().toLowerCase();
   const groups: Record<Lane, (MainTask | Card)[]> = { todo: [], active: [], review: [], done: [], attention: [] };
   for (const item of items) {
@@ -141,7 +165,7 @@ export const TaskKanban = ({ items, query, onOpen, onSelect, selected, selectedR
       if (!search || item.title.toLowerCase().includes(search) || item.children.some(child => matches(child, search))) {
         groups[mainLane(item)].push(item);
       }
-    } else if (!search || matches(item, search)) {groups[lane(item.task)].push(item);}
+    } else if (!search || matches(item, search)) {groups[lane(item.task, unconfirmed)].push(item);}
   }
   return <section aria-label="交付看板" tabIndex={0}
     className="flex min-h-0 flex-1 snap-x snap-proximity gap-3 overflow-x-auto overscroll-x-contain scroll-px-3 p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(max-height:440px)]:p-1.5">
@@ -157,7 +181,7 @@ export const TaskKanban = ({ items, query, onOpen, onSelect, selected, selectedR
         </header>
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-0.5">
           {tasks.map(card => 'children' in card ? <MainTaskCard key={card.key} parent={card} onOpen={onOpen} onSelect={onSelect} selected={selected} selectedRef={selectedRef} />
-            : <DeliveryCard key={card.key} card={card} selected={selected} selectedRef={selectedRef} onSelect={onSelect} />)}
+            : <DeliveryCard unconfirmed={unconfirmed} key={card.key} card={card} selected={selected} selectedRef={selectedRef} onSelect={onSelect} />)}
           {!tasks.length && <p className="rounded-lg border border-dashed border-border px-2 py-5 text-center text-xs text-muted-foreground">{query.trim() ? '无匹配任务' : '暂无任务'}</p>}
         </div>
       </section>;

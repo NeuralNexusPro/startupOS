@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, vi } from 'vitest';
 
 import {
-  getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
+  getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration, type ArtifactDisplay,
 } from '../../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { CollaborationExecutionStore } from '../contract-execution';
@@ -36,7 +36,10 @@ beforeAll(async () => {
   await publish(definitionId, 4);
 });
 
-async function publish(definitionId: string, maxConcurrency: number, parallelReview = false, review?: 'parent' | 'sibling') {
+async function publish(
+  definitionId: string, maxConcurrency: number, parallelReview = false, review?: 'parent' | 'sibling' | 'html',
+  rowDisplay?: ArtifactDisplay,
+) {
   await saveAgentCollaboration({
     id: definitionId, name: '建模', goal: '建模', finalDeliverable: '模型', status: 'draft',
     deliveries: ['dispatch', 'model', 'report', ...(review === 'sibling' ? ['review'] : [])].map((name, i, ids) => ({
@@ -44,6 +47,10 @@ async function publish(definitionId: string, maxConcurrency: number, parallelRev
       dependsOn: i ? [ids[i - 1]!] : [], requiresHitl: false, artifactPath: `output/${name}.json`,
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency } } : {}),
+      ...(name === 'model' && rowDisplay ? {
+        artifactDisplay: rowDisplay, artifactPath: rowDisplay === 'markdown' ? 'output/model.md' : 'output/model.html',
+      } : {}),
+      ...(review === 'html' && name === 'report' ? { artifactPath: 'output/report.html', artifactDisplay: 'html' as const } : {}),
       ...(review === 'parent' && name === 'model' ? { requiresHitl: true, approverName: '审核员' } : {}),
       ...(review === 'sibling' && name === 'report' ? { dependsOn: ['model', 'review'] } : {}),
       ...(name === 'review' || parallelReview && name === 'report'
@@ -70,9 +77,13 @@ async function* bytes(value: Buffer) {
   yield value.subarray(2);
 }
 
-async function fixture(count = 20, maxConcurrency = 4, parallelReview = false, review?: 'parent' | 'sibling') {
-  const definitionId = maxConcurrency === 4 && !parallelReview && !review ? 'flow' : `flow-${randomUUID()}`;
-  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview, review);
+async function fixture(
+  count = 20, maxConcurrency = 4, parallelReview = false, review?: 'parent' | 'sibling' | 'html',
+  rowDelivery?: { display?: ArtifactDisplay; files: Record<string, string> },
+) {
+  const rowFiles = rowDelivery?.files;
+  const definitionId = maxConcurrency === 4 && !parallelReview && !review && !rowDelivery?.display ? 'flow' : `flow-${randomUUID()}`;
+  if (definitionId !== 'flow') await publish(definitionId, maxConcurrency, parallelReview, review, rowDelivery?.display);
   const inputRoot = path.join(root, randomUUID());
   const names = ['A/01.dwg', 'B/01.dwg', ...Array.from({ length: 18 }, (_, i) => `A/${i + 2}.dwg`)].slice(0, count);
   const inputs = names.map((_, i) => Buffer.alloc(i === 0 ? 300_001 : 20, 65 + i));
@@ -168,8 +179,10 @@ async function fixture(count = 20, maxConcurrency = 4, parallelReview = false, r
       expect(JSON.stringify(params)).not.toContain(inputRoot);
       const data = await collect(params.readInput());
       expect(data.equals(inputs[i]!)).toBe(true);
-      const outputs = await Promise.all(['glb', 'step'].map(ext =>
-        params.writeOutput(`01.${ext}`, bytes(Buffer.concat([Buffer.from(ext), data])))));
+      const outputs = rowFiles
+        ? await Promise.all(Object.entries(rowFiles).map(([name, body]) => params.writeOutput(name, bytes(Buffer.from(body)))))
+        : await Promise.all(['glb', 'step'].map(ext =>
+          params.writeOutput(`01.${ext}`, bytes(Buffer.concat([Buffer.from(ext), data])))));
       return { content: [{ type: 'text' as const, text: inputRoot + sessionId }], details: { source, input, outputs } };
     };
     pi.execute.mockImplementation(runTool);

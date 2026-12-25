@@ -1,9 +1,29 @@
 import type {
-  AgentCollaborationDefinition, CollaborationDelivery, CollaborationExecutionCapabilities,
-  CollaborationValidationIssue, DeliveryExecution,
+  AgentCollaborationDefinition, ArtifactDisplay, CollaborationDelivery, CollaborationExecutionCapabilities,
+  CollaborationValidationIssue, CollaborationValidationPurpose, DeliveryExecution,
 } from './types';
 
 export const collaborationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+
+/** Reserved runtime directories contain private receipts, not user deliverables. */
+export function isDeliveryArtifactPath(relative: string): boolean {
+  return !/[\\:?#\p{Cc}]/u.test(relative) && !/^(?:\.items|\.batch|evidence)(?:\/|$)/i.test(relative)
+    && !relative.split('/').some(part => !part || part !== part.trim() || part.endsWith('.'));
+}
+
+/** Before display preferences, only automatic file checks constrained paths and reserved their names. */
+function isLegacyCheckedPath(relative: string): boolean {
+  return !/[\\:]/.test(relative) && !relative.split('/').some(part => !part || part === '.' || part === '..');
+}
+
+/** Format hint only. Preview still requires an explicit matching preference. */
+export function suggestArtifactDisplay(relative: string): ArtifactDisplay {
+  const file = relative.trim();
+  if (!isDeliveryArtifactPath(file)) return 'default';
+  if (/\.html?$/i.test(file)) return 'html';
+  if (/\.(?:md|markdown)$/i.test(file)) return 'markdown';
+  return 'default';
+}
 
 function hasOwn<K extends string>(value: object, key: K): value is Record<K, unknown> {
   return Object.hasOwn(value, key);
@@ -103,6 +123,7 @@ export function validateAgentCollaboration(
   definition: AgentCollaborationDefinition,
   availableAgentIds: ReadonlySet<string>,
   capabilities?: CollaborationExecutionCapabilities,
+  purpose: CollaborationValidationPurpose = 'current',
 ): CollaborationValidationIssue[] {
   const issues: CollaborationValidationIssue[] = [];
   const add = (path: string, message: string): void => { issues.push({ path, message }); };
@@ -116,6 +137,9 @@ export function validateAgentCollaboration(
     && capabilities?.permitsBatch && !capabilities.permitsBatch(definition)) {
     add('deliveries', '此流程与本机授权的批量工具或交接顺序不匹配');
   }
+  const legacyPaths = purpose === 'inspect-frozen' && definition.status === 'published'
+    && definition.deliveries.every(delivery => delivery.artifactDisplay === undefined);
+  const validPath = legacyPaths ? isLegacyCheckedPath : isDeliveryArtifactPath;
   const artifactPaths = new Set<string>();
   for (const [index, delivery] of definition.deliveries.entries()) {
     const prefix = `deliveries[${index}]`;
@@ -129,13 +153,20 @@ export function validateAgentCollaboration(
     }
     if ((delivery.externalInputs ?? []).some((input) => !input.trim())) add(`${prefix}.externalInputs`, '外部输入不能为空');
     if (delivery.criteria.length === 0) add(`${prefix}.criteria`, '请定义完成标准');
-    if (delivery.criteria.some((criterion) => criterion.check === 'artifact_exists')) {
-      const artifactPath = delivery.artifactPath?.trim() ?? '';
-      const segments = artifactPath.split('/');
-      if (!artifactPath || artifactPath.includes('\\') || artifactPath.includes(':')
-        || segments.some((segment) => segment === '..' || segment === '.' || !segment)) {
-        add(`${prefix}.artifactPath`, '自动检查需要安全的产物相对路径');
+    const display = delivery.artifactDisplay;
+    const preview = display === 'html' || display === 'markdown';
+    if (display !== undefined && !preview && display !== 'default') {
+      add(`${prefix}.artifactDisplay`, '请选择有效的交付物展示方式');
+    }
+    const artifactPath = delivery.artifactPath?.trim() ?? '';
+    const fileRequired = delivery.criteria.some((criterion) => criterion.check === 'artifact_exists');
+    if (fileRequired || preview || (!legacyPaths && artifactPath)) {
+      if (!validPath(artifactPath)) {
+        add(`${prefix}.artifactPath`, preview ? '预览需要安全的产物相对路径' : '自动检查需要安全的产物相对路径');
       } else {
+        if (preview && display !== suggestArtifactDisplay(artifactPath)) {
+          add(`${prefix}.artifactDisplay`, '展示方式与产物文件扩展名不匹配');
+        }
         const key = artifactPath.toLocaleLowerCase();
         if (artifactPaths.has(key)) add(`${prefix}.artifactPath`, '产物路径不能与其他交付任务重复');
         artifactPaths.add(key);

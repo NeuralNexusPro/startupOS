@@ -2,13 +2,15 @@
 
 import { useLayoutEffect, useRef, useState } from 'react';
 
-import { ArrowLeft, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 
 import { observeBatch, type BatchSelection, type BatchState } from '@/services/batch-progress';
 import { connectBatchViewer, type BatchSavePrompt, type BatchViewer } from '@/services/batch-viewer';
 import { batchViewerRoute, loadedAgentViewer } from '@/services/conversation-workbench';
 
 import { Button } from '@/components/ui/button';
+
+import { ReadOnlyWorkbenchHeader } from './ReadOnlyWorkbenchHeader';
 
 export interface BatchWorkbenchProps {
   batch: BatchSelection;
@@ -100,13 +102,11 @@ export const BatchWorkbench = ({ batch, title, onBack }: BatchWorkbenchProps): J
       event.stopPropagation();
       onBack();
     }}>
-    <header className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-      <Button autoFocus size="sm" variant="ghost" onClick={onBack}><ArrowLeft aria-hidden="true" className="mr-1 size-4" />返回任务详情</Button>
-      <h2 className="min-w-0 flex-1 truncate text-sm font-bold">{title} · 只读</h2>
+    <ReadOnlyWorkbenchHeader title={title} onBack={onBack}>
       <Button size="icon" variant="ghost" aria-label="刷新批次工作台" onClick={() => setReload(value => value + 1)}>
         <RefreshCw aria-hidden="true" className="size-4" />
       </Button>
-    </header>
+    </ReadOnlyWorkbenchHeader>
     <BatchPage key={reload} batch={batch} onBack={onBack} />
   </aside>;
 };

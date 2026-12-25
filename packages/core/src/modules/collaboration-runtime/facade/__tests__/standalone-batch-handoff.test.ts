@@ -10,6 +10,7 @@ import { FileCollaborationMutationLock, type CollaborationMutationLockPort } fro
 import {
   buildStandaloneWorkerPrompt, originOSStandaloneWorker, standaloneWorkerSessionId, type StandaloneWorkerRequest,
 } from '../standalone-agent-worker';
+import { readStandaloneDeliverables, readStandaloneDeliverableFile } from '../index';
 import { standaloneBatchCollection } from '../standalone-batch-collection';
 import { writeStandaloneSummary } from '../standalone-batch-files';
 import { standaloneBatchDecisionPayloadHash } from '../standalone-batch-handoff';
@@ -26,7 +27,7 @@ import { collect, fixture, root, sha, userId } from './standalone-item-fixture';
 
 const rows = (ledger: StandaloneRunLedger) => ledger.workItems[1]!.batch!.items;
 
-async function setup(count = 2, review?: 'parent' | 'sibling') {
+async function setup(count = 2, review?: 'parent' | 'sibling' | 'html') {
   const f = await fixture(count, 4, false, review);
   const { runId, scope: { definitionId } } = f.materialized;
   const target = { definitionId, runId };
@@ -209,11 +210,11 @@ describe('ACB.10-C5 仅机器检查的自动交接', () => {
     } finally { for (const child of children) child.kill(); }
   });
 
-  it.each(['ok', 'revoked', 'extra', 'empty', 'long', 'text'] as const)(
+  it.each(['ok', 'html', 'revoked', 'extra', 'empty', 'long', 'text'] as const)(
     '受信汇总工具通过 Pi 唯一回执与集合复核后发布，结果 %s', async mode => {
-      const f = await setup(1);
+      const f = await setup(1, mode === 'html' ? 'html' : undefined);
       await f.submitAll();
-      const report = '# 汇总\n已核对全部交付文件。\n';
+      const report = mode === 'html' ? '<!doctype html><html><body>已核对全部</body></html>' : '# 汇总\n已核对全部交付文件。\n';
       const file = path.join(f.artifacts, f.report.artifactPath!);
       let pi: Awaited<ReturnType<typeof installAgent>> | undefined;
       let input: StandaloneBatchUpstream | undefined;
@@ -242,7 +243,18 @@ describe('ACB.10-C5 仅机器检查的自动交接', () => {
       expect(pi!.session.getTools()).toEqual(pi!.tools);
       expect(JSON.stringify(pi!.pi.state.messages)).not.toMatch(/PRIVATE_CONTENT|file-[a-f0-9]{64}|已核对全部|read_batch_collection/);
       await expect(input!.recheck()).rejects.toThrow();
-      if (mode === 'ok') {
+      if (mode === 'html') {
+        expect(result.status).toBe('completed');
+        const access = { ...f.target, userId, authorize: async () => true };
+        const query = { ...f.target, workItemId: f.report.id };
+        expect(await readFile(file, 'utf8')).toBe(report);
+        expect((await f.board()).at(-1)?.output).not.toContain('<html>');
+        const view = await readStandaloneDeliverables(access, query);
+        if (view.status !== 'available') throw new Error('缺少汇总交付');
+        const read = await readStandaloneDeliverableFile(access, { ...query, ref: view.files[0]!.ref, purpose: 'preview' });
+        expect(read.status === 'available' && Buffer.from(read.bytes).toString()).toBe(report);
+        expect(f.execute).toHaveBeenCalledTimes(1);
+      } else if (mode === 'ok') {
         expect(result.status).toBe('completed');
         expect(await readFile(file, 'utf8')).toBe(report);
         expect(await f.store.readStandaloneEvidence(f.target.definitionId, result.runId, f.report.id)).toBe(report);

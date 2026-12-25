@@ -5,8 +5,14 @@ import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneSummaryRetryRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
   StandaloneBoardHost, StandaloneItemAnswer, StandaloneItemLocator,
+  StandaloneDeliverableFileQuery, StandaloneDeliverableFileResult, StandaloneDeliverablesQuery, StandaloneDeliverablesResult,
   StandaloneItemHistoryQuery, StandaloneItemHistoryResult, StandaloneItemResumeReceipt, StandaloneItemResumeRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
+
+export type StandaloneDeliverablesCommand =
+  | { action: 'list'; query: StandaloneDeliverablesQuery }
+  | { action: 'file'; query: StandaloneDeliverableFileQuery };
+export type StandaloneDeliverablesReply = StandaloneDeliverablesResult | StandaloneDeliverableFileResult;
 
 export type StandaloneBatchProgressCommand =
   | { action: 'progress'; query: StandaloneBatchProgressQuery }
@@ -207,6 +213,7 @@ export const IPC_CHANNELS = {
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
   COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
+  COLLAB_DELIVERABLES_READ: 'collaboration:deliverables:read',
   COLLAB_BATCH_PROGRESS_READ: 'collaboration:batch-progress:read',
   COLLAB_STANDALONE_BATCH_DISPATCH: 'collaboration:standalone-batch:dispatch',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',

@@ -16,6 +16,7 @@ import type {
 } from "./contract-execution-types";
 import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
 import type { StandaloneBatchItem } from './standalone-work-item-plan';
+import { hasStandaloneFileDelivery } from './standalone-batch-ledger';
 import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
@@ -60,6 +61,8 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
     /** Lookup keys only. Resolve sessions and revalidate file availability through the scoped readers. */
     items?: readonly StandaloneBoardItem[];
     artifactName: string;
+    hasFileDelivery?: true;
+    artifactDisplay?: import('../../../lib/features/agent-collaboration').ArtifactDisplay;
     criteria: readonly string[];
     upstream: readonly string[];
     downstream: readonly string[];
@@ -194,7 +197,7 @@ async function standaloneGroup(
     let evidenceFailure: string | undefined;
     if (detail && item.workerReceipt) {
       try { evidence = await store.readStandaloneEvidence(definitionId, runId, item.id); }
-      catch (error) { evidenceFailure = error instanceof Error ? error.message : '交付证据无法读取'; }
+      catch { evidenceFailure = '交付证据无法读取'; }
     }
     return {
       id: item.id, title: delivery?.title ?? item.deliveryId,
@@ -223,6 +226,8 @@ async function standaloneGroup(
         ...(item.leaseExpiresAt ? { leaseExpiresAt: item.leaseExpiresAt } : {}),
         ...(item.failureReason || item.machineReceipt?.reason ? { failureReason: item.failureReason ?? item.machineReceipt?.reason } : {}),
         artifactName: delivery?.artifactName ?? item.deliveryId,
+        ...(hasStandaloneFileDelivery(run, item) ? { hasFileDelivery: true as const } : {}),
+        ...(item.artifactDisplay ? { artifactDisplay: item.artifactDisplay } : {}),
         criteria: item.criteria.map((criterion) => criterion.description), upstream, downstream,
         ...(item.workerReceipt ? { evidenceHash: item.workerReceipt.evidenceHash } : {}),
         ...(item.machineReceipt ? { machineCheck: item.machineReceipt.status } : {}),

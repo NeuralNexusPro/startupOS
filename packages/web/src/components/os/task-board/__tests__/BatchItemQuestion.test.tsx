@@ -104,7 +104,9 @@ function mount(): {
   });
   render(<SupervisorTaskBoardWindow initialRun={ref} />);
   async function open(): Promise<void> {
-    fireEvent.click(await screen.findByRole('button', { name: /逐项校对/ }));
+    // The stop count moves the card to the column for pending verification.
+    const name = state.stopped ? /逐项校对.*取消中/ : /逐项校对/;
+    fireEvent.click(await screen.findByRole('button', { name }));
     await screen.findByLabelText('第 1 项历史尝试');
   }
   const advance = (): void => { task.standalone!.runRevision = ++run.revision; };

@@ -30,7 +30,7 @@ interface Props {
 type Panel = 'list' | 'goals' | 'issues' | 'runs' | null;
 const fields = { name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物' } as const;
 const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2 focus-visible:outline-ring';
-const hasInlineIssue = ({ path }: Issue): boolean => /^deliveries\[\d+\]\.(execution\.(mode|maxConcurrency)|dependsOn)$/.test(path);
+const hasInlineIssue = ({ path }: Issue): boolean => /^deliveries\[\d+\]\.(execution\.(mode|maxConcurrency)|dependsOn|artifactPath|artifactDisplay)$/.test(path);
 
 const Runs = ({ definition, onOpenTaskBoard, supportsForEach }: Pick<Props, 'onOpenTaskBoard'> & {
   definition: Definition; supportsForEach: boolean;

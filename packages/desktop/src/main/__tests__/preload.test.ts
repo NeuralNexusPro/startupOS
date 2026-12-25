@@ -37,7 +37,7 @@ describe('preload', () => {
     const denied = { status: 'unavailable' };
     invoke.mockResolvedValueOnce(denied);
     expect(Object.keys(collaboration).sort()).toEqual([
-      'dispatchStandaloneBatch', 'readStandaloneBatchProgress', 'readStandaloneWorkerSession',
+      'dispatchStandaloneBatch', 'readStandaloneBatchProgress', 'readStandaloneDeliverables', 'readStandaloneWorkerSession',
     ]);
     expect(await collaboration.readStandaloneWorkerSession(query)).toEqual(denied);
     expect(invoke).toHaveBeenCalledWith(channel, query);
@@ -51,6 +51,30 @@ describe('preload', () => {
     expect(await collaboration.readStandaloneWorkerSession(query)).toEqual(denied);
     await generic.invoke(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId: 'reader' });
     expect(invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId: 'reader' });
+  });
+
+  it('ACB.10-C9/C10 交付物专用通道只传一个命令，保留原始字节，拒绝通用 IPC', async () => {
+    const api = await loadPreloadApi();
+    const { readStandaloneDeliverables } = api['collaboration'] as {
+      readStandaloneDeliverables(...args: unknown[]): Promise<unknown>;
+    };
+    const generic = api['ipcRenderer'] as ElectronBridge['ipcRenderer'];
+    const channel = IPC_CHANNELS.COLLAB_DELIVERABLES_READ;
+    const query = { definitionId: 'flow', runId: 'run', workItemId: 'run:report' };
+    const file = { ref: 'delivery-1234567890123-' + 'a'.repeat(64) };
+    const list = { action: 'list', query };
+    const read = { action: 'file', query: { ...query, ...file, purpose: 'download' } };
+    const result = { status: 'available', file, bytes: new Uint8Array([0, 255]) };
+    invoke.mockResolvedValueOnce({ status: 'available', files: [file] }).mockResolvedValueOnce(result);
+    expect(await readStandaloneDeliverables(list)).toEqual({ status: 'available', files: [file] });
+    expect(await readStandaloneDeliverables(read)).toEqual(result);
+    expect(await readStandaloneDeliverables(read, { path: '/private' })).toEqual({ status: 'unavailable' });
+    await expect(generic.invoke(channel, read)).rejects.toThrow('Unsupported IPC channel');
+    expect(() => generic.send(channel, read)).toThrow('Unsupported IPC channel');
+    expect(() => generic.on(channel, vi.fn())).toThrow('Unsupported IPC channel');
+    expect(invoke.mock.calls).toEqual([[channel, list], [channel, read]]);
+    invoke.mockRejectedValueOnce(new Error('/private/ledger.json'));
+    expect(await readStandaloneDeliverables(read)).toEqual({ status: 'unavailable' });
   });
 
   it('ACB.10-C6 allows exactly one batch read argument and blocks every generic IPC entry', async () => {

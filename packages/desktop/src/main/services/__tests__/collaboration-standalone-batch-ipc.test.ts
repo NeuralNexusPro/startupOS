@@ -8,12 +8,16 @@ import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai'
 import type { BrowserWindow } from 'electron';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  StandaloneItemRecoveryTicket, StandaloneItemSessionReader, StandaloneRunLedger, StandaloneSupplementScope,
+  StandaloneDeliverablesQuery, StandaloneItemRecoveryTicket, StandaloneItemSessionReader, StandaloneRunLedger, StandaloneSupplementScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
-import { IPC_CHANNELS as IPC, type StandaloneBatchCommand, type StandaloneBatchResult } from '../../ipc-protocol';
+import {
+  IPC_CHANNELS as IPC, type StandaloneBatchCommand, type StandaloneBatchResult, type StandaloneDeliverablesReply,
+} from '../../ipc-protocol';
 import type { DesktopBatchOptions } from '../collaboration-standalone-batch-ipc';
+import type { DesktopDeliverablesViewer } from '../collaboration-deliverables-ipc';
 import type { DesktopProofStorage } from '../collaboration-standalone-recovery';
 import { controlledTools } from './collaboration-batch-tools';
+import { createReport, html } from './collaboration-report';
 
 vi.mock('@originos/pi-agent-adapter/ai', async importOriginal => ({
   ...await importOriginal<typeof import('@originos/pi-agent-adapter/ai')>(), getModel: vi.fn(), streamSimple: vi.fn(),
@@ -23,7 +27,8 @@ vi.mock('@originos/pi-agent-adapter/ai', async importOriginal => ({
 
 const rendererUrl = 'http://127.0.0.1:3111/';
 const channel = IPC.COLLAB_STANDALONE_BATCH_DISPATCH;
-const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<StandaloneBatchResult>>();
+type Handler<T> = (event: unknown, ...args: unknown[]) => Promise<T>;
+const handlers = new Map<string, Handler<unknown>>();
 const windows: TestWindow[] = [];
 // Simulate the OS credential service only. No in-memory journal survives a service restart.
 const storage: DesktopProofStorage = {
@@ -63,15 +68,15 @@ class TestWindow extends EventEmitter {
   async loadURL(url: string) { this.webContents.mainFrame = { url, origin: new URL(url).origin, detached: false }; }
 }
 
-async function start(grant?: DesktopBatchOptions) {
+async function start(grant?: DesktopBatchOptions, currentViewer?: DesktopDeliverablesViewer) {
   handlers.clear();
   const { ElectronWindowManager } = await import('../../window-manager');
   const { CollaborationService } = await import('../collaboration-service');
   const manager = new ElectronWindowManager({ rendererUrl });
   const home = new TestWindow();
   manager.setMainWindow(home as unknown as BrowserWindow);
-  const service = new CollaborationService(event => manager.isTaskBoardSender(event), { storage, grant });
-  const invoke = handlers.get(channel)!;
+  const service = new CollaborationService(event => manager.isTaskBoardSender(event), { storage, grant, currentViewer });
+  const invoke = handlers.get(channel) as Handler<StandaloneBatchResult>;
   const dispatch = (command: unknown, win = home) => invoke(win.event(), command);
   async function board() {
     await handlers.get(IPC.WINDOW_CREATE)!(home.event(), {
@@ -85,6 +90,8 @@ async function start(grant?: DesktopBatchOptions) {
 
 async function install(count: number, limit: number, lost?: number, overrides: Partial<DesktopBatchOptions> = {}) {
   const tools = await controlledTools(root, count, lost);
+  // Installation pins the function identity for both execution and subsequent file reads.
+  const authorizeItem = vi.spyOn(tools.dependencies.standaloneItemHost, 'authorize');
   const { agentManager } = await import('@originos/core/lib/features/agent/server');
   vi.spyOn(agentManager, 'getAgent').mockImplementation(tools.getAgent);
   const launches = vi.spyOn(agentManager, 'getOrCreateAgent').mockImplementation(tools.getOrCreateAgent);
@@ -96,7 +103,7 @@ async function install(count: number, limit: number, lost?: number, overrides: P
     onItemStarted: (_: unknown, shutdown: AbortSignal) => { signals.push(shutdown); } };
   const grant = await desktop.service.standaloneBatches.install(options);
   cleanup.push(async () => { tools.finishAll(); await grant.drain(); });
-  return { ...tools, launches, options, grant, signals, capacity, onError };
+  return { ...tools, authorizeItem, launches, options, grant, signals, capacity, onError };
 }
 
 async function executionStore(dependencies?: DesktopBatchOptions['dependencies']) {
@@ -1476,4 +1483,185 @@ describe('ACB.8 原生逐项会话桌面宿主', () => {
       expect(calls).toEqual(['drawings', 'inspect_note', 'ask_user_question', 'save_note']);
     }
   }, 20000);
+});
+
+describe('ACB.10-C9/C10 看板交付物只读 IPC', () => {
+  const unavailable = { status: 'unavailable' };
+  const report = (approverName?: string) => createReport(root, approverName);
+  const list = (query: StandaloneDeliverablesQuery) => ({ action: 'list', query });
+  const invoke = (event: unknown, ...args: unknown[]) =>
+    (handlers.get(IPC.COLLAB_DELIVERABLES_READ) as Handler<StandaloneDeliverablesReply>)(event, ...args);
+  const read = (command: unknown) => invoke(desktop.home.event(), command);
+  async function select(query: StandaloneDeliverablesQuery) {
+    const view = await read(list(query));
+    if (!('files' in view) || !view.files[0]) throw new Error('交付物清单不可用');
+    const file = view.files[0];
+    return { file, command: { action: 'file', query: { ...query, ref: file.ref, purpose: 'preview' } } };
+  }
+
+  it('普通文件只返回清单和选中的原始字节，待审文件独立核对本机审批人，读取不批准', async () => {
+    for (const reviewer of [undefined, '用户']) {
+      const run = await report(reviewer);
+      const before = await run.disk();
+      if (reviewer) {
+        expect(await read(list(run.query))).toEqual(unavailable);
+        desktop.service.dispose();
+        desktop = await start(undefined, () => ({ userId: 'default', approverName: reviewer }));
+      }
+      const { file, command } = await select(run.query);
+      expect(file).toMatchObject({ displayName: 'report.html', artifactDisplay: 'html', state: reviewer ? 'pending_hitl' : 'accepted' });
+      expect(JSON.stringify(file)).not.toMatch(/artifactPath|sessionId|evidence|<!doctype/i);
+      for (const purpose of ['preview', 'download']) {
+        const result = await invoke((await desktop.board()).event(), { ...command, query: { ...command.query, purpose } });
+        expect(result).toEqual({ status: 'available', file, bytes: new Uint8Array(Buffer.from(html)) });
+      }
+      expect(await run.disk()).toEqual(before);
+    }
+    const denied = await report('其他审批人');
+    expect(await read(list(denied.query))).toEqual(unavailable);
+    expect(await read({ action: 'list', query: { ...denied.query, approverName: '其他审批人' } })).toEqual(unavailable);
+  });
+
+  it('查看授权限定具体运行、工作项与用途，不能以预览授权下载', async () => {
+    const run = await report('审核员');
+    const other = await report('审核员');
+    desktop.service.dispose();
+    desktop = await start(undefined, target => {
+      if (target.runId !== run.query.runId || target.workItemId !== run.query.workItemId
+        || target.purpose === 'download') return undefined;
+      return { userId: 'default', approverName: '审核员' };
+    });
+    const { command } = await select(run.query);
+    expect(await read(command)).toMatchObject({ status: 'available' });
+    expect(await read({ ...command, query: { ...command.query, purpose: 'download' } })).toEqual(unavailable);
+    expect(await read(list(other.query))).toEqual(unavailable);
+  });
+
+  it('拒绝额外字段、跨运行、任意路径、伪造窗口和子框架，导航、过期和同长换件后扣留原文件', async () => {
+    const run = await report();
+    const other = await report();
+    const { command, file } = await select(run.query);
+    const event = desktop.home.event();
+    for (const sender of [new TestWindow().event(), { ...event, senderFrame: null },
+      { ...event, senderFrame: { ...event.senderFrame } }]) {
+      expect(await invoke(sender, list(run.query))).toEqual(unavailable);
+      expect(await invoke(sender, command)).toEqual(unavailable);
+    }
+    expect(await invoke(event, command, {})).toEqual(unavailable);
+    const { query } = command;
+    for (const invalid of [
+      null, {}, { action: 'advance', query: run.query }, { ...command, path: run.file }, list(query),
+      ...[{ userId: 'default' }, { sessionId: 'private' }, { path: run.file }, { observerWorkItemId: 'x' },
+        { url: 'file:///' }, { runId: '../outside' }, { ref: run.file }, { purpose: 'execute' }, other.query]
+        .map(extra => ({ ...command, query: { ...query, ...extra } })),
+    ]) expect(await read(invalid)).toEqual(unavailable);
+    const navigating = read(command);
+    await desktop.home.loadURL(rendererUrl);
+    expect(await navigating).toEqual(unavailable);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(file.expiresAt);
+    expect(await read(command)).toEqual(unavailable);
+    clock.mockRestore();
+    await writeFile(run.file, html.replace('本轮', '旧版'));
+    expect(await read(command)).toEqual(unavailable);
+    expect(await read(list(run.query))).toEqual(unavailable);
+  });
+
+  it('Core 读完后切换访问者、撤销审批资格、过期、撤销运行绑定、换根或关停，均不能返回旧响应', async () => {
+    const viewer = { userId: 'default', approverName: '审核员' };
+    desktop.service.dispose();
+    desktop = await start(undefined, () => viewer);
+    const original = facade.readStandaloneDeliverableFile;
+    for (const change of ['user', 'reviewer', 'expiry', 'binding', 'root', 'dispose']) {
+      const run = await report('审核员');
+      const { command, file } = await select(run.query);
+      let verified = false;
+      vi.spyOn(facade, 'readStandaloneDeliverableFile').mockImplementationOnce(async (...args: Parameters<typeof original>) => {
+        const result = await original(...args);
+        verified = result.status === 'available';
+        if (change === 'user') viewer.userId = 'foreign';
+        if (change === 'reviewer') viewer.approverName = '其他用户';
+        if (change === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(file.expiresAt);
+        if (change === 'binding') await rm(path.join(run.folder, 'binding.json'));
+        if (change === 'root') vi.stubEnv('DATA_ROOT', path.join(root, 'switched'));
+        if (change === 'dispose') desktop.service.dispose();
+        return result;
+      });
+      expect(await read(command)).toEqual(unavailable);
+      expect(verified).toBe(true);
+      viewer.userId = 'default';
+      viewer.approverName = '审核员';
+      if (change === 'expiry') vi.mocked(Date.now).mockRestore();
+      vi.stubEnv('DATA_ROOT', root);
+    }
+    expect(handlers.has(IPC.COLLAB_DELIVERABLES_READ)).toBe(false);
+  });
+
+  it('第 2 项先交付即可直接从原行下载，查看不提前发起汇总，也不接受观察节点代查', async () => {
+    const f = await install(2, 2);
+    const run = await submitRequest();
+    f.finish(2);
+    await vi.waitFor(async () => expect(rows(await run.read())[1]?.status).toBe('submitted'));
+    const ledger = await run.read();
+    const { workItemId, itemId } = rows(ledger)[1]!;
+    const row = { definitionId: ledger.scope.definitionId, runId: ledger.runId, workItemId, itemId };
+    const observerWorkItemId = ledger.workItems[2]!.id;
+    const before = await run.disk();
+    const { file, command } = await select(row);
+    expect(await read({ action: 'file', query: { ...command.query, purpose: 'download' } }))
+      .toEqual({ status: 'available', file, bytes: new Uint8Array([50]) });
+    expect(await read(list({ ...row, workItemId: observerWorkItemId }))).toEqual(unavailable);
+    expect(await read({ action: 'list', query: { ...row, observerWorkItemId } })).toEqual(unavailable);
+    expect(await read(list({ ...row, itemId: rows(ledger)[0]!.itemId }))).toEqual(unavailable);
+    expect(await run.disk()).toEqual(before);
+    expect(f.launches.mock.calls.some(([, agent]) => agent === 'reporter')).toBe(false);
+    f.finish(1);
+    await f.grant.drain();
+  });
+
+  it('逐项直接用批量宿主核权，无观察者也能查看，返回前撤销文件或运行授权不交付、不再派发', async () => {
+    let allowed = true;
+    const f = await install(2, 2, undefined, { authorizeRun: () => allowed });
+    f.finishAll();
+    const run = await submitRequest();
+    await f.grant.drain();
+    const ledger = await run.read();
+    const { runId, scope: { definitionId } } = ledger;
+    const { workItemId, itemId } = rows(ledger)[0]!;
+    const row = { definitionId, runId, workItemId, itemId };
+    const summary = { definitionId, runId, workItemId: ledger.workItems[2]!.id };
+    const before = await run.disk();
+    const launches = f.launches.mock.calls.length;
+    const advance = vi.spyOn(facade.StandaloneBoardHost.prototype, 'advance');
+    const authorize = f.authorizeItem.mockClear();
+    const { file, command } = await select(row);
+    expect(file).toMatchObject({ displayName: 'model.glb', state: 'candidate' });
+    expect(await read(command)).toEqual({ status: 'available', file, bytes: new Uint8Array([49]) });
+    const report = await select(summary);
+    expect(await read(report.command)).toEqual({ status: 'unsupported' });
+    const download = { ...report.command, query: { ...report.command.query, purpose: 'download' } };
+    expect(await read(download)).toMatchObject({ status: 'available', file: report.file });
+    const original = facade.readStandaloneDeliverableFile;
+    for (const change of ['file', 'run', 'close']) {
+      let verified = false;
+      vi.spyOn(facade, 'readStandaloneDeliverableFile').mockImplementationOnce(async (...args: Parameters<typeof original>) => {
+        const result = await original(...args);
+        verified = result.status === 'available';
+        if (change === 'file') authorize.mockResolvedValueOnce(null);
+        if (change === 'run') allowed = false;
+        if (change === 'close') f.grant.close();
+        return result;
+      });
+      expect(await read(change === 'run' ? download : command)).toEqual(unavailable);
+      expect(verified).toBe(true);
+      if (change !== 'file') {
+        expect(await read(list(row))).toEqual(unavailable);
+        expect(await read(list(summary))).toEqual(unavailable);
+      }
+      allowed = true;
+    }
+    expect(authorize.mock.calls.every(([, purpose]) => purpose === 'read')).toBe(true);
+    expect(await run.disk()).toEqual(before);
+    expect(f.launches).toHaveBeenCalledTimes(launches);
+    expect(advance).not.toHaveBeenCalled();
+  });
 });

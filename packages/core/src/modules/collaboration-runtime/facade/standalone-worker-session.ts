@@ -5,6 +5,7 @@ import { collaborationIdPattern } from '../../../lib/features/agent-collaboratio
 import { SolutionExecutionContractStore } from '../../../lib/features/solution';
 import { getDataRoot } from '../../../lib/paths';
 import { CollaborationExecutionStore } from './contract-execution';
+import type { StandaloneItemAccess } from './standalone-item-tool';
 import { IDENTIFIER } from './contract-execution-shared';
 import { legacyStandaloneWorkerSessionId } from './standalone-worker-attempt';
 
@@ -61,12 +62,12 @@ export function isStandaloneWorkerSessionQuery(value: unknown): value is Standal
   return querySchema.safeParse(value).success;
 }
 
-export function standaloneQueryStore(root: string): CollaborationExecutionStore {
+export function standaloneQueryStore(root: string, standaloneItemAccess?: StandaloneItemAccess): CollaborationExecutionStore {
   const contracts = new SolutionExecutionContractStore(root);
   return new CollaborationExecutionStore({
     load: input => contracts.load(input),
     verifyIntegrity: async contract => contracts.verifyIntegrity(contract),
-  }, root);
+  }, root, { standaloneItemAccess });
 }
 
 /** Accept only items from inspectStandaloneRunWithBinding, which replays the operations and frozen plan. */

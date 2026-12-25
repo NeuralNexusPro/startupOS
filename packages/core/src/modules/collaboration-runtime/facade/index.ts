@@ -97,6 +97,13 @@ export {
   isStandaloneItemQuestionQuery, isStandaloneItemAnswer, type StandaloneItemQuestion, type StandaloneItemAnswer,
 } from './standalone-item-questions';
 export type { StandaloneItemSupplement } from './standalone-item-schema';
+export {
+  isStandaloneDeliverablesQuery, isStandaloneDeliverableFileQuery,
+  readStandaloneDeliverables, readStandaloneDeliverableFile,
+  type StandaloneDeliverable, type StandaloneDeliverableAccess, type StandaloneDeliverableScope,
+  type StandaloneDeliverablesQuery, type StandaloneDeliverablesResult,
+  type StandaloneDeliverableFileQuery, type StandaloneDeliverableFileResult,
+} from './standalone-deliverables';
 export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
 export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
 export { resolveStandaloneWorkerIdentity } from './standalone-worker-identity';

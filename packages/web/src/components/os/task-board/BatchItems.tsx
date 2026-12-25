@@ -13,6 +13,7 @@ import type { BatchDetail, SessionView } from './useTaskDrawer';
 
 interface Props {
   batch: BatchDetail;
+  parentState?: ParentState;
   initialItemId?: string;
   viewing: boolean;
   onView: (session: SessionView) => void;
@@ -71,22 +72,26 @@ function useBatchCommands(onRefresh: () => void, version: number): {
   return { feedback, submit };
 }
 
-type ParentState = { parent?: BatchParent; check: number };
+type ParentState = { parent?: BatchParent; check: number; key: string };
 
-function useParent(batch: BatchDetail, check: number): ParentState | undefined {
-  const { definitionId, runId, workItemId, definitionVersion, agentId, revision } = batch;
+// Read the stop count once for the scoped board and its open row. A stop request alone does not prove exit.
+export function useBatchParent(batch?: BatchDetail): { state?: ParentState; reload: () => void } {
+  const { definitionId, runId, workItemId, definitionVersion, agentId, revision } = batch ?? {};
+  const key = JSON.stringify([definitionId, runId, workItemId, definitionVersion, agentId]);
+  const [check, setCheck] = useState(0);
   const [state, setState] = useState<ParentState>();
   useEffect(() => {
+    if (!definitionId || !runId || !workItemId || !definitionVersion || !agentId || revision === undefined) { return; }
     const controller = new AbortController();
-    const timer = setTimeout(() => { controller.abort(); setState({ check }); }, 15000);
+    const timer = setTimeout(() => { controller.abort(); setState({ check, key }); }, 15000);
     void boardApi.batchParent({ definitionId, runId, workItemId }, definitionVersion, agentId, controller.signal)
       .catch(() => undefined).then(parent => {
         clearTimeout(timer);
-        if (!controller.signal.aborted) { setState({ parent, check }); }
+        if (!controller.signal.aborted) { setState({ parent: parent && parent.revision >= revision ? parent : undefined, check, key }); }
       });
     return (): void => { clearTimeout(timer); controller.abort(); };
-  }, [definitionId, runId, workItemId, definitionVersion, agentId, revision, check]);
-  return state?.check === check ? state : undefined;
+  }, [definitionId, runId, workItemId, definitionVersion, agentId, revision, check, key]);
+  return { state: state?.key === key && state.check === check ? state : undefined, reload: () => setCheck(n => n + 1) };
 }
 
 const issue = (row: BoardItem): boolean => row.status === 'failed' || row.status === 'needs_input' || row.status === 'unknown';
@@ -97,7 +102,7 @@ export const BatchItems = (props: Props): React.ReactElement => {
   return <BatchRows key={JSON.stringify([definitionId, definitionVersion, runId, workItemId, agentId])} {...props} />;
 };
 
-const BatchRows = ({ batch, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
+const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
   const { items, revision, definitionId, runId, definitionVersion } = batch;
   const [chosen, setChosen] = useState(() => initialItemId ?? (items.find(issue) ?? items[0])?.itemId);
   const [filter, setFilter] = useState('all');
@@ -105,7 +110,6 @@ const BatchRows = ({ batch, initialItemId, viewing, onView, onRefresh }: Props):
   const { feedback, submit } = useBatchCommands(onRefresh, definitionVersion);
   const pendingAnswers = useRef(new Set<string>());
   const cancel = feedback['batch'];
-  const parentState = useParent(batch, refresh + (cancel?.check ?? 0));
   const parent = parentState?.parent;
   const unconfirmed = parent?.unconfirmedItems;
   const result = feedback[chosen ?? ''];
@@ -201,7 +205,7 @@ const BatchStatus = ({ state }: { state?: ParentState }): React.ReactElement | n
   const { unconfirmedItems } = state.parent;
   if (unconfirmedItems === undefined) { return null; }
   return <p role="status" className="text-muted-foreground">
-    {unconfirmedItems > 0 ? `取消中，仍有 ${unconfirmedItems} 项尚未确认退出` : '整批已取消，已完成的产物仍可查看。'}
+    {unconfirmedItems > 0 ? `取消中，仍有 ${unconfirmedItems} 项尚未确认退出` : '整批已取消，已完成的产物会保留。'}
   </p>;
 };
 

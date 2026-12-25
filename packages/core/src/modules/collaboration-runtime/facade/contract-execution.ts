@@ -12,6 +12,7 @@ import { getDataRoot } from '../../../lib/paths';
 import {
   checkSubmittedDelivery, getAgentCollaborationRunDirectory, getPublishedAgentCollaboration,
   readAgentCollaborationRunBinding, type AgentCollaborationRunBinding, type CollaborationExecutionCapabilities,
+  type CollaborationValidationPurpose,
 } from '../../../lib/features/agent-collaboration';
 import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
@@ -103,7 +104,12 @@ import { checkStandaloneBatchCollection } from './standalone-batch-collection';
 import {
   acceptCollection, batchDecisionHash, batchDependencies, firstClaimId, handoffHash, readyCollection, standaloneBatchDecisionPayloadHash,
 } from './standalone-batch-handoff';
-import { checkBatchFiles, checkCollectionFiles, checkItemEvidenceFile, type CheckedBatchDelivery } from './standalone-batch-files';
+import {
+  captureDeliveryFile, currentDeliveryFile, deliveryEvidenceRef, deliverySummary, verifyDeliveryFile,
+} from './standalone-delivery-file';
+import {
+  checkBatchFiles, checkCollectionFiles, checkItemEvidenceFile, writeStandaloneEvidence, type CheckedBatchDelivery,
+} from './standalone-batch-files';
 import {
   acceptBatchSubmission, isBatchDispatcher,
   materializeAcceptedBatch, verifyStandaloneBatches,
@@ -214,7 +220,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private async requireSupportedStandaloneBinding(
     definitionId: string, runId: string, capabilities?: CollaborationExecutionCapabilities,
   ): Promise<AgentCollaborationRunBinding> {
-    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, 'current');
     if (!binding) throw new Error('协作运行绑定不存在');
     const steps = binding.plan.levels.flat();
     if (steps.some((step) => step.execution?.mode === 'forEach')) {
@@ -261,8 +267,10 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     return (await this.inspectStandaloneRunWithBinding(definitionId, runId)).ledger;
   }
 
-  async inspectStandaloneRunWithBinding(definitionId: string, runId: string) {
-    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+  async inspectStandaloneRunWithBinding(
+    definitionId: string, runId: string, purpose: CollaborationValidationPurpose = 'inspect-frozen',
+  ) {
+    const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, purpose);
     if (!binding) throw new Error('协作运行绑定不存在');
     const ledger = await this.readStandaloneLedger(binding);
     await this.checkStandaloneBatchFiles(ledger);
@@ -346,7 +354,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     if (createHash('sha256').update(content).digest('hex') !== item.workerReceipt.evidenceHash) {
       throw new Error('交付证据已变更');
     }
-    return content;
+    return deliverySummary(item, content);
   }
 
   private async replaceStandaloneRunLedger(
@@ -387,7 +395,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const locked = <T>(apply: (
       current: StandaloneRunLedger, recheck: (parent: StandaloneWorkItemState) => Promise<void>,
     ) => Promise<T>) => this.mutationLock.withLock(runId, async () => {
-      const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+      const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, 'current');
       if (!isDeepStrictEqual(binding, frozen)) throw new Error('逐项操作的运行绑定已变更');
       const current = await this.readStandaloneLedger(binding);
       verifyStandaloneBatches(current, this.batchOwner);
@@ -514,7 +522,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         const claim = granted.get(target.itemId);
         if (!claim || !isDeepStrictEqual(claim, target)) return null;
         await authorizeBatchRoot(batchHost, grant);
-        const { binding, ledger } = await this.inspectStandaloneRunWithBinding(claim.definitionId, claim.runId);
+        const { binding, ledger } = await this.inspectStandaloneRunWithBinding(claim.definitionId, claim.runId, 'current');
         // File checks can suspend. Use the latest atomic snapshot for dispatch without contending with writers.
         const current = await this.readStandaloneLedger(binding);
         if (!isDeepStrictEqual(current, ledger)) verifyStandaloneBatches(current, this.batchOwner);
@@ -786,9 +794,12 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     prepare?: (snapshot: StandaloneRunLedger, files: Map<string, CheckedBatchDelivery>) => Promise<void>,
     gate?: 'claim' | 'submit' | 'decision',
   ): Promise<T> {
-    // Check the immutable binding before even opening a lock. Ordinary runs keep their original path.
+    // File hashing, including ordinary file submissions and approvals, must stay outside the lock.
     const binding = await this.requireSupportedStandaloneBinding(definitionId, runId);
-    if (!binding.plan.levels.flat().some(step => step.execution?.mode === 'forEach')) {
+    const steps = binding.plan.levels.flat();
+    const fileMutation = (gate === 'submit' || gate === 'decision')
+      && steps.some(step => step.artifactPath && workItemId === runId + ':' + step.deliveryId);
+    if (!fileMutation && !steps.some(step => step.execution?.mode === 'forEach')) {
       return this.mutationLock.withLock(runId, async () => {
         const current = await this.readStandaloneLedger(binding);
         verifyStandaloneBatches(current);
@@ -831,7 +842,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       }
       await prepare?.(before, files);
       const result = await this.mutationLock.withLock(runId, async () => {
-        const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot);
+        const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, 'current');
         if (!isDeepStrictEqual(binding, frozen)) throw new Error('协作运行绑定已变更');
         const current = await this.readStandaloneLedger(binding);
         if (!isDeepStrictEqual(before, current)) return null;
@@ -963,6 +974,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       claimOperationId: input.claimOperationId, payloadHash: input.payloadHash,
       evidenceText: input.evidenceText, workerSessionId: input.workerSessionId,
     })).digest('hex');
+    let captured: Awaited<ReturnType<typeof captureDeliveryFile>>;
     return this.mutateStandaloneRun(input, async (current, files) => {
       const previous = current.operations.find((operation) => operation.operationId === input.operationId);
       if (previous) {
@@ -996,26 +1008,23 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         : !item.artifactPath && !input.evidenceText?.trim()
           ? { status: 'rework' as const, reason: '缺少可审阅的交付证据' }
           : await checkSubmittedDelivery(item, artifactRoot);
+      const artifact = check.status !== 'rework' ? captured?.file : undefined;
+      const evidenceText = deliverySummary(item, input.evidenceText ?? '', artifact);
       let evidenceRef = item.artifactPath ?? '';
       let evidenceHash = '';
       if (batchReceipt) {
         ({ evidenceRef, evidenceHash } = batchWorkerReceipt(batchReceipt));
-      } else if (input.evidenceText?.trim()) {
-        if (input.evidenceText.length > 100_000) throw new Error('交付证据过长');
-        const evidenceDir = path.join(artifactRoot, 'evidence');
-        await fs.mkdir(evidenceDir, { recursive: true });
-        evidenceRef = path.join('evidence', `${item.deliveryId}-${createHash('sha256').update(input.operationId).digest('hex').slice(0,24)}.md`);
-        const evidencePath = path.join(artifactRoot, evidenceRef);
-        try { await fs.writeFile(evidencePath, input.evidenceText, { flag: 'wx' }); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST'
-            || await fs.readFile(evidencePath, 'utf8') !== input.evidenceText) throw error;
-        }
-        evidenceHash = createHash('sha256').update(input.evidenceText).digest('hex');
+      } else if (evidenceText.trim()) {
+        if (evidenceText.length > 100_000) throw new Error('交付证据过长');
+        evidenceRef = deliveryEvidenceRef(item.deliveryId, input.operationId);
+        await writeStandaloneEvidence(this.dataRoot, input.definitionId, input.runId, evidenceRef, evidenceText);
+        evidenceHash = createHash('sha256').update(evidenceText).digest('hex');
       }
-      if (!evidenceHash && item.artifactPath && check.status !== 'rework') {
-        evidenceHash = createHash('sha256').update(await fs.readFile(path.join(artifactRoot, item.artifactPath))).digest('hex');
+      if (!batchReceipt && check.status !== 'rework' && item.artifactPath && !artifact
+        && (!evidenceHash || item.criteria.some(c => c.check === 'artifact_exists'))) {
+        throw new Error('交付文件已变更');
       }
+      if (!evidenceHash && artifact) evidenceHash = artifact.digest;
       const status: StandaloneWorkItemState['status'] = check.status === 'accepted'
         ? 'completed' : check.status === 'pending_hitl' ? 'waiting_hitl' : 'revision';
       const now = this.now();
@@ -1035,17 +1044,25 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         workItems: nextItems,
         operations: [...current.operations, { operationId: input.operationId, kind: 'submit',
           workItemId: item.id, payloadHash: requestHash, recordedAt: now,
+          ...(artifact ? { artifact: { ...artifact, evidenceHash } } : {}),
           ...(batchDependencies(current, item).length ? { handoffOutcome: status } : {}),
           ...(batchReceipt ? { batchReceipt } : {}) }],
       };
       const committed = batchReceipt && status === 'completed'
         ? materializeAcceptedBatch(next, item.id, batchReceipt) : next;
+      if (artifact) await captured!.recheck();
       await this.replaceStandaloneRunLedger(committed);
       return committed;
     }, async (before, files) => {
-      if (!isBatchDispatcher(before, input.workItemId)
-        || before.operations.some(op => op.operationId === input.operationId)) return;
-      const item = before.workItems.find(entry => entry.id === input.workItemId)!;
+      if (before.operations.some(op => op.operationId === input.operationId)) return;
+      const item = before.workItems.find(entry => entry.id === input.workItemId);
+      if (!item || item.status !== 'running' || item.claimOperationId !== input.claimOperationId) return;
+      if (!isBatchDispatcher(before, input.workItemId)) {
+        if (item.artifactPath && before.revision === input.expectedRunRevision && item.revision === input.expectedWorkItemRevision) {
+          captured = await captureDeliveryFile(this.dataRoot, before, item);
+        }
+        return;
+      }
       if (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
         throw new CollaborationMutationConflictError('独立协作账本版本已变更');
       }
@@ -1107,6 +1124,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       payloadHash: input.payloadHash, approverName: input.approverName,
       decision: input.decision, note: input.note,
     })).digest('hex');
+    let reviewed: Awaited<ReturnType<typeof verifyDeliveryFile>> | undefined;
     return this.mutateStandaloneRun(input, async (current, files) => {
       const item = current.workItems.find(entry => entry.id === input.workItemId);
       const dispatch = isBatchDispatcher(current, input.workItemId);
@@ -1158,9 +1176,17 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       };
       const committed = receipt && input.decision === 'approve'
         ? materializeAcceptedBatch(next, item.id, receipt) : next;
+      await reviewed?.recheck();
       await this.replaceStandaloneRunLedger(committed);
       return committed;
-    }, undefined, 'decision');
+    }, async before => {
+      const item = before.workItems.find(entry => entry.id === input.workItemId);
+      if (input.decision === 'approve' && item?.status === 'waiting_hitl' && input.approverName === item.approverName
+        && before.revision === input.expectedRunRevision && item.revision === input.expectedWorkItemRevision
+        && currentDeliveryFile(before, item)) {
+        reviewed = await verifyDeliveryFile(this.dataRoot, before, item);
+      }
+    }, 'decision');
   }
 
   async start(input: StartCollaborationRunInput): Promise<CollaborationRunSnapshot> {

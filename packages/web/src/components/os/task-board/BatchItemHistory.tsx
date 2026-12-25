@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { DeliverableFiles } from '@/components/workbench/DeliverableFiles';
 
 import type { BatchDetail, SessionView } from './useTaskDrawer';
 import type { BatchParent, BoardItem, ItemCommand, ItemHistory } from '@/services/agent-collaboration/board';
@@ -60,8 +61,18 @@ export const BatchItemHistory = (props: Props): React.ReactElement => {
           selection: { ...scope, attemptId: entry.attemptId, agentId: batch.agentId, agentType: parent.agentType },
         });
       }}>查看执行会话（只读）</Button>
+    {current && <CurrentFiles {...props} />}
     {current && <ItemActions {...props} />}
   </div>;
+};
+
+const CurrentFiles = ({ history, row, batch, parent }: Props): React.ReactElement | null => {
+  const { definitionId, runId, workItemId, itemId, attemptId } = history;
+  if (!history.attempts.at(-1)?.confirmed || history.itemStatus !== 'submitted' || row.status !== 'submitted'
+    || row.attemptId !== attemptId || row.revision !== history.itemRevision || !row.artifactRefs.length
+    || history.stopped || parent?.unconfirmedItems !== undefined) { return null; }
+  return <DeliverableFiles query={{ definitionId, runId, workItemId, itemId }} revision={row.revision}
+    display={batch.display ?? 'default'} state={batch.reviewing ? 'pending_hitl' : 'candidate'} />;
 };
 
 const ItemActions = ({ history, parent, batch, disabled, onSubmit }: Props): React.ReactElement | null => {

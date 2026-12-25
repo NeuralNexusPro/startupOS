@@ -29,6 +29,7 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
   const executing = useRef(new Set<string>());
   const current = useRef(initialRun);
   const request = useRef(0);
+  const lastRead = useRef<{ revision: number; at: number }>();
   const refresh = useCallback(async () => {
     const ref = current.current;
     if (!ref) {return;}
@@ -36,6 +37,8 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
     try {
       const run = await readRun(ref);
       if (id !== request.current) {return;}
+      if (lastRead.current && run.revision < lastRead.current.revision) { return; }
+      lastRead.current = { revision: run.revision, at: Date.now() };
       setDetail(run); setError(''); setAccessLost(false);
     } catch (reason) {
       if (id === request.current) {
@@ -47,6 +50,7 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
   function select(ref?: RunRef): void {
     ++request.current;
     current.current = ref;
+    lastRead.current = undefined;
     setAcceptedBatch(undefined); setSelected(ref); setDetail(undefined); setError(''); setAccessLost(false);
     if (ref) {void refresh();}
   }
@@ -97,7 +101,10 @@ export function useBoardRuns(initialRun: RunRef | undefined, reload: () => Promi
       void reload();
     }
   }
-  return { selected, select, detail, error, accessLost, refresh, advance, deliver,
+  const last = lastRead.current;
+  const message = error && !accessLost && polling && last && detail?.tasks.some(task => task.standalone?.items)
+    ? `正在重新连接… 上次更新 ${new Date(last.at).toLocaleTimeString()}` : error;
+  return { selected, select, detail, error: message, accessLost, refresh, advance, deliver,
     advancing: Boolean(selected && active.includes(runKey(selected))),
     actionError: selected ? actionErrors[runKey(selected)] : undefined };
 }

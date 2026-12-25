@@ -4,6 +4,20 @@
 
 看板用本节点的账本投影展示实时进度。下游详情从交付定义和本次真实文件回执取得展示方式，不再从上游依赖推断按钮。受信助手界面可继续使用下文的显式授权协议。交付 HTML 仅使用隔离预览，不继承该协议。文件摘要须独立于执行说明核验。详见[数据与权限设计](../../../../openspec/changes/present-collaboration-deliverables/design.md)。下文保留前两项任务的实现基线。
 
+### 文件交付读取
+
+`artifactDisplay` 可省略或显式指定 `default`、`markdown`、`html`。预览配置须与安全相对路径的格式匹配。字段随发布版本进入运行计划。文件提交时，Core 在写锁外分块读取实际文件，锁内复查版本，并把字节数、文件版本、内容摘要和独立的说明摘要写入提交操作。批准当前文件前重新验证。旧账本只有文字说明时仍能查看说明，无法证明文件来源时不开放新文件接口。
+
+看板投影用可选标记 `standalone.hasFileDelivery` 区分正式文件交付与内部清单、逐项集合、文字任务。该标记只代表节点声明了文件。是否已有可读文件要查询本次实际提交。逐项父节点的展示偏好仅应用于原行中名称格式相符的文件，其他文件保留默认操作。历史冻结计划用 `inspect-frozen` 规则只读比对，发布、实际执行与读取文件须满足当前规则。
+
+Web 通过同源 `POST /api/collaboration/task-board/deliverables`，桌面主框架通过 `window.electron.collaboration.readStandaloneDeliverables` 发出 `list` 或 `file` 操作。命令不接收真实路径、会话号或审批人身份。双端按冻结计划中是否有 `forEach` 识别批量运行。即使汇总请求没有子项标识，也要核对已就绪的批量宿主与原运行归属。返回前复查绑定、授权和引用时效。Web 返回原始文件流，桌面返回字节数组，均不直接作为受信页面打开。
+
+从 `@originos/core/modules/collaboration-runtime/facade` 调用 `readStandaloneDeliverables` 查询元数据，使用 `readStandaloneDeliverableFile` 按预览或下载目的读取。调用方只提供协作、运行、工作项及可选的子项定位。文件引用期限为 60 秒，引用固定提交版本和文件，读取时仍需重新授权。待审文件要求当前审批人，原行产物要求当前行的原始授权。文档预览上限 2 MiB，原行文件和下载上限 64 MiB。HTML 内容只供不受信的静态预览使用。
+
+### Web 文件授权
+
+`POST /api/collaboration/task-board/deliverables` 接受 `list` 和 `file`，限本机同源。列表和失败状态使用 JSON。文件作为不可缓存的二进制附件返回。普通文件按本机用户和冻结运行核权。若登记了宿主的 `authorizeDeliverable`，还需服从其当前限制。待审产物须由该回调独立提供审批身份。未登记该身份时不开放待审文件。原行文件的授权跟随当前登记的批量宿主，关闭后拒绝读取。查询不创建执行宿主。
+
 ## 现状与影响模块
 
 `standalone-run-executor.ts` 仅向执行中的下游提供已通过验收的上游证据。用普通依赖提前触发第三个 Agent 会违反交接条件。工作台已有受信展示与同源页面约束。运行门面提供受限的观察入口，让汇总 Agent 在正式交接前读取批次状态。

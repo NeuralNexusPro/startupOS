@@ -1,8 +1,9 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   listLaunchableAgentCollaborations, publishAgentCollaboration, readAgentCollaborationRunBinding, readBoardRequestIndex,
-  type BoardLaunchRequest, type CollaborationExecutionCapabilities,
+  type AgentCollaborationRunBinding, type BoardLaunchRequest, type CollaborationExecutionCapabilities,
 } from '@originos/core/lib/features/agent-collaboration';
 import { SolutionExecutionContractStore, type SolutionExecutionContractPort } from '@originos/core/lib/features/solution';
 import { getDataRoot } from '@originos/core/lib/paths';
@@ -11,6 +12,7 @@ import {
   launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
   type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
   readStandaloneItemHistory, StandaloneItemResumeAccessError, type StandaloneItemHistoryQuery, type StandaloneItemHistoryResult,
+  type StandaloneDeliverableScope, type StandaloneDeliverablesQuery,
   type StandaloneItemAccess, type StandaloneItemAnswer, type StandaloneItemExecutionHost, type StandaloneItemHost,
   type StandaloneItemLocator, type StandaloneItemResumeReceipt, type StandaloneItemResumeRequest, type StandaloneItemSessionHost,
   type StandaloneWorkerSessionAccess,
@@ -42,6 +44,8 @@ interface Registration {
   readonly host: StandaloneBoardHost;
   readonly executionMode: StandaloneItemExecutionHost['executionMode'];
   readonly permitsBatch: CollaborationExecutionCapabilities['permitsBatch'];
+  readonly standaloneItemAccess: StandaloneItemAccess;
+  readonly authorizeDeliverable?: WebBoardHostOptions['authorizeDeliverable'];
   readonly current: () => boolean;
   readonly commands: Map<string, Promise<BoardBatchResult>>;
   ready: boolean;
@@ -61,6 +65,10 @@ const scopeKey = (root: string, id: string): string => JSON.stringify([root, id]
 
 export type WebBoardHostOptions<T extends StandaloneItemExecutionHost = StandaloneItemHost> =
   Omit<StandaloneBoardHostOptions<T>, 'root'> & {
+    /** Current read permission and, independently, the authenticated review identity. Never infer it from the task. */
+    readonly authorizeDeliverable?: (
+      target: Omit<StandaloneDeliverableScope, 'state' | 'revision' | 'approverName'>,
+    ) => { readonly canRead: true; readonly approverName?: string } | null;
     /** Only the legacy registry supplies a separate isolated tool implementation. */
     readonly isolatedItemTool?: T extends StandaloneItemSessionHost ? never : unknown;
     /** Complete authorized startup set for this resource pool. Omit only for a clean start. */
@@ -115,7 +123,7 @@ export function registerWebBoardHost(options: RegistrationOptions): {
   }
   const scope = scopeKey(root, batch.userId);
   if (hosts.has(scope)) { throw new Error('当前数据根已登记协作宿主'); }
-  const { startup = [], isolatedItemTool, ...core } = options;
+  const { startup = [], isolatedItemTool, authorizeDeliverable, ...core } = options;
   const targets = startup.map(target => ({ ...target }));
   const batchTool = batch.toolName;
   const itemTool = item.toolName;
@@ -179,6 +187,15 @@ export function registerWebBoardHost(options: RegistrationOptions): {
   const registration: Registration = {
     host, executionMode, permitsBatch, commands: new Map(), ready: !targets.length,
     current: () => enabled && hosts.get(scope) === registration && authorized(),
+    authorizeDeliverable,
+    standaloneItemAccess: {
+      userId: item.userId, toolName: itemTool,
+      async authorize(source, purpose, signal) {
+        if (purpose !== 'read' || !registration.ready || !registration.current() || signal.aborted) { return null; }
+        const grant = await item.authorize(source, purpose, signal);
+        return registration.current() && !signal.aborted ? grant : null;
+      },
+    },
     async resume(target): Promise<void> {
       if (!registration.current()) { return; }
       // Advance rereads the binding and stop fence. A wake failure cannot undo a committed reconciliation.
@@ -242,6 +259,38 @@ function readyRegistration(root: string, userId: string | null): Registration | 
 
 function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
   return readyRegistration(root, userId)?.host;
+}
+
+/** Pin the read ports across awaits, including the absence of a host for ordinary local runs. */
+export async function boardDeliverableHost(
+  root: string, userId: string, { definitionId, runId, itemId }: StandaloneDeliverablesQuery, signal: AbortSignal,
+): Promise<{
+  binding: AgentCollaborationRunBinding;
+  standaloneItemAccess?: StandaloneItemAccess;
+  authorizeDeliverable?: WebBoardHostOptions['authorizeDeliverable'];
+  current(): boolean;
+} | undefined> {
+  const key = scopeKey(root, userId);
+  const registration = hosts.get(key);
+  const ready = registration?.ready && registration.current() ? registration : undefined;
+  const binding = await readAgentCollaborationRunBinding(definitionId, runId, root, 'current');
+  if (!binding) { return; }
+  // A formal summary has no itemId. The entire frozen plan determines whether a live host is required.
+  const batch = binding.plan.levels.some(level => level.some(step => step.execution?.mode === 'forEach'));
+  const current = (): boolean => !signal.aborted && path.resolve(getDataRoot()) === root
+    && (batch ? ready?.current() === true : hosts.get(key) === registration);
+  if (!current() || (itemId && !batch)) { return; }
+  if (batch) {
+    if (!ready || !binding.boardRequest) { return; }
+    // Only the registered store checks the frozen dispatcher against this host's user and tool.
+    const inspected = await ready.host.store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
+    if (!current() || !isDeepStrictEqual(inspected.binding, binding)) { return; }
+  }
+  return {
+    binding, current,
+    standaloneItemAccess: itemId ? ready?.standaloneItemAccess : undefined,
+    authorizeDeliverable: registration?.authorizeDeliverable,
+  };
 }
 
 // Keep the same registration and root through Core's asynchronous draft/snapshot reads.
