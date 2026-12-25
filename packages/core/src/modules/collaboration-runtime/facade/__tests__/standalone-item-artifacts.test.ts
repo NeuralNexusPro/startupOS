@@ -15,6 +15,41 @@ import { toolCallId, toolName } from './standalone-batch-fixture';
 import { bytes, collect, definitionId, fixture, root, sha, userId } from './standalone-item-fixture';
 
 describe('ACB.8-C4 逐项执行隔离', () => {
+  it('宿主内层对话进入原会话，工具私有内容不进入聊天或外层验收', async () => {
+    const f = await fixture(1);
+    const worker = await f.worker(0);
+    const executionTool = worker.tools[0]!;
+    worker.execute.mockImplementationOnce(async (call, raw) => {
+      const { observeConversation } = raw as StandaloneItemToolParameters;
+      expect(observeConversation).toBeTypeOf('function');
+      const emit = observeConversation as (event: unknown) => void;
+      const step = { toolCallId: 'check-1', toolName: 'inspect' };
+      emit({ type: 'message_end', message: { role: 'user', content: 'PRIVATE_PROMPT' } });
+      emit({ type: 'tool_execution_start', ...step, args: { name: 'PRIVATE_FILENAME' } });
+      emit({ type: 'tool_execution_end', ...step, isError: false, result: { details: 'PRIVATE_RESULT' } });
+      emit({ type: 'message_end', message: { role: 'assistant', content: [
+        { type: 'thinking', thinking: 'PRIVATE_THOUGHT' }, { type: 'text', text: '已核对两处尺寸。' },
+      ] } });
+      return worker.runTool(call, raw);
+    });
+    const result = await worker.run({ ...f.ports, host: { ...f.host, executionTool } });
+    expect(isCapturedStandaloneItemReceipt(result.receipt)).toBe(true);
+    const service = new AgentSessionService();
+    const owner = { sessionId: worker.sessionId, agentId: 'modeler', agentType: 'assistant' as const, userId };
+    const history = await service.readWorkerHistory(owner, false);
+    expect(history?.events).toMatchObject([
+      { type: 'tool', state: 'started', toolName },
+      { type: 'tool', state: 'started', toolName: 'inspect' },
+      { type: 'tool', state: 'completed', toolName: 'inspect' },
+      { type: 'message', content: '已核对两处尺寸。' },
+      { type: 'tool', state: 'completed', toolName },
+    ]);
+    const chat = await service.getSession(worker.sessionId, owner.agentId, { skipLlmConfigBackfill: true });
+    expect(chat?.messages).toHaveLength(5);
+    expect(JSON.stringify(chat?.messages)).not.toContain('PRIVATE_');
+    expect(await service.listSessions(owner.agentId)).toEqual([]);
+  });
+
   it('自动验收后两份同名图反序完成，GLB 与 STEP 分属原输入、会话和尝试，重开只读已登记的引用', async () => {
     const f = await fixture();
     const a = await f.worker(0);

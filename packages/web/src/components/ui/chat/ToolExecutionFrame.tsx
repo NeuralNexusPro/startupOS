@@ -13,6 +13,8 @@ export interface ToolExecution {
   result?: unknown;
   timestamp: number;
   canOpenInWorkbench?: boolean;
+  /** A recorded transition is a snapshot, not necessarily an active operation. */
+  history?: { label: string; active: boolean };
 }
 
 interface ToolExecutionFrameProps {
@@ -24,6 +26,27 @@ interface ToolExecutionFrameProps {
  * 工具名称中文映射
  */
 const TOOL_NAME_CN: Record<string, string> = {
+  submit_drawing_manifest: '核对图纸清单',
+  build_model_item: '图纸三维建模',
+  summarize_model_collection: '汇总建模结果',
+  engine3d_inspect_project: '检查图纸和项目',
+  engine3d_review_cad: '核对 CAD 图纸',
+  engine3d_review_cad_region: '核对 CAD 局部区域',
+  engine3d_review_pdf_overview: '查看 PDF 全图',
+  engine3d_review_region: '核对图纸局部区域',
+  engine3d_search_cad: '查找图纸标注',
+  engine3d_read_captured_evidence: '读取已核对的图纸依据',
+  engine3d_begin_evidence_revision: '更新图纸依据',
+  engine3d_get_modeling_guidance: '读取建模规范',
+  engine3d_check_prerequisites: '检查建模条件',
+  engine3d_begin_modeling_staging: '开始分步建模',
+  engine3d_restart_modeling_staging: '重新开始分步建模',
+  engine3d_read_modeling_staging: '读取建模进度',
+  engine3d_validate_component: '校验组件',
+  engine3d_append_modeling_batch: '添加建模组件',
+  engine3d_revise_part: '修订部件',
+  engine3d_execute_staged_quality_chain: '构建并核验分步模型',
+  engine3d_execute_quality_chain: '构建并核验模型',
   read_file: '读取文件',
   write_file: '写入文件',
   list_files: '列出目录',
@@ -53,19 +76,25 @@ export default function ToolExecutionFrame({ executions, onOpenInWorkbench }: To
         const isRunning = tool.status === 'running';
         const isCompleted = tool.status === 'completed';
         const isError = tool.status === 'error';
-        const cnName = TOOL_NAME_CN[tool.name] || tool.name;
+        const cnName = Object.hasOwn(TOOL_NAME_CN, tool.name) ? TOOL_NAME_CN[tool.name] : tool.name;
+        const active = isRunning && (!tool.history || tool.history.active);
 
         return (
           <div
             key={tool.id}
-            className="relative rounded-lg border border-white/30 bg-white/40 px-3 py-2 text-xs"
+            className={tool.history ? "relative rounded-lg border border-border bg-muted px-3 py-2 text-sm text-foreground"
+              : "relative rounded-lg border border-white/30 bg-white/40 px-3 py-2 text-xs"}
           >
-            <div className="flex items-center gap-2">
-              {isRunning && <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />}
+            <div className="flex flex-wrap items-center gap-2">
+              {isRunning && <Loader2 aria-hidden="true" className={active ? "size-4 shrink-0 animate-spin motion-reduce:animate-none" : "size-4 shrink-0"} />}
               {isCompleted && <CheckCircle className="w-3.5 h-3.5 text-teal-500 shrink-0" />}
               {isError && <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />}
-              <span className="text-gray-700 font-medium truncate">{cnName}</span>
-              {isRunning && <span className="text-gray-400 ml-auto shrink-0">执行中...</span>}
+              <span className={tool.history ? "min-w-0 break-all font-medium" : "text-gray-700 font-medium truncate"} title={tool.name}>{cnName}</span>
+              {tool.history && <>
+                <span className="text-sm">{tool.history.label}</span>
+                <span className="ml-auto text-xs tabular-nums text-foreground">{new Date(tool.timestamp).toLocaleTimeString('zh-CN')}</span>
+              </>}
+              {isRunning && !tool.history && <span className="text-gray-400 ml-auto shrink-0">执行中...</span>}
               {tool.canOpenInWorkbench && onOpenInWorkbench && (
                 <button type="button" className="ml-auto shrink-0 rounded-md border border-primary/20 px-2 py-1 text-primary hover:bg-primary/10" onClick={() => onOpenInWorkbench(tool)}>
                   在工作台重新打开
@@ -73,7 +102,7 @@ export default function ToolExecutionFrame({ executions, onOpenInWorkbench }: To
               )}
             </div>
             {/* 进度条（运行时） */}
-            {isRunning && (
+            {active && (
               <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-primary/30 to-transparent rounded-full" />
             )}
           </div>

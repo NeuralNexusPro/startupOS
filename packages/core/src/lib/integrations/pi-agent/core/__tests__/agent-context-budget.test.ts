@@ -64,9 +64,12 @@ describe('OriginOSAgent provider dispatch with real Pi', () => {
     });
     const controller = new AbortController();
     const inner = { ...tool, name: 'private_step', execute: run };
+    const observed: string[] = [];
     let reply = '';
     agent.setTools([{ ...tool, async execute() {
-      reply = await agent.runIsolatedToolTask([inner], 'private prompt', controller.signal);
+      reply = await agent.runIsolatedToolTask([inner], 'private prompt', controller.signal, event => {
+        if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') observed.push(event.toolName);
+      });
       return { content: [{ type: 'text', text: 'submitted' }], details: {} };
     } }]);
     try {
@@ -77,6 +80,7 @@ describe('OriginOSAgent provider dispatch with real Pi', () => {
       expect(reply).toBe('completed');
       expect(run).toHaveBeenCalledOnce();
       expect(events).toEqual(['inspect']);
+      expect(observed).toEqual(['private_step', 'private_step']);
       expect(agent.getTools().map(entry => entry.name)).toEqual(['inspect']);
       expect(JSON.stringify((await agent.getSessionState()).messages)).not.toContain('private');
       expect(send.mock.calls[1]?.[1].tools?.map(t => t.name)).toEqual(['private_step']);

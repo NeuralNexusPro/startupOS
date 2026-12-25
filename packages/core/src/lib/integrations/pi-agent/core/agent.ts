@@ -1203,7 +1203,9 @@ export class OriginOSAgent {
 	}
 
 	/** The active host tool owns this private loop. Its messages never enter the outer receipt stream. */
-	async runIsolatedToolTask(tools: AgentTool[], prompt: string, signal: AbortSignal): Promise<string> {
+	async runIsolatedToolTask(
+		tools: AgentTool[], prompt: string, signal: AbortSignal, observe?: (event: AgentEvent) => void,
+	): Promise<string> {
 		signal.throwIfAborted();
 		if (!this.agent || this.isDestroyed || !this.isBusy() || !tools.length || !prompt.trim()) {
 			throw new Error("缺少活动工具会话");
@@ -1213,6 +1215,8 @@ export class OriginOSAgent {
 			model, thinkingLevel, systemPrompt, messages: [],
 			tools: bindToolsToSession(tools, this.sessionId),
 		}, true);
+		// Dedicated transcript observer. Forwarding to the parent emitter would invalidate its single-tool receipt.
+		const unsubscribe = observe && worker.subscribe(observe);
 		const abort = () => worker.abort();
 		signal.addEventListener("abort", abort, { once: true });
 		try {
@@ -1226,6 +1230,7 @@ export class OriginOSAgent {
 			}
 			return getMessageText(last);
 		} finally {
+			unsubscribe?.();
 			signal.removeEventListener("abort", abort);
 		}
 	}

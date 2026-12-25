@@ -73,6 +73,6 @@ export const WorkerSessionPanel = ({ view, onBack }: { view: SessionView; onBack
       event.stopPropagation();
       onBack();
     }}>
-    <WorkerSessionView key={JSON.stringify(view.selection)} selection={view.selection} title={view.title} onBack={onBack} />
+    <WorkerSessionView key={JSON.stringify(view.selection)} {...view} onBack={onBack} />
   </div>;
 };

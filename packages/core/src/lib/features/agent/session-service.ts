@@ -15,7 +15,7 @@ import { jsonStore } from '../../storage/json-store';
 import { readUserConfigWithProductDefaults, userLLMConfigToRuntimeLLMConfig } from '../user-config';
 import { createPresentationToolReceipt } from './presentation';
 import {
-  assertWorkerOwner, createWorkerHistoryRecorder, projectWorkerHistory, validWorkerOwner,
+  assertWorkerOwner, createWorkerHistoryRecorder, isWorkerSessionId, projectWorkerHistory, readWorkerChat, validWorkerOwner, workerChatMessage,
   type WorkerHistory, type WorkerHistoryOwner,
 } from './worker-history';
 
@@ -70,7 +70,12 @@ interface SessionIndexFile {
 
 // 同 ID 在同一毫秒删除又重建时，createdAt 和 updatedAt 都可能相同。
 // 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
-type StoredSession = AgentSession & { storageGeneration?: string; workerHistory?: WorkerHistory };
+type StoredSession = AgentSession & {
+  storageGeneration?: string;
+  workerCursor?: number;
+  /** Compatibility for execution sessions saved before chat transcript storage. */
+  workerHistory?: WorkerHistory;
+};
 
 function sameSnapshot(current: StoredSession, previous: StoredSession): boolean {
   return current.sessionId === previous.sessionId
@@ -343,6 +348,8 @@ export class AgentSessionService {
       if (session.sessionId !== sessionId || (projectId && session.projectContext?.projectId !== projectId)) {
         sessionError('REQUEST_CONFLICT');
       }
+      // Board transcripts are read-only to ordinary chat updates and message appends.
+      if ('workerCursor' in session || 'workerHistory' in session) sessionError('REQUEST_CONFLICT');
       const changed = apply(session);
       const result = withRuntimeModel(session);
       if (changed) {
@@ -380,7 +387,7 @@ export class AgentSessionService {
     const snapshot = { ...session, updatedAt };
     await this.replaceFile(sessionPath, snapshot, rename => serialize(indexPath, async () => {
       await rename();
-      await this.upsertIndexEntry(snapshot, sessionPath, indexPath);
+      if (!isWorkerSessionId(session.sessionId)) await this.upsertIndexEntry(snapshot, sessionPath, indexPath);
     }));
     session.updatedAt = updatedAt;
   }
@@ -419,9 +426,10 @@ export class AgentSessionService {
   /** Only the executing Worker opens a recorder. Snapshot saves fence deletion/recreation via sameSnapshot. */
   async beginWorkerHistory(owner: WorkerHistoryOwner) {
     const session = await this.workerSession(owner);
-    if (session.workerHistory) sessionError('REQUEST_CONFLICT');
+    if (session.workerHistory || session.workerCursor !== undefined || session.messages.length) sessionError('REQUEST_CONFLICT');
     const save = async (history: WorkerHistory): Promise<void> => {
-      session.workerHistory = history;
+      session.workerCursor = history.events.at(-1)?.sequence ?? 0;
+      session.messages = history.events.map(workerChatMessage);
       await this.saveSession(session);
     };
     await save({ sessionId: owner.sessionId, events: [], truncated: false });
@@ -431,6 +439,7 @@ export class AgentSessionService {
   /** No history enumeration, runtime lookup, hydration, model backfill or index repair. */
   async readWorkerHistory(owner: WorkerHistoryOwner, legacy: boolean): Promise<WorkerHistory | null> {
     const session = await this.workerSession(owner);
+    if (session.workerCursor !== undefined) return readWorkerChat(owner, session.messages, session.workerCursor);
     return projectWorkerHistory(owner, session.workerHistory, legacy ? session.messages : undefined);
   }
 
@@ -537,7 +546,7 @@ export class AgentSessionService {
     const files = await this.store.listFiles(sessionsDir);
     const validSessionIds = files
       .map((file) => file.replace('.json', ''))
-      .filter(isValidSessionId);
+      .filter(id => isValidSessionId(id) && !isWorkerSessionId(id));
 
     const indexed = await this.tryReadIndex(sessionsDir, validSessionIds, projectId ?? null);
     if (indexed) {
@@ -593,7 +602,7 @@ export class AgentSessionService {
     const records: AgentTaskRuntimeSessionRecord[] = [];
     for (const file of files) {
       const sessionId = file.replace('.json', '');
-      if (!isValidSessionId(sessionId)) continue;
+      if (!isValidSessionId(sessionId) || isWorkerSessionId(sessionId)) continue;
       const session = await this.getSession(sessionId, projectId, { skipLlmConfigBackfill: true });
       if (
         session?.projectContext?.projectId !== projectId

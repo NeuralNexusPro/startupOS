@@ -51,7 +51,7 @@ function history(item: BoardItem, stopped = false): ItemHistory {
   };
 }
 
-function mount(): {
+function mount(initialItem?: { workItemId: string; itemId: string; attemptId: string }): {
   items: BoardItem[]; open: () => Promise<void>; session: Mock<[Record<string, string>], void>; state: { unconfirmed?: number };
   read: Mock<[string], Promise<Response>>; submit: Mock<[ItemCommand], Promise<Response>>;
 } {
@@ -101,7 +101,7 @@ function mount(): {
     return Response.json({ projects: [], standaloneRuns: [run], taskCount: 1 });
   });
   vi.stubGlobal('fetch', web);
-  render(<SupervisorTaskBoardWindow initialRun={ref} />);
+  render(<SupervisorTaskBoardWindow initialRun={ref} initialItem={initialItem} />);
   async function open(): Promise<void> {
     fireEvent.click(await screen.findByRole('button', { name: /逐图建模/ }));
     await screen.findByLabelText('筛选批次子项');
@@ -116,6 +116,35 @@ afterEach(() => {
 });
 
 describe('ACB.11 看板批次详情', () => {
+  it('通知直接展开同名项中的第七项，跨页定位且不自动重试', async () => {
+    const { submit, read } = mount({ workItemId, itemId: itemId(7), attemptId: 'attempt-7' });
+    expect(await screen.findByRole('button', { name: '重试第 7 项' })).toBeVisible();
+    expect(read).toHaveBeenCalledWith(itemId(7));
+    expect(read).not.toHaveBeenCalledWith(itemId(3));
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('待补料通知打开原项，只在用户提交后重新派发', async () => {
+    const { submit } = mount({ workItemId, itemId: itemId(3), attemptId: 'attempt-3' });
+    expect(await screen.findByLabelText('第 3 项补充说明')).toBeVisible();
+    expect(button('提交第 3 项补料')).toBeDisabled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('待核对提醒只能打开核对入口，不会直接重试', async () => {
+    const { submit } = mount({ workItemId, itemId: itemId(5), attemptId: 'attempt-5' });
+    expect(await screen.findByRole('button', { name: '核对第 5 项执行状态' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '重试第 5 项' })).not.toBeInTheDocument();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('旧尝试的通知不打开新尝试或其他待处理项', async () => {
+    const { submit, read } = mount({ workItemId, itemId: itemId(7), attemptId: 'original' });
+    expect(await screen.findByText(/提醒对应的执行状态已变化/)).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it('C1 补料只带选中行的尝试和版本，阻止双击，提交后保留行和焦点', async () => {
     const { open, items, submit, read } = mount();
     await open();
@@ -151,6 +180,10 @@ describe('ACB.11 看板批次详情', () => {
     expect(screen.queryByRole('button', { name: '重试第 7 项' })).toBeNull();
     fireEvent.click(button('查看第 7 项第 1 次执行会话（只读）'));
     await screen.findByText('原始执行记录');
+    const transcript = screen.getByRole('region', { name: '公开执行记录' });
+    expect(transcript).toHaveTextContent('逐图建模');
+    expect(transcript).toHaveTextContent('首次异常');
+    expect(transcript).not.toHaveTextContent('导入失败');
     expect(session).toHaveBeenCalledWith({ ...ref, workItemId, itemId: itemId(7), attemptId: 'original' });
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     expect(button(/第 7 项 · 同名图纸/)).toHaveFocus();

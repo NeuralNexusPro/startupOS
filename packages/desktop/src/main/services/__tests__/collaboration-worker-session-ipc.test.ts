@@ -262,7 +262,7 @@ describe('ACB.6-C5 desktop Worker history IPC', () => {
     const { read } = await desktop();
     const original = await readFile(retry.file, 'utf8');
     const record = JSON.parse(original) as { data: {
-      projectContext: { userId: string }; workerHistory: { events: [{ presentation: unknown }] };
+      projectContext: { userId: string }; messages: [{ toolResult: { presentationAction: unknown } }];
     } };
     try {
       await writeFile(retry.file, await readFile(other.file));
@@ -271,7 +271,7 @@ describe('ACB.6-C5 desktop Worker history IPC', () => {
       await writeFile(retry.file, JSON.stringify(record));
       expect(await read(retry.query)).toEqual(unavailable);
       record.data.projectContext.userId = 'default';
-      record.data.workerHistory.events[0].presentation = presentation(other.sessionId);
+      record.data.messages[0].toolResult.presentationAction = presentation(other.sessionId);
       await writeFile(retry.file, JSON.stringify(record));
       const before = await snapshot();
       const result = await read(retry.query);

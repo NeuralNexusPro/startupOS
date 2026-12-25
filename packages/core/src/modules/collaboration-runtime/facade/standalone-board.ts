@@ -3,12 +3,14 @@ import {
   getPublishedAgentCollaboration, normalizeBoardRequest, prepareBoardRunBinding, readBoardRequestIndex,
   readAgentCollaborationRunBinding, type BoardAgents, type BoardLaunchRequest, type CollaborationExecutionCapabilities,
 } from '../../../lib/features/agent-collaboration';
+import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { FileCollaborationMutationLock } from './contract-execution-lock';
 import { batchDependencies, firstClaimId, readyCollection } from './standalone-batch-handoff';
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { claimOf } from './standalone-item-ledger';
+import type { StandaloneItemClaim } from './standalone-item-receipt';
 import { cancellationRequest, reconciliationRequest, type StandaloneItemReconciliationRequest } from './standalone-item-recovery';
 import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
 import { standaloneQueryStore, type StandaloneWorkerSessionAccess } from './standalone-worker-session';
@@ -219,6 +221,50 @@ function publicReason(issue: StandaloneItemIssue | undefined) {
   if (/^[\p{Script=Han}，。！？、（） ]{1,128}$/u.test(issue.reason)
     && !/密码|密钥|凭据|令牌|口令|会话/.test(issue.reason)) return issue.reason;
   return issue.status === 'failed' ? '本项执行失败' : '请补充本项资料';
+}
+
+const issueReminders = {
+  supplementItem: { title: '待补料', hint: '打开任务看板，补充资料后继续本项。' },
+  retryItem: { title: '执行失败', hint: '打开任务看板，核对原因后可单独重试。' },
+  reconcile: { title: '待核对', hint: '尚未确认本次执行是否结束，请打开任务看板核对执行状态。' },
+};
+
+/** Only the execution host calls this after a committed issue or an authorized recovery.
+ * A notice identifies an attempt. It grants no access and carries no inputs or tool output. */
+export async function notifyStandaloneItemIssues(
+  root: string, ledger: StandaloneRunLedger, userId: string,
+  selected?: StandaloneItemClaim,
+): Promise<void> {
+  if (ledger.stopRequestedAt || ledger.status !== 'running') return;
+  const { scope: { definitionId }, runId } = ledger;
+  if (selected && (selected.definitionId !== definitionId || selected.runId !== runId)) return;
+  for (const parent of ledger.workItems) {
+    if (parent.status !== 'running' || !parent.batch || parent.batch.source.userId !== userId
+      || (selected && selected.workItemId !== parent.id)) continue;
+    for (const row of parent.batch.items) {
+      if (selected && selected.itemId !== row.itemId) continue;
+      const attempt = row.workerAttempts?.at(-1);
+      if (!attempt || (selected && selected.attemptId !== attempt.attemptId)) continue;
+      const action = row.status === 'unknown' ? 'reconcile' : availableItemAction(ledger, row);
+      if (!action) continue;
+      const batchItem = { workItemId: parent.id, itemId: row.itemId, attemptId: attempt.attemptId };
+      const { title, hint } = issueReminders[action];
+      const reason = action === 'reconcile' ? undefined : publicReason(attempt.issue);
+      try {
+        await new NotificationManager(root).createNotification(
+          NotificationType.SYSTEM_MESSAGE,
+          `协作任务 · 第 ${row.ordinal} 项${title}`,
+          reason ? `${reason}\n${hint}` : hint,
+          { source: 'agent-collaboration', kind: 'batch-item-issue', definitionId, runId, workItemId: parent.id,
+            activationTarget: { entryType: 'agent-collaboration', entryId: definitionId, runId, batchItem } },
+          { sessionId: runId, idempotencyKey: JSON.stringify(['batch-item-issue', definitionId, runId, batchItem, action]) },
+        );
+      } catch {
+        // Notification delivery cannot reject an already committed result or retain a slot.
+        console.warn('[agent-collaboration] 批次子项提醒写入失败，恢复运行时将重新核对');
+      }
+    }
+  }
 }
 
 /** No registered execution host, profile scan, real session ID, grant or filesystem location is needed here.

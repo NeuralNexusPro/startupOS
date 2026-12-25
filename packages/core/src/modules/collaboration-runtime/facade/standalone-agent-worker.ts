@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentTool } from '@originos/pi-agent-adapter';
+import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
 import { writeStandaloneSummary } from './standalone-batch-files';
 import {
@@ -454,6 +454,7 @@ export async function executeStandaloneItemWorker(
   let ended = false;
   let invoked = false;
   let outcome: StandaloneItemReceipt | StandaloneItemIssue | undefined;
+  let reportedFailure = false;
   try {
     // Pin the attested implementation. The capture wrapper exposes only an empty parameter schema.
     const pinned = { ...tool, name: toolName, label: toolName, execute };
@@ -472,7 +473,7 @@ export async function executeStandaloneItemWorker(
         if ((event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
           && event.toolName === toolName && !/acb-[a-f0-9]{32}/i.test(event.toolCallId)) {
           recorder.observe(event.type === 'tool_execution_end'
-            ? { ...event, result: { content: [], details: {} } } : event);
+            ? { ...event, isError: event.isError || reportedFailure, result: { content: [], details: {} } } : event);
         }
       },
       async prepare(toolCallId, signal) {
@@ -486,12 +487,27 @@ export async function executeStandaloneItemWorker(
           shutdown?.throwIfAborted();
           await request.assertCurrent();
           return {
-            parameters: prepared.parameters,
+            parameters: !host.executionTool ? prepared.parameters : {
+              ...prepared.parameters,
+              observeConversation(event: AgentEvent) {
+                if (signal.aborted || shutdown?.aborted || ended) return;
+                if (event.type === 'message_end') recorder.observe(event);
+                if ((event.type === 'tool_execution_start' || event.type === 'tool_execution_update'
+                  || event.type === 'tool_execution_end') && !/acb-[a-f0-9]{32}/i.test(event.toolCallId)
+                  && event.toolCallId !== toolCallId && event.toolName !== toolName) {
+                  // The temporary CAD workspace and its private results are never a preview source.
+                  recorder.observe(event.type === 'tool_execution_end'
+                    ? { ...event, result: { content: [], details: {} } } : event);
+                }
+              },
+            },
             accept(details: unknown) {
               // The same Pi capture checks the sole invocation and real end event for either kind of receipt.
               if (details && typeof details === 'object' && 'issue' in details) {
                 if (!isDeepStrictEqual(details, { source, issue: details.issue })) return unknownExit;
-                return checkedIssue(details.issue);
+                const issue = checkedIssue(details.issue);
+                reportedFailure = issue.status === 'failed';
+                return issue;
               }
               return prepared.accept(details);
             },
@@ -507,7 +523,7 @@ export async function executeStandaloneItemWorker(
   } finally {
     agent.setTools(original);
     await invocation?.close();
-    // Never publish free-form model text, private tool results or the reserved session ID.
+    // Drain the selected conversation only. The outer control prompt is not a chat turn.
     await recorder.flush([]);
   }
   if (!invoked) shutdown?.throwIfAborted();

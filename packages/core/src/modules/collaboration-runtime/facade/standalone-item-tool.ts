@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentTool } from '@originos/pi-agent-adapter';
+import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
 import {
   inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
@@ -47,6 +47,8 @@ export interface StandaloneItemHost extends StandaloneItemAccess {
 
 export interface StandaloneItemToolParameters {
   readonly mode: 'item-files-v1';
+  /** The host consumes this listener before invoking the private tool. Never part of the model schema. */
+  readonly observeConversation?: (event: AgentEvent) => void;
   readonly source: StandaloneItemScope;
   readonly input: StandaloneItemFile;
   readInput(): AsyncIterable<Uint8Array>;

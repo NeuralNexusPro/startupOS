@@ -316,3 +316,36 @@ it('ACB.6-C5 drops already visible content when the session changes behind the s
   expect(frame()).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('renders the Agent chat frame, task, public steps and outcome in order without mounting a live Agent', async () => {
+  const action = { ...tool, toolName: 'engine3d_review_cad', presentation: undefined };
+  const events = [
+    { ...action, sequence: 1, state: 'started' }, message(2, '已读取图纸，正在核对尺寸。'),
+    { ...action, sequence: 3 }, { ...action, sequence: 4, toolName: 'build_model_item', toolCallId: 'outer' },
+  ];
+  web.mockResolvedValueOnce(reply({ ...page, events, nextCursor: 4 }));
+  const name = 'AJL240111-121-01 ABS聚合排凝罐(20250318)Rev.4.dwg';
+  const root = render(<WorkerSessionView selection={selection} title={`第 2 项 · ${name} · 第 1 次执行`}
+    taskTitle="按图纸并发建模" item={{ name, status: 'failed', reason: '未取得完整模型和质量回执。' }} onBack={onBack} />);
+  await tick();
+  const list = screen.getByRole('region', { name: '公开执行记录' });
+  expect(list).toHaveTextContent(/按图纸并发建模.*核对 CAD 图纸.*已读取图纸.*核对 CAD 图纸.*调用结束.*本次执行失败.*未取得完整模型/);
+  expect(list.querySelector('.animate-spin')).toBeNull();
+  expect(screen.getByText('只读')).toHaveClass('text-secondary-foreground');
+  expect(screen.getByRole('banner')).toHaveClass('bg-card', 'text-card-foreground');
+  expect(screen.getByText(name)).toBeVisible();
+  expect(root.container.querySelector('form,input,textarea,[contenteditable],iframe')).toBeNull();
+  expect(screen.getAllByRole('button')).toEqual([button('返回')]);
+});
+
+it('keeps the task visible when a legacy item has only a single started event', async () => {
+  const started = { ...tool, toolName: 'build_model_item', state: 'started', presentation: undefined, sequence: 1 };
+  web.mockResolvedValueOnce(reply({ ...page, events: [started], nextCursor: 1 }));
+  render(<WorkerSessionView selection={selection} title="第 2 项 · 示例.dwg · 第 1 次执行" taskTitle="按图纸并发建模"
+    item={{ name: '示例.dwg', status: 'running' }} onBack={onBack} />);
+  await tick();
+  expect(screen.getByText('示例.dwg')).toBeVisible();
+  expect(screen.getByText('图纸三维建模')).toBeVisible();
+  expect(screen.getByText(/正在等待下一条进度/)).toBeVisible();
+  expect(screen.queryByText(/已完成|已提交/)).toBeNull();
+});

@@ -56,6 +56,7 @@ export const BatchItemHistory = (props: Props): React.ReactElement => {
         if (!canView || !parent) { return; }
         onView({
           title: `${label} · ${row.displayName} · 第 ${attempts.indexOf(entry) + 1} 次执行`,
+          item: { name: row.displayName, status: entry.status, reason: entry.reason },
           selection: { ...scope, attemptId: entry.attemptId, agentId: batch.agentId, agentType: parent.agentType },
         });
       }}>查看执行会话（只读）</Button>

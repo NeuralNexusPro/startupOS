@@ -8,9 +8,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
 } from '../../../../lib/features/agent-collaboration';
+import { NotificationManager, NotificationStatus } from '../../../../lib/integrations/pi-agent/notification-system';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { originOSStandaloneWorker, type StandaloneWorkerRequest } from '../standalone-agent-worker';
-import { findStandaloneBoardRun, launchStandaloneBoardRun } from '../standalone-board';
+import { findStandaloneBoardRun, launchStandaloneBoardRun, notifyStandaloneItemIssues } from '../standalone-board';
 import { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from '../standalone-board-host';
 import type { StandaloneItemToolParameters } from '../standalone-item-tool';
 import type { StandaloneItemExecution } from '../standalone-run-executor';
@@ -157,12 +158,54 @@ describe('独立协作长驻宿主', () => {
     expect(rows(done)[6]!.workerAttempts![0]!.issue).toMatchObject({ status: 'failed', reason: '工具执行失败' });
     expect(rows(done).every(row => row.workerAttempts?.length === 1)).toBe(true);
     expect(done.workItems.map(item => item.status)).toEqual(['completed', 'running', 'pending']);
+    const manager = new NotificationManager(root);
+    const notices = () => manager.listNotifications({ sessionId: f.target.runId });
+    const alerts = await notices();
+    expect(alerts).toHaveLength(2);
+    for (const [index, reason] of [[2, '缺少尺寸'], [6, '工具执行失败']] as const) {
+      const row = rows(done)[index]!;
+      const batchItem = { workItemId: done.workItems[1]!.id, itemId: row.itemId, attemptId: row.workerAttempts![0]!.attemptId };
+      expect(alerts).toContainEqual(expect.objectContaining({
+        message: expect.stringContaining(reason),
+        payload: expect.objectContaining({ kind: 'batch-item-issue', activationTarget: {
+          entryType: 'agent-collaboration', entryId: f.target.definitionId, runId: f.target.runId, batchItem,
+        } }),
+      }));
+      expect(JSON.stringify(alerts)).not.toContain(row.inputRef);
+    }
+    const read = alerts[0]!;
+    await manager.updateNotificationStatus(read.id, NotificationStatus.READ);
+    await f.create().recover({ ...f.target, operationId: 'restore-notices' });
+    expect(await notices()).toHaveLength(2);
+    expect((await manager.getNotification(read.id))?.status).toBe('read');
     // ACB.10-C4: a stable 18/1/1 stage never wakes the downstream, even after a repeated command.
     await Promise.all([host.advance(f.target), f.create().advance(f.target)]);
     expect(await f.drain()).toEqual(done);
     expect(f.downstream).not.toHaveBeenCalled();
     expect(done.operations.some(op => op.kind === 'decision')).toBe(false);
     expect(await findStandaloneBoardRun(f.restart(), f.target.runId.slice('run-board-'.length), root)).toEqual(done);
+  });
+
+  it('提醒写入失败不阻塞调度，恢复只补发当前用户仍可处理的问题', async () => {
+    const f = await controlled(3, 1, 'issues');
+    const host = f.create();
+    const write = vi.spyOn(NotificationManager.prototype, 'createNotification').mockRejectedValueOnce(new Error('offline'));
+    try {
+      await host.advance(f.target);
+      f.releaseAll();
+      const done = await f.drain();
+      expect(rows(done).map(row => row.status)).toEqual(['submitted', 'submitted', 'needs_input']);
+      expect(f.errors).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledOnce();
+      await notifyStandaloneItemIssues(root, done, 'other-user');
+      await notifyStandaloneItemIssues(root, { ...done, stopRequestedAt: new Date().toISOString() }, userId);
+      expect(write).toHaveBeenCalledOnce();
+      await f.create().recover({ ...f.target, operationId: 'recover-notices' });
+      const restored = await new NotificationManager(root).listNotifications({ sessionId: f.target.runId });
+      expect(restored).toHaveLength(1);
+      expect(restored[0]?.title).toContain('第 3 项待补料');
+      expect(f.starts).toHaveLength(3);
+    } finally { write.mockRestore(); }
   });
 
   it.each([[1, 1], [4, 3], [20, 3]])('ACB.9-C2 三个输入上限 %i，峰值 %i，尾批无空执行', async (limit, peak) => {
@@ -254,6 +297,10 @@ describe('独立协作长驻宿主', () => {
     expect(f.starts).toHaveLength(9);
     expect(pool.available).toBe(3);
     expect(rows(done).map(row => row.status)).toEqual(['unknown', ...Array(8).fill('submitted')]);
+    const alerts = await new NotificationManager(root).listNotifications({ sessionId: f.target.runId });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.title).toContain('第 1 项待核对');
+    expect(alerts[0]?.message).not.toMatch(/失联|重试/);
   });
 
   it('ACB.9-C7 四份候选不等待审批，清单损坏后资源通知和命令均不能放行', async () => {

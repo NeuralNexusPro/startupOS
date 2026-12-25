@@ -168,8 +168,34 @@ describe('standalone Worker public history', () => {
     ] });
     expect(JSON.stringify(await f.read())).not.toMatch(/PRIVATE_|内部目标|交付位置|systemPrompt|toolResult|args/);
     const session = await new AgentSessionService().getSession(f.sessionId(), 'artist', { skipLlmConfigBackfill: true });
-    expect(session?.messages).toEqual([]);
+    expect(session?.messages).toMatchObject([
+      { role: 'assistant', content: '已读取图纸' },
+      { role: 'toolResult', toolName: 'build_model', metadata: { workerState: 'started' } },
+      { role: 'toolResult', toolName: 'build_model', toolResult: { presentationAction: presentation(f.sessionId()) } },
+      { role: 'assistant', content: '完成' },
+    ]);
+    expect(session).not.toHaveProperty('workerHistory');
+    const service = new AgentSessionService();
+    for (let pass = 0; pass < 2; pass++) {
+      expect((await service.listSessions('artist')).map(item => item.sessionId)).not.toContain(f.sessionId());
+    }
     expect(await readFile(f.file(), 'utf8')).not.toMatch(/PRIVATE_(DISPATCH|HIDDEN|RESULT|REASON|ARGS|PATH|THINK)/);
+  });
+
+  it('keeps existing event-only sessions readable without merging unrelated chat messages', async () => {
+    const f = await fixture();
+    model(async () => '已提交');
+    await f.run();
+    const raw = JSON.parse(await readFile(f.file(), 'utf8'));
+    delete raw.data.workerCursor;
+    raw.data.workerHistory = { sessionId: f.sessionId(), truncated: false, events: [
+      { sequence: 1, timestamp: 100, type: 'message', role: 'assistant', content: '历史记录' },
+    ] };
+    await writeFile(f.file(), JSON.stringify(raw));
+    expect(await f.read()).toMatchObject({ events: [{ content: '历史记录' }] });
+    const service = new AgentSessionService();
+    await expect(service.updateSession(f.sessionId(), { messages: [] }, 'artist')).rejects.toThrow();
+    expect(await f.read()).toMatchObject({ events: [{ content: '历史记录' }] });
   });
 
   it('ACB.6-C3 preserves a failed RoleAgent attempt without entry metadata across restart and retry', async () => {
@@ -333,7 +359,7 @@ describe('standalone Worker history verification', () => {
       expect(await a.read()).toEqual(unavailable);
     }
     const swapped = JSON.parse(original);
-    swapped.data.workerHistory.events[0].presentation = presentation(otherId);
+    swapped.data.messages[0].toolResult.presentationAction = presentation(otherId);
     await writeFile(a.file(), JSON.stringify(swapped));
     const filtered = await a.read();
     expect(filtered.status).toBe('available');

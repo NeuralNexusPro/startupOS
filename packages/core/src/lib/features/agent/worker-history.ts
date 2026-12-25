@@ -6,7 +6,7 @@ import {
   type SessionPresentationAction,
 } from './presentation';
 
-import type { AgentSession } from '../../../types/agent';
+import type { AgentMessage, AgentSession } from '../../../types/agent';
 
 export interface WorkerHistoryOwner {
   readonly sessionId: string;
@@ -27,15 +27,18 @@ export interface WorkerHistory {
   readonly truncated: boolean;
 }
 
-// Keep Worker observations separate from messages. They must never be restored as
-// prompts, added to the user's transcript, or overwritten by a messages patch.
+// Worker conversations are stored as public chat messages. Only the board may restore them.
 const MAX_EVENTS = 200;
 const MAX_TEXT = 4096;
 const toolIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const stepIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+export function isWorkerSessionId(id: string): boolean {
+  return /^acb-[a-f0-9]{32}$/.test(id);
+}
+
 export function validWorkerOwner(owner: WorkerHistoryOwner): boolean {
-  return /^acb-[a-f0-9]{32}$/.test(owner.sessionId)
+  return isWorkerSessionId(owner.sessionId)
     && owner.agentId.length > 0 && owner.agentId.length <= 255
     && !/^[.\s]|[.\s]$|[\\/:*?"<>|\p{Cc}]/u.test(owner.agentId);
 }
@@ -53,7 +56,7 @@ export function assertWorkerOwner(session: AgentSession, owner: WorkerHistoryOwn
 
 function publicText(text: string): string {
   // Never publish echoed dispatch instructions, local filenames or credentials.
-  if (/协作目标：|本轮交付任务：|执行操作：|交付位置：|已验收证据（仅作参考）|\[Internal Completion Recovery\]|-----BEGIN [\w ]*PRIVATE KEY-----/i.test(text)) return '';
+  if (/^\s*(?:NEEDS_INPUT\b|FAILED\s*$)|acb-[a-f0-9]{32}|本次只处理已由宿主登记|协作目标：|本轮交付任务：|执行操作：|交付位置：|已验收证据（仅作参考）|\[Internal Completion Recovery\]|-----BEGIN [\w ]*PRIVATE KEY-----/i.test(text)) return '';
   return text
     .replace(/(?:https?:\/\/|file:\/\/|[a-z]:[\\/]|\\\\|(?<![a-z0-9])~?\/)[^\s，。；]+/giu, '[已隐藏]')
     .replace(/\b(?:bearer\s+\S+|(?:sk|tp)-[a-z0-9._-]{8,})/giu, '[已隐藏]')
@@ -144,6 +147,41 @@ function runtimeEvent(owner: WorkerHistoryOwner, event: AgentEvent, sequence: nu
       event.isError ? 'failed' : 'completed', receiptAction(receipt?.toolResult));
   }
   return undefined;
+}
+
+/** Use the Agent chat message and presentation format. No second copy of the transcript. */
+export function workerChatMessage(event: WorkerHistoryEvent): AgentMessage {
+  const id = `worker-${event.sequence}`;
+  const { timestamp } = event;
+  if (event.type === 'message') return { id, timestamp, role: 'assistant', content: event.content };
+  const { toolCallId, toolName, state, presentation } = event;
+  return {
+    id, timestamp, role: 'toolResult', content: '', toolCallId, toolName, isError: state === 'failed',
+    metadata: { workerState: state, ...(presentation && { presentationReceipt: true }) },
+    ...(presentation && { toolResult: { presentationAction: presentation } }),
+  };
+}
+
+/** Restore only recorded public fields. A stale or forged presentation cannot change a tool's owner. */
+export function readWorkerChat(
+  owner: WorkerHistoryOwner, messages: AgentMessage[], cursor: number,
+): WorkerHistory | null {
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || messages.length !== Math.min(cursor, MAX_EVENTS)) return null;
+  const events: WorkerHistoryEvent[] = [];
+  for (const [index, message] of messages.entries()) {
+    const sequence = cursor - messages.length + index + 1;
+    if (message?.id !== `worker-${sequence}` || !Number.isFinite(message.timestamp)) return null;
+    if (message.role === 'assistant') {
+      const event = messageEvent(message, sequence, message.timestamp);
+      if (event) events.push(event);
+    } else if (message.role === 'toolResult') {
+      const [receipt] = mapSessionToolExecutions([message]);
+      const event = toolEvent(owner, sequence, message.timestamp, message.toolCallId, message.toolName,
+        String(message.metadata?.['workerState']), receipt && !receipt.isError ? receiptAction(receipt.result) : undefined);
+      if (event) events.push(event);
+    }
+  }
+  return { sessionId: owner.sessionId, events, truncated: cursor > MAX_EVENTS };
 }
 
 /** Re-project every stored field, including the canonical tool provenance, on each read. */

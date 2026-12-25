@@ -74,13 +74,13 @@ const SameOriginFrame = ({ view, reloadToken, workerModel }: {
     return clearLoadTimeout;
   }, [clearLoadTimeout, reloadToken, view.url]);
   if (failed) {
-    return <div role="alert" className="p-4 text-sm text-red-600">{workerModel
+    return <div role="alert" className="p-4 text-sm text-foreground">{workerModel
       ? '无法打开本次模型。预览文件缺失或加载失败，请刷新重试。'
       : '视图暂时不可用，请使用刷新重试。'}</div>;
   }
   return (
     <div className="relative h-full w-full">
-      {!loaded && <div role="status" className="absolute inset-0 z-10 flex items-center justify-center bg-white/90 text-sm text-gray-500"><Loader2 className="mr-2 h-4 w-4 animate-spin" />加载视图…</div>}
+      {!loaded && <div role="status" className="absolute inset-0 z-10 flex items-center justify-center bg-card text-sm text-card-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />加载视图…</div>}
       <iframe
         key={reloadToken}
         title={view.title}
@@ -187,11 +187,11 @@ const WorkerWorkbench = ({ sessionId, agentId, readOnlyPreview }: WorkerWorkbenc
       loopbackServices: [], workspaceEntries: [],
     }).ok;
   return (
-    <aside aria-label="会话工作台" className="flex min-h-0 min-w-0 flex-1 flex-col border-l border-gray-200 dark:border-gray-700">
-      <div className="flex items-center gap-2 border-b border-gray-200 px-3 py-2 text-sm dark:border-gray-700">
+    <aside aria-label="会话工作台" className="flex min-h-0 min-w-0 flex-1 flex-col border-l border-border bg-card text-card-foreground">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-2 text-sm">
         <h3 className="min-w-0 flex-1 truncate font-bold">工作台 · {title}</h3>
         {canPreview && (
-          <button type="button" aria-label="刷新模型预览" className={toolbarButton} onClick={() => setReloadToken(token => token + 1)}>
+          <button type="button" aria-label="刷新模型预览" className="rounded p-1 hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setReloadToken(token => token + 1)}>
             <RefreshCw aria-hidden="true" className="h-4 w-4" />
           </button>
         )}
@@ -200,7 +200,7 @@ const WorkerWorkbench = ({ sessionId, agentId, readOnlyPreview }: WorkerWorkbenc
         {canPreview && url ? (
           <SameOriginFrame key={url} workerModel reloadToken={reloadToken} view={{ title, url }} />
         ) : (
-          <p role="status" className="p-4 text-sm text-gray-600 dark:text-gray-300">无法打开本次模型。预览地址、格式或版本信息不可用。</p>
+          <p role="status" className="p-4 text-sm text-foreground">无法打开本次模型。预览地址、格式或版本信息不可用。</p>
         )}
       </div>
     </aside>

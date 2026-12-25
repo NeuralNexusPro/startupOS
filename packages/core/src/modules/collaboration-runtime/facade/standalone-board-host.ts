@@ -8,7 +8,7 @@ import { getDataRoot } from '../../../lib/paths';
 import { CollaborationExecutionStore, type CollaborationExecutionDependencies } from './contract-execution';
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
 import {
-  advanceStandaloneBoardRun, inspectBoardBatch, launchStandaloneBoardRun, reconcileStandaloneBoardItem,
+  advanceStandaloneBoardRun, inspectBoardBatch, launchStandaloneBoardRun, notifyStandaloneItemIssues, reconcileStandaloneBoardItem,
   recoveryCommands, recoveryTarget, retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
   type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
 } from './standalone-board';
@@ -236,6 +236,7 @@ export class StandaloneBoardHost {
     this.ensureOpen();
     const result = await reconcileStandaloneBoardItem(this.store, input);
     this.options.capacity?.reconcile(this.root, result.ledger);
+    await notifyStandaloneItemIssues(this.root, result.ledger, this.options.dependencies.standaloneItemHost.userId);
     return result;
   }
 
@@ -246,7 +247,9 @@ export class StandaloneBoardHost {
     const ledger = await inspectBoardBatch(this.store, request);
     this.ensureOpen();
     if (ledger.stopRequestedAt) this.stopDispatch(ledger);
-    return this.sweep(ledger, request, false);
+    const latest = await this.sweep(ledger, request, false);
+    await notifyStandaloneItemIssues(this.root, latest, this.options.dependencies.standaloneItemHost.userId);
+    return latest;
   }
 
   private stopDispatch(ledger: StandaloneRunLedger) {
@@ -436,5 +439,8 @@ export class StandaloneBoardHost {
     }
     run.active--;
     run.wake();
+    if (attempt.issue) {
+      await notifyStandaloneItemIssues(this.root, ledger, this.options.dependencies.standaloneItemHost.userId, claim);
+    }
   }
 }

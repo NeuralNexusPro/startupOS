@@ -110,7 +110,9 @@ export async function createLocalBatchHost(options: LocalBatchStartup): Promise<
   }
   const [, allowed] = pins.map(checkPin);
   const hostRequire = createRequire(__filename);
-  const owner = new AsyncLocalStorage<{ sessionId: string; signal: AbortSignal }>();
+  const owner = new AsyncLocalStorage<{
+    sessionId: string; signal: AbortSignal; observe?: StandaloneItemToolParameters['observeConversation'];
+  }>();
   async function runTask(task: InnerTask) {
     const active = owner.getStore();
     if (!active || !current() || task.sessionId !== active.sessionId
@@ -120,7 +122,23 @@ export async function createLocalBatchHost(options: LocalBatchStartup): Promise<
     const { agentManager } = await import('@originos/core/lib/features/agent/server');
     const agent = agentManager.getAgent(task.sessionId);
     if (!agent) throw new Error('逐项会话已失效');
-    return agent.runIsolatedToolTask(task.tools, task.prompt, AbortSignal.any([task.signal, active.signal]));
+    const signal = AbortSignal.any([task.signal, active.signal]);
+    const approved = new Set(task.tools.map(tool => tool.name));
+    return agent.runIsolatedToolTask(task.tools, task.prompt, signal, event => {
+      if (signal.aborted || !active.observe) return;
+      if (event.type === 'message_end') {
+        if (event.message.role === 'assistant' && current()) active.observe(event);
+        return;
+      }
+      if (event.type !== 'tool_execution_start' && event.type !== 'tool_execution_end'
+        && event.type !== 'tool_execution_update') return;
+      if (!approved.has(event.toolName) || !current()) return;
+      if (event.type === 'tool_execution_end') {
+        const details: unknown = event.result?.details;
+        const rejected = !!details && typeof details === 'object' && 'ok' in details && details.ok === false;
+        active.observe({ ...event, isError: event.isError || rejected });
+      } else active.observe(event);
+    });
   }
   const { definitionId } = policy;
   const inputs = createLocalBatchInputs({ root, definitionId, storage, confirmDirectory });
@@ -151,7 +169,9 @@ export async function createLocalBatchHost(options: LocalBatchStartup): Promise<
         const { bindToolsToSession } = await import('@originos/core/lib/features/agent/server');
         const [bound] = bindToolsToSession([{ execute }], source.sessionId);
         if (!bound || !current()) throw new Error('逐项授权已变更');
-        return owner.run({ sessionId: source.sessionId, signal }, () => bound.execute(call, { ...input, displayName }, signal));
+        const { observeConversation: observe, ...files } = input;
+        return owner.run({ sessionId: source.sessionId, signal, observe },
+          () => bound.execute(call, { ...files, displayName }, signal));
       },
     };
     return Object.freeze(guarded);

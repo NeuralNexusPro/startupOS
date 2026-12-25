@@ -12,6 +12,7 @@ import type { BatchDetail, SessionView } from './useTaskDrawer';
 
 interface Props {
   batch: BatchDetail;
+  initialItemId?: string;
   viewing: boolean;
   onView: (session: SessionView) => void;
   onRefresh: () => void;
@@ -90,9 +91,9 @@ function useParent(batch: BatchDetail, check: number): ParentState | undefined {
 const issue = (row: BoardItem): boolean => row.status === 'failed' || row.status === 'needs_input' || row.status === 'unknown';
 const pageSize = 6;
 
-export const BatchItems = ({ batch, viewing, onView, onRefresh }: Props): React.ReactElement => {
+export const BatchItems = ({ batch, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
   const { items, revision, definitionId, runId, definitionVersion } = batch;
-  const [chosen, setChosen] = useState(() => (items.find(issue) ?? items[0])?.itemId);
+  const [chosen, setChosen] = useState(() => initialItemId ?? (items.find(issue) ?? items[0])?.itemId);
   const [filter, setFilter] = useState('all');
   const [refresh, setRefresh] = useState(0);
   const { feedback, submit } = useBatchCommands(onRefresh, definitionVersion);
@@ -106,6 +107,12 @@ export const BatchItems = ({ batch, viewing, onView, onRefresh }: Props): React.
   const section = useRef<HTMLElement>(null);
   const focusAfter = useRef<string>();
   const wasViewing = useRef(false);
+  useEffect(() => {
+    if (initialItemId) {
+      selected.current?.focus({ preventScroll: true });
+      selected.current?.scrollIntoView?.({ block: 'center' });
+    }
+  }, [initialItemId]);
   useLayoutEffect(() => {
     if (wasViewing.current && !viewing) { selected.current?.focus({ preventScroll: true }); }
     wasViewing.current = viewing;

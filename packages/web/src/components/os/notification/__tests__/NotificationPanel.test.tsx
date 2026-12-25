@@ -74,6 +74,19 @@ describe('NotificationPanel details and actions', () => {
     window.removeEventListener('originos:notification-activate', activated);
   });
 
+  it('preserves the selected batch item and attempt when opening a reminder', async () => {
+    const target = { entryType: 'agent-collaboration', entryId: 'flow', runId: 'run',
+      batchItem: { workItemId: 'models', itemId: 'item-7', attemptId: 'try-1' } };
+    state.notifications = [notification({ title: '第 7 项待补料', payload: { activationTarget: target } })];
+    const activated = vi.fn();
+    window.addEventListener('originos:notification-activate', activated, { once: true });
+    render(<NotificationPanel onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /立即处理：第 7 项待补料/ }));
+    await waitFor(() => expect(activated).toHaveBeenCalledOnce());
+    expect((activated.mock.calls[0]?.[0] as CustomEvent).detail).toEqual(target);
+    expect(markNotificationRead).toHaveBeenCalledWith('notification-1');
+  });
+
   it('dismisses without executing or expanding the notification', () => {
     state.notifications = [notification()];
     render(<NotificationPanel onClose={vi.fn()} />);

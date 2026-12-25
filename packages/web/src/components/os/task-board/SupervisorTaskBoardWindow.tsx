@@ -44,6 +44,7 @@ import { collaborationKey, useCollaborationCatalog, useCollaborationHistory } fr
 import { useTaskDrawer } from './useTaskDrawer';
 import { WorkerSessionEntry, WorkerSessionPanel } from './WorkerSession';
 
+import type { BatchIssueTarget } from '@/services/agent-collaboration/batch-notification';
 import type { SupervisorTaskBoardProject, SupervisorTaskBoardTask } from '@originos/core/modules/collaboration-runtime/facade';
 import type { CollaborationTopology, RuntimeEvent } from '@originos/core/modules/collaboration-runtime/session/types';
 
@@ -139,6 +140,7 @@ interface SupervisorTaskBoardWindowProps {
   initialProjectId?: string;
   initialProjectName?: string;
   initialRun?: RunRef;
+  initialItem?: BatchIssueTarget;
   onBuild?: () => void;
 }
 
@@ -185,7 +187,7 @@ export function restoredConversationEvents(project: SupervisorTaskBoardProject |
   return { sessionId, events };
 }
 
-export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName, initialRun, onBuild }: SupervisorTaskBoardWindowProps): React.ReactElement => {
+export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName, initialRun, initialItem, onBuild }: SupervisorTaskBoardWindowProps): React.ReactElement => {
   const [projection, setProjection] = useState<BoardProjection>();
   const [accessLost, setAccessLost] = useState(false);
   const [error, setError] = useState<string>();
@@ -299,6 +301,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   function navigate(id: string, ref?: RunRef, definitionId?: string): void {
     ++generation.current;
     if (supervisorId && supervisorId !== id) {useCollaborationUi.getState().reset();}
+    pendingIssue.current = undefined; setStaleIssue(false);
     setNotice(undefined); setTopologyLoading(false);
     if (drawer.selection) {drawer.close();}
     setParentKey(undefined); setDefinitionFilter(definitionId); setProjectFilter(id); setQuery(''); setCompose(false); setReceipt('');
@@ -417,6 +420,22 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   const mainTasks = !collaborationId && projectFilter === 'all' ? allTasks : boardTasks(visibleProjects, visibleRuns);
   const parent = mainTasks.find((item): item is MainTask => 'children' in item && item.key === parentKey);
   const childCards = selectedRun ? deliveryCards(selectedRun.tasks, selectedRun.name, selectedRun) : [];
+  // Read the current projection before opening a reminder. Never follow it into a replacement attempt.
+  const pendingIssue = useRef(initialItem);
+  const [staleIssue, setStaleIssue] = useState(false);
+  useEffect(() => {
+    const issue = pendingIssue.current;
+    if (!issue || !initialRun || !selectedRun || drawer.selection || runKey(selectedRun) !== runKey(initialRun)) { return; }
+    pendingIssue.current = undefined;
+    const card = childCards.find(entry => entry.task.id === issue.workItemId && entry.task.source === 'standalone'
+      && entry.task.runId === initialRun.runId && entry.task.standalone?.definitionId === initialRun.definitionId);
+    const row = card?.task.standalone?.items?.find(item => item.itemId === issue.itemId);
+    if (!card || row?.attemptId !== issue.attemptId || (!row.resumeAction && row.status !== 'unknown')) {
+      setStaleIssue(true);
+      return;
+    }
+    drawer.open(card, row.itemId);
+  }, [childCards, drawer, initialRun, selectedRun]);
   const items = scoped ? childCards : parent?.children ?? mainTasks;
   function openParent(item: MainTask): void {
     if (item.run) {navigate('all', item.run, collaborationId); return;}
@@ -445,6 +464,9 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     {directory.failed && <p role="alert" className="px-3 py-2 text-sm text-muted-foreground">协作目录加载失败，刷新后重试。</p>}
     {historyScope.error && <p role="alert" className="px-3 py-2 text-sm text-destructive">{historyScope.error}</p>}
     {historyScope.loading && !scoped && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">正在读取协作任务…</p>}
+    {staleIssue && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">
+      这条提醒对应的执行状态已变化，请查看最新进度。
+    </p>}
     {runs.error && <p role="alert" className="px-3 py-2 text-sm text-destructive">{runs.error}</p>}
     {selectedRun && <RunReceipt run={selectedRun} advancing={runs.advancing} error={runs.actionError}
       onAdvance={() => void runs.advance(selectedRun)} />}
@@ -586,6 +608,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           workerEntry={selectedTask.source === 'standalone' && <div ref={batchEntry} tabIndex={-1} className="space-y-3">
             {drawer.batchDetail
               ? <BatchItems batch={drawer.batchDetail} viewing={Boolean(drawer.viewer)} onView={drawer.showSession}
+                initialItemId={drawer.initialItemId}
                 onRefresh={() => { void runs.refresh(); void load(); }} />
               : <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
             {drawer.batches.map(view => <Button type="button" variant="outline" size="sm" className="max-w-full"

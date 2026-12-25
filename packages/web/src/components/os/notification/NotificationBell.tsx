@@ -18,7 +18,7 @@ export default function NotificationBell() {
 
   useEffect(() => {
     fetchNotifications();
-    const interval = setInterval(() => fetchNotifications({ silent: true }), 30000);
+    const interval = setInterval(() => fetchNotifications({ silent: true }), 5000);
     return () => clearInterval(interval);
   }, [fetchNotifications]);
 
