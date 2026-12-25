@@ -6,6 +6,11 @@
 |---|---|---|---|---|
 | ACB8-T1 | 接收受信清单并生成子项 | [`materialize-collaboration-batch-items`](../../../../openspec/changes/materialize-collaboration-batch-items/proposal.md) | [本地联合验收通过](../../../../openspec/changes/materialize-collaboration-batch-items/tasks.md) | AC1–3、AC6 |
 | ACB8-T2 | 隔离并核对每次执行的输入输出 | [`bind-collaboration-item-artifacts`](../../../../openspec/changes/bind-collaboration-item-artifacts/proposal.md) | [本地联合验收通过](../../../../openspec/changes/bind-collaboration-item-artifacts/tasks.md) | AC4–6 |
+| ACB8-T3 | 逐项复用原生 Agent 会话 | [`reuse-agent-sessions-for-collaboration-items`](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/proposal.md) | [本地集成](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/tasks.md) | AC7–9 |
+
+## ACB8-T3 普通会话与协作交付
+
+沿用现有清单和调度。先让 Core 会话服务与工具装载器支持逐项附件隔离，再调整 `standalone-agent-worker.ts` 及回执验证，最后让双端宿主分别核验能力。桌面 `local-batch-host.ts` 要区分普通逐项助手与清单、汇总工具。旧授权不能静默升级，禁止修改用户助手以满足启动条件。详见[执行与回滚设计](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/design.md)。
 
 ## ACB8-T1 接收受信清单并生成子项
 

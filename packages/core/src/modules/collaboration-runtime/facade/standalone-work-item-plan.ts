@@ -64,6 +64,8 @@ export interface StandaloneBatchItemAttempt extends Omit<StandaloneWorkerAttempt
   readonly itemRevision: number;
   readonly ownerId: string;
   readonly toolName: string;
+  /** Absent on historical dedicated-tool claims. Bound into every operation hash. */
+  readonly executionMode?: 'agent-session-v1';
   readonly claimedAt: string;
   readonly leaseExpiresAt: string;
   readonly renewals?: readonly StandaloneLeaseRenewal[];

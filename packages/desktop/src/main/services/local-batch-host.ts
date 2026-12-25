@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { Type } from '@sinclair/typebox';
@@ -9,20 +10,31 @@ import { z } from 'zod';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 import type { AgentCollaborationDefinition } from '@originos/core/lib/features/agent-collaboration';
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
-import type { StandaloneItemToolParameters } from '@originos/core/modules/collaboration-runtime/facade';
+import type {
+  StandaloneItemAccess, StandaloneItemExecutionHost, StandaloneItemToolParameters,
+} from '@originos/core/modules/collaboration-runtime/facade';
 import type { DesktopBatchOptions } from './collaboration-standalone-batch-ipc';
 import { canProtectCompletions, type DesktopProofStorage } from './collaboration-standalone-recovery';
 import { createLocalBatchInputs } from './local-batch-inputs';
+import { createCandidatePairReader, matchesCandidatePair } from './native-candidate-reader';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const agentPin = z.object({
   agentId: z.string().regex(collaborationIdPattern), name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
   agent: digest, tools: digest, entry: digest, board: digest, runtime: digest,
 }).strict();
-const policySchema = z.object({
+const legacyPolicy = z.object({
   version: z.literal(1), root: z.string(), definitionId: z.string().regex(collaborationIdPattern),
   capacity: z.number().int().min(1).max(8), dispatch: agentPin, item: agentPin, report: agentPin,
 }).strict();
+const sessionPin = agentPin.omit({ board: true, name: true }).extend({
+  // A single ordinary module may have no separate runtime/entry.cjs.
+  runtime: digest.optional(), reader: z.literal('candidate-pair-v1'),
+  resultTools: z.array(agentPin.shape.name).nonempty().refine(names => new Set(names).size === names.length),
+});
+const policySchema = z.discriminatedUnion('version', [
+  legacyPolicy, legacyPolicy.extend({ version: z.literal(2), item: sessionPin }),
+]);
 type Pin = z.infer<typeof agentPin>;
 type Policy = z.infer<typeof policySchema>;
 
@@ -32,6 +44,8 @@ interface LocalBatchStartup {
   profile: string;
   storage: DesktopProofStorage;
   confirmDirectory(directory: string): Promise<boolean>;
+  /** An attachment reference never inherits the original directory grant. */
+  authorizeSupplement?: StandaloneItemAccess['authorizeSupplement'];
 }
 
 interface InnerTask {
@@ -71,52 +85,70 @@ export function permitsLocalBatch(policy: Policy, definition: AgentCollaboration
 export async function createLocalBatchHost(options: LocalBatchStartup): Promise<DesktopBatchOptions | undefined> {
   const { root, profile, storage, confirmDirectory } = options;
   const file = path.join(profile, 'batch-host.json');
-  const watched = new Map<string, string>();
+  const watched = new Map<string, string | undefined>();
   try { watched.set(file, stamp(file)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+  const policy = policySchema.parse(JSON.parse(await readFile(file, 'utf8')));
   if (policy.root !== root || realpathSync(root) !== root || !await canProtectCompletions(storage)) return;
   const pins = [policy.dispatch, policy.item, policy.report];
   if (new Set(pins.map(p => p.agentId)).size !== 3) throw new Error('批量工具授权重复');
   function current() {
     try {
-      for (const [filename, version] of watched) if (stamp(filename) !== version) return false;
+      for (const [filename, version] of watched) {
+        if (version === undefined) {
+          if (lstatSync(filename, { throwIfNoEntry: false })) return false;
+        } else if (stamp(filename) !== version) return false;
+      }
       return true;
     } catch { return false; }
   }
-  function verified(filename: string, hash: string) {
+  async function verified(filename: string, hash: string) {
     watched.set(filename, stamp(filename));
-    const bytes = readFileSync(filename);
+    const bytes = await readFile(filename);
     if (createHash('sha256').update(bytes).digest('hex') !== hash) throw new Error('批量工具已变更');
     return bytes.toString('utf8');
   }
-  function checkPin(pin: Pin) {
+  const hostRequire = createRequire(__filename);
+  async function checkPin(pin: Policy['item']) {
     const dir = path.join(root, 'agents', pin.agentId);
-    verified(path.join(dir, 'Agent.md'), pin.agent);
-    const text = verified(path.join(dir, 'Tool.md'), pin.tools);
+    await verified(path.join(dir, 'Agent.md'), pin.agent);
+    const text = await verified(path.join(dir, 'Tool.md'), pin.tools);
     const frontmatter = parse(/^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '');
     const config = z.object({
-      runtimeModule: z.string().regex(/^runtime\/[a-z0-9_-]+\.cjs$/i), boardRuntimeModule: z.literal('runtime/board.cjs'),
-      allowedTools: z.array(z.string()),
+      runtimeModule: z.string().regex(/^runtime\/[a-z0-9_-]+\.cjs$/i), allowedTools: z.array(z.string()),
     }).parse(frontmatter);
-    if (!config.allowedTools.includes(pin.name)) throw new Error('批量工具未声明');
-    verified(path.join(dir, config.runtimeModule), pin.entry);
-    verified(path.join(dir, 'runtime/entry.cjs'), pin.runtime);
-    verified(path.join(dir, config.boardRuntimeModule), pin.board);
-    return new Set(config.allowedTools);
+    const names = 'reader' in pin ? pin.resultTools : [pin.name];
+    if (names.some(name => !config.allowedTools.includes(name))) throw new Error('批量工具未声明');
+    const entry = path.join(dir, config.runtimeModule);
+    await verified(entry, pin.entry);
+    const runtime = path.join(dir, 'runtime/entry.cjs');
+    if (pin.runtime) await verified(runtime, pin.runtime);
+    else watched.set(runtime, undefined);
+    if ('board' in pin) {
+      const module = z.object({ boardRuntimeModule: z.literal('runtime/board.cjs') }).parse(frontmatter);
+      await verified(path.join(dir, module.boardRuntimeModule), pin.board);
+    }
+    return { allowed: new Set(config.allowedTools), entry };
   }
-  const [, allowed] = pins.map(checkPin);
-  const hostRequire = createRequire(__filename);
+  const [, native] = await Promise.all(pins.map(checkPin));
+  if (!native || !current()) throw new Error('本机批量授权失效');
+  const { allowed } = native;
+  if (policy.version === 2) {
+    const runtime: unknown = hostRequire(native.entry);
+    if (!runtime || typeof runtime !== 'object' || !('createTools' in runtime) || typeof runtime.createTools !== 'function') {
+      throw new Error('逐项助手普通入口无效');
+    }
+  }
   const owner = new AsyncLocalStorage<{
     sessionId: string; signal: AbortSignal; observe?: StandaloneItemToolParameters['observeConversation'];
   }>();
   async function runTask(task: InnerTask) {
     const active = owner.getStore();
-    if (!active || !current() || task.sessionId !== active.sessionId
-      || task.tools.some(tool => !allowed?.has(tool.name) || tool.name === policy.item.name)) {
+    if (policy.version !== 1 || !active || !current() || task.sessionId !== active.sessionId
+      || task.tools.some(tool => !allowed.has(tool.name) || tool.name === policy.item.name)) {
       throw new Error('逐项会话或工具不匹配');
     }
     const { agentManager } = await import('@originos/core/lib/features/agent/server');
@@ -141,7 +173,12 @@ export async function createLocalBatchHost(options: LocalBatchStartup): Promise<
     });
   }
   const { definitionId } = policy;
-  const inputs = createLocalBatchInputs({ root, definitionId, storage, confirmDirectory });
+  const itemTool = policy.version === 1 ? policy.item.name : policy.item.reader + '-' + createHash('sha256')
+    .update(JSON.stringify([policy.dispatch, policy.item, policy.report])).digest('hex');
+  const inputs = createLocalBatchInputs({
+    root, definitionId, storage, confirmDirectory, sessionTool: policy.version === 2 ? itemTool : undefined,
+    dispatchAgentId: policy.dispatch.agentId, itemAgentId: policy.item.agentId,
+  });
   async function load(pin: Pin): Promise<AgentTool> {
     if (!current()) throw new Error('本机批量授权失效');
     const agentBaseDir = path.join(root, 'agents', pin.agentId);
@@ -177,30 +214,64 @@ export async function createLocalBatchHost(options: LocalBatchStartup): Promise<
     return Object.freeze(guarded);
   }
   const dispatch = await load(policy.dispatch);
-  const item = await load(policy.item);
+  const authorize: StandaloneItemAccess['authorize'] = async (scope, purpose, signal) => {
+    if (!current() || scope.assignedAgentId !== policy.item.agentId) return null;
+    if (policy.version === 2) {
+      if (scope.executionMode !== 'agent-session-v1' || scope.toolName !== itemTool) return null;
+      if ((scope.sessionResult || purpose === 'submit') && !matchesCandidatePair(scope, policy.item.resultTools)) return null;
+    } else if (scope.executionMode !== undefined || scope.toolName !== policy.item.name) return null;
+    const grant = await inputs.authorizeItem(scope, purpose, signal);
+    return current() ? grant : null;
+  };
+  let item: StandaloneItemExecutionHost;
+  if (policy.version === 2) {
+    const reader = createCandidatePairReader({
+      definitionId, agentId: policy.item.agentId, toolName: itemTool, resultTools: policy.item.resultTools, current,
+    });
+    const authorizeSupplement = options.authorizeSupplement;
+    item = {
+      userId: 'default', toolName: itemTool, executionMode: 'agent-session-v1',
+      readSessionResult: reader, isSessionReader: fn => fn === reader && current(), authorize,
+      async authorizeSupplement(scope, signal) {
+        const active = () => !signal.aborted && current() && options.authorizeSupplement === authorizeSupplement;
+        if (!authorizeSupplement || !active() || scope.userId !== 'default' || scope.definitionId !== definitionId) return null;
+        const grant = await authorizeSupplement(scope, signal);
+        return active() ? grant : null;
+      },
+    };
+  } else {
+    const tool = await load(policy.item);
+    item = { userId: 'default', toolName: tool.name, executionTool: tool,
+      isIsolatedTool: fn => current() && fn === tool.execute, authorize };
+  }
   const report = await load(policy.report);
   const { StandaloneItemCapacity, resolveStandaloneWorkerIdentity, originOSStandaloneWorker } =
     await import('@originos/core/modules/collaboration-runtime/facade');
   if (!current()) throw new Error('本机批量授权失效');
   return {
-    root, capacity: new StandaloneItemCapacity(policy.capacity), isolatedItemTool: item.execute,
+    root, capacity: new StandaloneItemCapacity(policy.capacity),
+    ...(item.executionMode === 'agent-session-v1'
+      ? { sessionReader: item.readSessionResult } : { isolatedItemTool: item.executionTool?.execute }),
     capabilities: { supportsForEach: true, permitsBatch: d => current() && permitsLocalBatch(policy, d) },
     authorizeRun: target => current() && ('action' in target || target.definitionId === definitionId),
     dependencies: {
       standaloneBatchHost: {
         userId: 'default', toolName: dispatch.name, executionTool: dispatch,
-        authorize: (scope, signal) => current() && scope.assignedAgentId === policy.dispatch.agentId
-          ? inputs.authorizeBatch(scope, signal) : Promise.resolve(null),
+        async authorize(scope, signal) {
+          if (!current() || scope.assignedAgentId !== policy.dispatch.agentId || scope.toolName !== dispatch.name) return null;
+          const grant = await inputs.authorizeBatch(scope, signal);
+          return current() ? grant : null;
+        },
       },
-      standaloneItemHost: {
-        userId: 'default', toolName: item.name, executionTool: item,
-        isIsolatedTool: fn => current() && fn === item.execute,
-        authorize: (scope, purpose, signal) => current() && scope.assignedAgentId === policy.item.agentId
-          ? inputs.authorizeItem(scope, purpose, signal) : Promise.resolve(null),
-      },
+      standaloneItemHost: item,
     },
     ports: {
-      resolveIdentity: row => resolveStandaloneWorkerIdentity(row),
+      async resolveIdentity(row) {
+        if (!current()) throw new Error('本机批量授权失效');
+        const identity = await resolveStandaloneWorkerIdentity(row);
+        if (!current()) throw new Error('本机批量授权失效');
+        return identity;
+      },
       worker: {
         async execute(request) {
           if (!current() || request.item.assignedAgentId !== policy.report.agentId

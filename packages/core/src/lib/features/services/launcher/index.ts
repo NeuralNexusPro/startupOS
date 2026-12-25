@@ -26,3 +26,6 @@ export {
   getLauncher,
   listEntryTypes,
 } from './registry';
+
+export { openItemAgentSession, type ItemAgentSession, type ItemAgentSessionRequest } from './item-session';
+export type { ItemSessionAttachment } from './item-workspace';

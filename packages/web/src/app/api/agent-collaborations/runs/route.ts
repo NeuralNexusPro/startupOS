@@ -4,12 +4,13 @@ import { NextResponse } from 'next/server';
 
 import { AgentCollaborationValidationError, BoardRequestConflictError, boardRequestId, normalizeBoardRequest, prepareAgentCollaborationRun } from '@originos/core/lib/features/agent-collaboration';
 import {
-  executeStandaloneWorkItem, isStandaloneItemHistoryQuery, isStandaloneItemResumeRequest,
-  type StandaloneItemResumeRequest,
+  executeStandaloneWorkItem, isStandaloneItemAnswer, isStandaloneItemHistoryQuery, isStandaloneItemQuestionQuery,
+  isStandaloneItemResumeRequest, type StandaloneItemAnswer, type StandaloneItemResumeRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 import {
-  advanceBoardRun, boardItemHistory, boardReviewStore, boardStore, controlBoardBatch, launchBoardRun, lookupBoardRun, resumeBoardItem,
+  advanceBoardRun, answerBoardItemQuestion, boardItemHistory, boardItemQuestion, boardReviewStore, boardStore,
+  controlBoardBatch, launchBoardRun, lookupBoardRun, resumeBoardItem,
   type BoardBatchCommand,
 } from '@/services/agent-collaboration/board-host';
 
@@ -24,17 +25,25 @@ function itemError(status: number, error: string): NextResponse {
   return NextResponse.json({ error }, { status, headers: privateHeaders });
 }
 
+async function getItemView(request: Request, params: URLSearchParams): Promise<NextResponse> {
+  const userId = localWorkerUser(request);
+  if (!userId) { return itemError(403, '无权查看该项'); }
+  const { view, ...input } = Object.fromEntries(params);
+  if (view === 'itemQuestion') {
+    if (!isStandaloneItemQuestionQuery(input) || !matchesRun(input)) { return itemError(400, '单项提问查询无效'); }
+    const data = await boardItemQuestion(input, userId);
+    return NextResponse.json({ data }, { headers: privateHeaders });
+  }
+  if (!isStandaloneItemHistoryQuery(input) || !matchesRun(input)) { return itemError(400, '单项查询无效'); }
+  const data = await boardItemHistory(input, userId);
+  return NextResponse.json({ data }, { headers: privateHeaders });
+}
+
 export async function GET(request: Request): Promise<NextResponse> {
   const params = new URL(request.url).searchParams;
   if (new Set(params.keys()).size !== params.size) { return itemError(400, '协作运行查询无效'); }
-  if (params.get('view') === 'itemHistory') {
-    const userId = localWorkerUser(request);
-    if (!userId) { return itemError(403, '无权查看该项'); }
-    const { view: _view, ...input } = Object.fromEntries(params);
-    if (!isStandaloneItemHistoryQuery(input) || !matchesRun(input)) { return itemError(400, '单项查询无效'); }
-    const data = await boardItemHistory(input, userId);
-    return NextResponse.json({ data }, { headers: privateHeaders });
-  }
+  const view = params.get('view');
+  if (view === 'itemHistory' || view === 'itemQuestion') { return getItemView(request, params); }
   const query = runQuery.safeParse(Object.fromEntries(params));
   if (!query.success) {
     return NextResponse.json({ error: '协作运行查询无效' }, { status: 400 });
@@ -62,10 +71,20 @@ export async function GET(request: Request): Promise<NextResponse> {
   }
 }
 
-async function postItemCommand(request: Request, command: StandaloneItemResumeRequest): Promise<NextResponse> {
+function itemAnswerPayload(raw: unknown): object | undefined {
+  if (!raw || typeof raw !== 'object' || !('action' in raw) || raw.action !== 'answerItemQuestion') { return; }
+  const { action: _action, ...input } = raw;
+  return input;
+}
+
+async function postItemCommand(request: Request, command: StandaloneItemResumeRequest | StandaloneItemAnswer): Promise<NextResponse> {
   if (new URL(request.url).search || !matchesRun(command)) { return itemError(400, '单项操作参数无效'); }
   const userId = localWorkerUser(request);
   if (!userId || !request.headers.has('origin')) { return itemError(403, '无权操作该项'); }
+  if ('questionId' in command) {
+    const data = await answerBoardItemQuestion(command, userId);
+    return NextResponse.json({ data }, { headers: privateHeaders });
+  }
   try {
     const data = await resumeBoardItem(command, userId);
     return data ? NextResponse.json({ data }, { headers: privateHeaders }) : itemError(503, '批量协作宿主暂不可用');
@@ -117,7 +136,9 @@ async function postBatchCommand(request: Request, command: BoardBatchCommand): P
 export async function POST(request: Request): Promise<NextResponse> {
   let raw: unknown;
   try { raw = await request.json(); }
-  catch { return NextResponse.json({ error: '协作运行请求格式无效' }, { status: 400 }); }
+  catch { return itemError(400, '协作运行请求格式无效'); }
+  const answer = itemAnswerPayload(raw);
+  if (answer) { return isStandaloneItemAnswer(answer) ? postItemCommand(request, answer) : itemError(400, '单项应答参数无效'); }
   if (isStandaloneItemResumeRequest(raw)) { return postItemCommand(request, raw); }
   const batch = batchCommand.safeParse(raw);
   if (batch.success) { return postBatchCommand(request, batch.data); }

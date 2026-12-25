@@ -1,5 +1,35 @@
 # ACB.8 架构设计
 
+## ACB8-T3 目标与已有实现
+
+以本地 `dev@c2b06730` 的普通协作节点为对照。每次认领新建独立会话，沿用 `launch` 加载原 Agent，再以 `agent.prompt` 交代任务。Agent 决定何时提问和调用哪些工具。两份输入各有一段会话历史，重试另开会话，用户回答进行中的提问时才继续原会话。
+
+受信宿主负责独立输入、运行授权、实际回执及恢复核对。参见[原生会话设计](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/design.md)。下文的专用工具路径保留为既有实现基线。新路径仍须满足同等的逐项隔离、当前尝试核验与可信退出要求。
+
+### 会话边界
+
+协作宿主通过 Core 启动器的 `openItemAgentSession` 为一次已认领的执行保留会话号。原生工具工厂来自受信定义，输入、项目和输出使用本次专属工作区。确认会话归属后才传入主附件和可选补充附件。每轮派发和每次工具调用前复查执行权与已暂存输入。通用文件工具只能写入当前工作区的 `output/`。通用命令执行和共享记忆写入不进入逐项工具集。普通单次节点不启用这组限制。
+
+原生提问结束本轮模型调用，执行槽仍归当前项。正在等待的会话由宿主持有。当前用户从对应项回答后才可恢复原会话。已保存的历史只供查阅，不能用来答题或重建执行授权。交付和退出核对结束后关闭工作区。
+
+### 已确认会话的工作区
+
+协作运行门面通过服务启动器的 `openItemAgentSession` 取得独占的会话句柄。沿用 `launch`、原私有工具与附件消息协议。每个尝试有新的会话号及独立数据根，先确认归属再传入单项附件。宿主核验大小、摘要与文件版本，工具执行和后续应答前复核授权。私有 Node 入口从可信原定义目录装载，传给工具的工作目录和数据根都指向本项。通用写入限制在本项输出区，不开放通用命令执行，不共享可写记忆。
+
+会话历史只保存公开事件。普通窗口清理不会释放宿主保留的会话，仍在派发或执行工具时不得关闭。宿主完成交付核对、确认停止后释放临时工作区。读取既有定义不修改助手目录，工具仍须可信，目录隔离不提供任意第三方代码沙箱。
+
+### 逐项执行来源和在途应答
+
+受信宿主通过 `StandaloneItemSessionHost` 选择 `agent-session-v1`。在认领时固定执行来源，旧尝试沿用原模式。授权标识由宿主登记，真实工具名和调用号来自会话事件。接收结果前须验证用户、运行、清单、原项、尝试、执行会话、输入摘要和同一构建。受信读取器 `readSessionResult` 只解释本次调用的结构化记录，并按完整清单逐份提供对应版本的字节。Core 检查数量、文件名、长度和实际摘要。第 2 版回执以 `source.sessionResult` 保留建模或其他工具的调用来源、版本与逐文件证据摘要，禁止用回复、单独预览或目录残留补全。
+
+`StandaloneBoardHost.readItemQuestion` 与 `answerItemQuestion` 由受信宿主代入访问主体。当前问题按协作、运行、工作项、子项和尝试定位，应答另核对原问题号并只消费一次。问题等待期间保留会话与并发名额，用户作答后在原会话继续派发文字。取消、已关闭宿主、过期尝试和只读历史无法应答。缺少可信退出证明时继续等待核对，恢复只核对原尝试。
+
+### Web 受信宿主与原生会话
+
+服务端通过 `registerWebBoardHost` 注册受信的 `WebBoardHostOptions<StandaloneItemSessionHost>`。登记时固定容量、恢复与回执端口、读取器、授权函数和流程范围。恢复期间拒绝新派发，撤销后不能通过更换函数或重新请求接续旧授权。缺少有效宿主时关闭逐项能力，普通单次协作保留。
+
+`/api/agent-collaborations/runs` 同源 GET 的 `view=itemQuestion` 查询本次尝试的活动问题，POST 的 `action=answerItemQuestion` 提交问题号及答案。两者都要提供定义、运行、父工作项、子项和尝试标识。服务端绑定当前主体并复核操作权限。返回 `data` 中的 `available`、`accepted` 或 `unavailable`，禁止缓存和从只读会话历史提交答案。客户端不传真实会话号、模型或工具实现。
+
 ## 现状与影响模块
 
 `board-request.ts` 接收单次要求，`standalone-agent-worker.ts` 普通交付返回会话 ID 与文字证据。受信分发还返回结构化工具回执。`standalone-work-item-plan.ts` 从已发布计划建立固定工作项，直接把 20 项追加为顶层工作项会破坏冻结计划校验。
@@ -55,3 +85,23 @@
 Core 运行门面 → Agent 公共工具回执接口与协作定义门面 → 本地文件。沿用 JSON 账本，业务工具与文件留在本地 Agent 目录，宿主构建和测试不依赖私有资产。
 
 遵循 [AGENTS.md](../../../../AGENTS.md) 和[共用边界](../batch-execution.md#boundaries)。本文接口名称为设计建议，公共接口和持久化变更在对应实施提案中定稿。
+
+## 桌面本地授权和兼容
+
+`local-batch-host.ts` 只接受主进程私有配置目录的 `batch-host.json`。安装者需独立核实助手和版本，显式选择执行方式。本次不更改本机授权。V1 保留原有授权和凭证规则，摘要不符时拒绝启动。V2 不接管已有 V1 尝试，恢复时保留未确认退出的占用。切换回 V1 也必须匹配原授权。
+
+V2 顶层字段为 `version: 2`、规范数据根 `root`、协作定义 `definitionId`、1 至 8 的整数容量 `capacity` 及三个不同助手的 `dispatch`、`item`、`report`。分发与汇总沿用 V1 的 `agentId`、`name`、`agent`、`tools`、`entry`、`runtime` 和 `board`。末五项依次为 Agent.md、Tool.md、其声明的 runtimeModule、runtime/entry.cjs、runtime/board.cjs 原始字节的 SHA-256，小写 64 位，不带前缀。逐项授权仅使用下列字段，若确实没有 runtime/entry.cjs 才能省略 runtime。
+
+```json
+{
+  "agentId": "engine-3d",
+  "agent": "<Agent.md 摘要>",
+  "tools": "<Tool.md 摘要>",
+  "entry": "<runtimeModule 摘要>",
+  "runtime": "<runtime/entry.cjs 摘要>",
+  "reader": "candidate-pair-v1",
+  "resultTools": ["engine3d_execute_staged_quality_chain", "engine3d_execute_quality_chain"]
+}
+```
+
+`resultTools` 指定哪些已有调用能提供最终记录，名称必须在原 allowedTools 中且不能重复。该列表不指示助手调用工具。受信读取器在主进程核验当前输入、实际调用、同一构建及两份文件，将已有审核记录随文件提交，保留质量结论。仅接受普通文件或经核实同属候选原件与会话导出的两个硬链接。未拿到完整证明时不放行汇总。主进程须能使用安全存储，安装后重启并核对目标协作的批量能力。授权变动即时失效，禁止自动重算并写回授权。文字应答通过 `dispatchStandaloneBatch` 传递。新附件需独立的 `authorizeSupplement`，不能继承原目录许可。

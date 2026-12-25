@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -55,8 +55,10 @@ it('keeps unconfigured, revoked, tampered and unprotected hosts closed', async (
   const grant = await createLocalBatchHost(options);
   expect(grant?.authorizeRun({ action: 'capabilities' })).toBe(true);
   expect(grant?.authorizeRun({ definitionId: 'other', runId: 'run' })).toBe(false);
-  expect(grant?.dependencies.standaloneItemHost.isIsolatedTool(grant.isolatedItemTool)).toBe(true);
-  expect(grant?.dependencies.standaloneItemHost.isIsolatedTool(() => {})).toBe(false);
+  const legacy = grant!.dependencies.standaloneItemHost;
+  if (legacy.executionMode !== undefined) throw new Error('Expected V1 tool');
+  expect(legacy.isIsolatedTool(grant!.isolatedItemTool)).toBe(true);
+  expect(legacy.isIsolatedTool(() => {})).toBe(false);
   await writeFile(path.join(options.root, 'agents', 'item', 'runtime', 'board.cjs'), 'throw Error("never load")');
   expect(grant?.authorizeRun({ action: 'capabilities' })).toBe(false);
   await expect(createLocalBatchHost(options)).rejects.toThrow('已变更');
@@ -86,5 +88,95 @@ it('limits publication to the granted chain and does not read inputs at startup'
   flow.deliveries[2]!.dependsOn = ['item'];
   await rm(file);
   expect(permits?.(flow)).toBe(false);
+  expect(options.confirmDirectory).not.toHaveBeenCalled();
+});
+
+async function nativeSetup() {
+  const { policy, options, file } = await setup();
+  const base = path.join(options.root, 'agents/item');
+  await rm(path.join(base, 'runtime/board.cjs'));
+  const tools = '---\nruntimeModule: runtime/entry.cjs\nallowedTools: [inspect, export_pair]\n---\n';
+  await writeFile(path.join(base, 'Tool.md'), tools);
+  const item = {
+    agentId: policy.item.agentId, agent: policy.item.agent, tools: createHash('sha256').update(tools).digest('hex'),
+    entry: policy.item.entry, runtime: policy.item.runtime, reader: 'candidate-pair-v1', resultTools: ['export_pair'],
+  };
+  const grant = { ...policy, version: 2, item };
+  await writeFile(file, JSON.stringify(grant));
+  return { grant, file, options, base };
+}
+
+it('C7 explicitly pins the ordinary entry and independent reader without a board tool or a new Agent module', async () => {
+  const { options, file } = await nativeSetup();
+  const grant = await createLocalBatchHost(options);
+  const host = grant!.dependencies.standaloneItemHost;
+  expect(host.executionMode).toBe('agent-session-v1');
+  if (host.executionMode !== 'agent-session-v1') throw new Error('No reader');
+  expect(host.executionTool).toBeUndefined();
+  expect(grant!.isolatedItemTool).toBeUndefined();
+  expect(host.isSessionReader(grant!.sessionReader)).toBe(true);
+  expect(host.isSessionReader(() => null)).toBe(false);
+  expect(host.authorizeSupplement).toBeTypeOf('function');
+  expect(grant!.dependencies.standaloneBatchHost.executionTool?.name).toBe('board_dispatch');
+  const second = await createLocalBatchHost(options);
+  expect(second!.dependencies.standaloneItemHost.toolName).toBe(host.toolName);
+  expect(host.isSessionReader(second!.sessionReader)).toBe(false);
+  await rm(file);
+  expect(host.isSessionReader(host.readSessionResult)).toBe(false);
+  expect(grant!.authorizeRun({ action: 'capabilities' })).toBe(false);
+  expect(options.confirmDirectory).not.toHaveBeenCalled();
+});
+
+it('C9 denies incomplete pins, undeclared tools, legacy fallback, stale bytes and replaced native entries', async () => {
+  const { options, file, grant, base } = await nativeSetup();
+  const original = JSON.stringify(grant);
+  for (const patch of [
+    { resultTools: [] }, { resultTools: ['other'] }, { resultTools: ['export_pair', 'export_pair'] },
+    { reader: 'arbitrary' }, { board: grant.item.entry }, { runtime: undefined }, { entry: '0'.repeat(64) },
+  ]) {
+    await writeFile(file, JSON.stringify({ ...grant, item: { ...grant.item, ...patch } }));
+    await expect(createLocalBatchHost(options)).rejects.toThrow();
+  }
+  await writeFile(file, original);
+  const host = await createLocalBatchHost(options);
+  await writeFile(path.join(base, 'runtime/entry.cjs'), 'throw Error("unexpected load")');
+  expect(host!.authorizeRun({ definitionId: 'flow', runId: 'run' })).toBe(false);
+  await expect(createLocalBatchHost(options)).rejects.toThrow('已变更');
+  expect(await readFile(file, 'utf8')).toBe(original);
+});
+
+it('C7 accepts a single ordinary runtimeModule with no conventional entry.cjs and rejects an unpinned second entry', async () => {
+  const { options, grant, base, file } = await nativeSetup();
+  const tools = '---\nruntimeModule: runtime/private.cjs\nallowedTools: [export_pair]\n---\n';
+  await writeFile(path.join(base, 'Tool.md'), tools);
+  await rm(path.join(base, 'runtime/entry.cjs'));
+  const entry = 'exports.createTools = async () => [{name:"export_pair"}]';
+  await writeFile(path.join(base, 'runtime/private.cjs'), entry);
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+  const item = { ...grant.item, runtime: undefined, tools: digest(tools), entry: digest(entry) };
+  await writeFile(file, JSON.stringify({ ...grant, item }));
+  const installed = await createLocalBatchHost(options);
+  expect(installed?.authorizeRun({ action: 'capabilities' })).toBe(true);
+  await writeFile(path.join(base, 'runtime/entry.cjs'), 'throw Error("unapproved")');
+  expect(installed?.authorizeRun({ action: 'capabilities' })).toBe(false);
+  await expect(createLocalBatchHost(options)).rejects.toThrow();
+});
+
+it('C7 uses independent attachment authority and never treats the input grant as a supplement', async () => {
+  const { options, file } = await nativeSetup();
+  const signal = new AbortController().signal;
+  const scope = { definitionId: 'flow', userId: 'default', runId: 'run', workItemId: 'run:item',
+    itemId: 'item-' + 'a'.repeat(64), inputRef: 'input', manifestDigest: 'c'.repeat(64), digest: 'd'.repeat(64),
+    reference: 'explicit-grant' };
+  const original = await createLocalBatchHost(options);
+  expect(await original!.dependencies.standaloneItemHost.authorizeSupplement!(scope, signal)).toBeNull();
+  const extra = { scope, inputRoot: options.profile, relativePath: 'extra.txt', inputBytes: 5, digest: 'b'.repeat(64) };
+  const authorizeSupplement = vi.fn(async () => extra);
+  const host = (await createLocalBatchHost({ ...options, authorizeSupplement }))!.dependencies.standaloneItemHost;
+  expect(await host.authorizeSupplement!(scope, signal)).toEqual(extra);
+  expect(await host.authorizeSupplement!({ ...scope, userId: 'other' }, signal)).toBeNull();
+  await rm(file);
+  expect(await host.authorizeSupplement!(scope, signal)).toBeNull();
+  expect(authorizeSupplement).toHaveBeenCalledOnce();
   expect(options.confirmDirectory).not.toHaveBeenCalled();
 });

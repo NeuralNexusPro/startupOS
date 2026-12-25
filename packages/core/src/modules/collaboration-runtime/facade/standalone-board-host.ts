@@ -15,11 +15,14 @@ import {
 import {
   fenceDispatches, inspectExecution, stopBoardWorkers, type StandaloneItemSupervision,
 } from './standalone-execution-supervision';
-import type { StandaloneItemClaim } from './standalone-item-receipt';
+import type { StandaloneItemClaim, StandaloneItemLocator } from './standalone-item-receipt';
 import { cancellationRequest, type StandaloneBatchCancellationRequest } from './standalone-item-recovery';
 import type { StandaloneItemResumeReceipt, StandaloneItemResumeRequest } from './standalone-item-resumption';
 import type { StandaloneWorkerSessionAccess } from './standalone-worker-session';
+import { ItemQuestions, type StandaloneItemAnswer } from './standalone-item-questions';
+import { releaseItemSessions } from './standalone-item-session';
 import type { StandaloneItemHost } from './standalone-item-tool';
+import { assertSessionReader, isSessionHost, type StandaloneItemExecutionHost } from './standalone-item-session-result';
 import {
   startStandaloneItems, type StandaloneItemExecution, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
 } from './standalone-run-executor';
@@ -104,11 +107,13 @@ interface Target {
 
 export type StandaloneBoardCancellationRequest = Readonly<Required<StandaloneBatchCancellationRequest>>;
 
-export interface StandaloneBoardHostOptions extends StandaloneItemSupervision {
+// Keep legacy registries strongly typed until they explicitly enroll the session capability.
+export interface StandaloneBoardHostOptions<T extends StandaloneItemExecutionHost = StandaloneItemHost>
+  extends StandaloneItemSupervision {
   readonly root?: string;
   readonly dependencies: CollaborationExecutionDependencies & {
     readonly standaloneBatchHost: StandaloneBatchHost;
-    readonly standaloneItemHost: StandaloneItemHost;
+    readonly standaloneItemHost: T;
   };
   /** Supplied only by the long-lived service. Omitted capabilities keep batch commands disabled. */
   readonly capabilities?: CollaborationExecutionCapabilities;
@@ -149,10 +154,14 @@ export class StandaloneBoardHost {
   private readonly capabilities: CollaborationExecutionCapabilities;
   private readonly runs = new Map<string, Run>();
   private readonly shutdown = new AbortController();
+  private readonly questions = new ItemQuestions();
+  private readonly assertDispatchReady?: () => void;
   private readonly sweeps = new Map<string, Promise<void>>();
   private readonly tasks = new Set<Promise<unknown>>();
 
-  constructor(contracts: SolutionExecutionContractPort, private readonly options: StandaloneBoardHostOptions) {
+  constructor(
+    contracts: SolutionExecutionContractPort, private readonly options: StandaloneBoardHostOptions<StandaloneItemExecutionHost>,
+  ) {
     this.root = path.resolve(options.root ?? getDataRoot());
     this.capabilities = {
       supportsForEach: options.capabilities?.supportsForEach === true,
@@ -161,6 +170,22 @@ export class StandaloneBoardHost {
     const { standaloneBatchHost, standaloneItemHost, ...ordinary } = options.dependencies;
     if (!standaloneBatchHost || !standaloneItemHost) {
       throw new Error('逐项后台执行宿主不可用');
+    }
+    if (this.capabilities.supportsForEach && isSessionHost(standaloneItemHost)) {
+      const { capacity, recordItemCompletion } = options;
+      const inspect = options.dependencies.inspectStandaloneItemRecovery;
+      const reader = standaloneItemHost.readSessionResult;
+      this.assertDispatchReady = () => {
+        if (!(capacity instanceof StandaloneItemCapacity) || typeof recordItemCompletion !== 'function'
+          || typeof inspect !== 'function' || this.root !== path.resolve(getDataRoot())
+          || options.capacity !== capacity || options.recordItemCompletion !== recordItemCompletion
+          || options.dependencies.inspectStandaloneItemRecovery !== inspect
+          || options.dependencies.standaloneItemHost !== standaloneItemHost || standaloneItemHost.readSessionResult !== reader) {
+          throw new Error('逐项会话缺少容量、回执或恢复能力');
+        }
+        assertSessionReader(standaloneItemHost);
+      };
+      this.assertDispatchReady();
     }
     // The store's execution guard also protects direct calls outside launch/advance.
     this.store = new CollaborationExecutionStore(contracts, this.root,
@@ -178,6 +203,7 @@ export class StandaloneBoardHost {
   /** The launch lock and ledger write have completed before the first wake, including on replay. */
   async launch(request: BoardLaunchRequest, agents?: BoardAgents) {
     this.ensureOpen();
+    this.assertDispatchReady?.();
     const accepted = await launchStandaloneBoardRun(this.store, request, this.root, agents, this.capabilities);
     this.register(accepted.ledger);
     return accepted;
@@ -188,6 +214,7 @@ export class StandaloneBoardHost {
     this.ensureOpen();
     const { ledger, binding } = await this.store.inspectStandaloneRunForExecution(definitionId, runId);
     if (!binding.boardRequest) throw new Error('仅看板发起的任务支持自动推进');
+    if (!ledger.stopRequestedAt && ledger.workItems.some(item => item.execution?.mode === 'forEach')) this.assertDispatchReady?.();
     if (this.register(ledger)) return ledger;
     // A foreground once command also owns in-flight writes that drain must wait for.
     const work = advanceStandaloneBoardRun(this.store, { definitionId, runId }, this.root, this.options.ports);
@@ -196,9 +223,21 @@ export class StandaloneBoardHost {
     finally { this.tasks.delete(work); }
   }
 
+  /** A trusted service must authorize item operations independently of read-only history access. */
+  async readItemQuestion(access: StandaloneWorkerSessionAccess, target: StandaloneItemLocator) {
+    this.ensureOpen();
+    return this.questions.read(access, target);
+  }
+
+  async answerItemQuestion(access: StandaloneWorkerSessionAccess, request: StandaloneItemAnswer) {
+    this.ensureOpen();
+    return this.questions.answer(access, request);
+  }
+
   /** The authenticated service supplies access separately. A repeated receipt is never a dispatch grant. */
   async resumeItem(access: StandaloneWorkerSessionAccess, input: StandaloneItemResumeRequest): Promise<StandaloneItemResumeReceipt> {
     this.ensureOpen();
+    this.assertDispatchReady?.();
     const work = this.store.resumeStandaloneItem(access, input);
     this.tasks.add(work);
     try {
@@ -235,6 +274,7 @@ export class StandaloneBoardHost {
   async reconcile(input: StandaloneBoardReconciliationRequest) {
     this.ensureOpen();
     const result = await reconcileStandaloneBoardItem(this.store, input);
+    await releaseItemSessions(this.root, result.ledger);
     this.options.capacity?.reconcile(this.root, result.ledger);
     await notifyStandaloneItemIssues(this.root, result.ledger, this.options.dependencies.standaloneItemHost.userId);
     return result;
@@ -280,6 +320,7 @@ export class StandaloneBoardHost {
     });
     await Promise.all([stopBoardWorkers(this.root, ledger), ...inspections]);
     const latest = await this.store.inspectStandaloneRun(definitionId, runId);
+    await releaseItemSessions(this.root, latest);
     this.options.capacity?.reconcile(this.root, latest);
     return latest;
   }
@@ -345,6 +386,7 @@ export class StandaloneBoardHost {
       run.again = false;
       run.waiting = false;
       this.options.capacity?.cancel(run.wake);
+      this.assertDispatchReady?.();
       const ledger = await advanceStandaloneBoardRun(this.store, run.target, this.root, this.options.ports);
       if (ledger.status === 'running' && ledger.stopRequestedAt === undefined) await this.fill(run, ledger);
       // No await between the last signal check and going idle.
@@ -395,7 +437,7 @@ export class StandaloneBoardHost {
       }
       ledger = reservation.ledger;
       const executions = startStandaloneItems(this.store, reservation, this.root, {
-        resolveIdentity: ports?.resolveIdentity, inspectIssue,
+        resolveIdentity: ports?.resolveIdentity, inspectIssue, questions: this.questions,
         clock: this.options.dependencies.clock, recordItemCompletion: this.options.recordItemCompletion,
         onLeaseError: error => {
           if (this.runs.get(run.key) === run) this.track(run, Promise.reject(error));
@@ -420,6 +462,7 @@ export class StandaloneBoardHost {
     catch (error) {
       // An in-flight write can lose its reply, or lose the race with a committed stop.
       const latest = await this.store.inspectStandaloneRun(claim.definitionId, claim.runId);
+      await releaseItemSessions(this.root, latest);
       this.options.capacity?.reconcile(this.root, latest);
       if (!latest.stopRequestedAt) throw error;
       this.stopDispatch(latest);
@@ -433,6 +476,7 @@ export class StandaloneBoardHost {
     }
     // Unknown, a rejected write or an expired claim is never evidence of exit.
     if (attempt.submission || attempt.issue?.stopped) {
+      await releaseItemSessions(this.root, ledger);
       // This run wakes below regardless. Only notify other capacity waiters here.
       this.options.capacity?.cancel(run.wake);
       this.options.capacity?.reconcile(this.root, ledger);

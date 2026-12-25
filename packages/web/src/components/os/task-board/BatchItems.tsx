@@ -7,6 +7,7 @@ import {
 import { Button } from '@/components/ui/button';
 
 import { BatchItemHistory, itemLabels } from './BatchItemHistory';
+import { BatchItemQuestion } from './BatchItemQuestion';
 
 import type { BatchDetail, SessionView } from './useTaskDrawer';
 
@@ -91,12 +92,18 @@ function useParent(batch: BatchDetail, check: number): ParentState | undefined {
 const issue = (row: BoardItem): boolean => row.status === 'failed' || row.status === 'needs_input' || row.status === 'unknown';
 const pageSize = 6;
 
-export const BatchItems = ({ batch, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
+export const BatchItems = (props: Props): React.ReactElement => {
+  const { definitionId, definitionVersion, runId, workItemId, agentId } = props.batch;
+  return <BatchRows key={JSON.stringify([definitionId, definitionVersion, runId, workItemId, agentId])} {...props} />;
+};
+
+const BatchRows = ({ batch, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
   const { items, revision, definitionId, runId, definitionVersion } = batch;
   const [chosen, setChosen] = useState(() => initialItemId ?? (items.find(issue) ?? items[0])?.itemId);
   const [filter, setFilter] = useState('all');
   const [refresh, setRefresh] = useState(0);
   const { feedback, submit } = useBatchCommands(onRefresh, definitionVersion);
+  const pendingAnswers = useRef(new Set<string>());
   const cancel = feedback['batch'];
   const parentState = useParent(batch, refresh + (cancel?.check ?? 0));
   const parent = parentState?.parent;
@@ -127,6 +134,7 @@ export const BatchItems = ({ batch, initialItemId, viewing, onView, onRefresh }:
   const page = Math.max(0, Math.floor(filtered.findIndex(row => row.itemId === chosen) / pageSize));
   const start = page * pageSize;
   const ready = !!parent && parent.revision >= revision && !cancel?.pending;
+  const blocked = viewing || !!cancel?.pending;
   const reload = (): void => { setRefresh(n => n + 1); onRefresh(); };
   return <section ref={section} tabIndex={-1} aria-label="批次子项" className="space-y-3 text-xs">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -164,7 +172,7 @@ export const BatchItems = ({ batch, initialItemId, viewing, onView, onRefresh }:
             {result?.error && <p role="alert" className="text-destructive">{result.error}</p>}
             {result?.message && <p role="status" className="text-green-700">{result.message}</p>}
             <ItemDetail batch={batch} row={row} parent={parent} check={refresh + (result?.check ?? 0) + (cancel?.check ?? 0)}
-              disabled={!ready || !!result?.pending || queued}
+              disabled={blocked || !!result?.pending || queued} pendingAnswers={pendingAnswers.current}
               onView={onView} onSubmit={command => { focusAfter.current = row.itemId; void submit(command); }} />
           </div>}
         </li>;
@@ -226,16 +234,32 @@ interface DetailProps {
   row: BoardItem;
   parent?: BatchParent;
   disabled: boolean;
+  pendingAnswers: Set<string>;
   check: number;
   onView: Props['onView'];
   onSubmit: (command: ItemCommand) => void;
 }
 
-const ItemDetail = ({ batch, row, parent, disabled, check, onView, onSubmit }: DetailProps): React.ReactElement => {
+function sameVersion(history: ItemHistory, row: BoardItem): boolean {
+  return history.itemRevision === row.revision && history.attemptId === row.attemptId
+    && history.itemStatus === (row.status ?? 'pending') && history.resumeAction === row.resumeAction;
+}
+
+function liveAttempt({ batch, row, parent, disabled }: DetailProps, history: ItemHistory, selected?: string): string | undefined {
+  if (disabled || !batch.running || !parent || parent.revision > batch.revision || parent.unconfirmedItems !== undefined
+    || history.stopped || row.status !== 'running' || (selected && selected !== row.attemptId)) { return; }
+  const current = history.attempts.at(-1);
+  return current?.confirmed && current.attemptId === row.attemptId ? row.attemptId : undefined;
+}
+
+const ItemDetail = (props: DetailProps): React.ReactElement => {
+  const { batch, row, parent, disabled, pendingAnswers, check, onView, onSubmit } = props;
   const { definitionId, runId, workItemId } = batch;
   const { itemId, revision, ordinal } = row;
   const [selected, setSelected] = useState<string>();
   const [read, setRead] = useState<{ history?: ItemHistory; check: number; revision: number }>();
+  // Confirming the current attempt advances the run but keeps the claimed item revision.
+  const confirmationRevision = row.status === 'running' ? batch.revision : undefined;
   useEffect(() => {
     let active = true;
     void boardApi.itemHistory({ definitionId, runId, workItemId, itemId }).then(reply => {
@@ -244,16 +268,20 @@ const ItemDetail = ({ batch, row, parent, disabled, check, onView, onSubmit }: D
       setRead({ history, revision, check });
     });
     return (): void => { active = false; };
-  }, [definitionId, runId, workItemId, itemId, ordinal, revision, check, row.resumeAction, row.status, row.attemptId]);
+  }, [definitionId, runId, workItemId, itemId, ordinal, revision, check, row.resumeAction, row.status, row.attemptId, confirmationRevision]);
   if (!read || read.check !== check || read.revision !== revision) { return <p role="status">正在读取本项记录…</p>; }
   if (!read.history) { return <p role="alert" className="text-destructive">本项记录暂不可用，请刷新状态后核对。</p>; }
   const history = read.history;
-  const matches = history.itemRevision === revision && history.attemptId === row.attemptId
-    && history.itemStatus === (row.status ?? 'pending') && history.resumeAction === row.resumeAction;
+  const matches = sameVersion(history, row);
+  const attemptId = matches && liveAttempt(props, history, selected);
+  const checking = !parent || parent.revision < batch.revision;
   return <>
     {!matches && <p role="status">任务状态已变化，请刷新状态。</p>}
+    {attemptId && <BatchItemQuestion key={JSON.stringify([attemptId, revision])}
+      locator={{ definitionId, runId, workItemId, itemId, attemptId }}
+      ordinal={ordinal} name={row.displayName} pending={pendingAnswers} checking={checking} />}
     <BatchItemHistory key={history.itemRevision} row={row} history={history} batch={batch} parent={parent}
-      selected={selected} onSelect={setSelected} disabled={disabled || !matches} onView={onView}
+      selected={selected} onSelect={setSelected} disabled={disabled || checking || !matches} onView={onView}
       onSubmit={command => { setSelected(undefined); onSubmit(command); }} />
   </>;
 };

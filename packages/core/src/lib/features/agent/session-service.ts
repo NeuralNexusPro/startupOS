@@ -72,6 +72,8 @@ interface SessionIndexFile {
 // 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
 type StoredSession = AgentSession & {
   storageGeneration?: string;
+  /** A denial marker only. No workspace or capability survives a process restart. */
+  itemWorker?: true;
   workerCursor?: number;
   /** Compatibility for execution sessions saved before chat transcript storage. */
   workerHistory?: WorkerHistory;
@@ -284,7 +286,7 @@ export class AgentSessionService {
   /**
    * Create a new session
    */
-  async createSession(request: CreateSessionRequest): Promise<AgentSession> {
+  async createSession(request: CreateSessionRequest, origin?: 'item-worker'): Promise<AgentSession> {
     // Use provided sessionId or generate a new UUID
     const sessionId = request.sessionId || uuidv4();
     const now = Date.now();
@@ -292,6 +294,7 @@ export class AgentSessionService {
     const session: StoredSession = {
       sessionId,
       storageGeneration: uuidv4(),
+      ...(origin === 'item-worker' && { itemWorker: true }),
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -349,7 +352,7 @@ export class AgentSessionService {
         sessionError('REQUEST_CONFLICT');
       }
       // Board transcripts are read-only to ordinary chat updates and message appends.
-      if ('workerCursor' in session || 'workerHistory' in session) sessionError('REQUEST_CONFLICT');
+      if ('itemWorker' in session || 'workerCursor' in session || 'workerHistory' in session) sessionError('REQUEST_CONFLICT');
       const changed = apply(session);
       const result = withRuntimeModel(session);
       if (changed) {

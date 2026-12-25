@@ -8,7 +8,7 @@ const id = z.string().regex(collaborationIdPattern);
 const operation = z.string().max(256).regex(IDENTIFIER).refine(s => !s.includes('..'));
 const label = z.string().max(255).refine(s => !!s.trim() && !/[\\/:\p{Cc}]/u.test(s) && s !== '.' && s !== '..');
 const opaque = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/).refine(s => !s.includes('..'));
-const toolId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).refine(s => !/acb-[a-f0-9]{32}/i.test(s));
+export const toolId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).refine(s => !/acb-[a-f0-9]{32}/i.test(s));
 export const claimSchema = z.object({
   definitionId: id, runId: id, workItemId: operation, itemId: z.string().regex(/^item-[0-9a-f]{64}$/),
   attemptId: operation, claimOperationId: operation, itemRevision: z.number().int().safe().nonnegative(),
@@ -26,12 +26,19 @@ export type StandaloneItemSupplement = z.infer<typeof supplementSchema>;
 
 export const attemptSchema = claimSchema.extend({
   userId: label, assignedAgentId: label, sessionId: z.string().regex(/^acb-[a-f0-9]{32}$/), toolName: toolId,
+  executionMode: z.literal('agent-session-v1').optional(),
   batchId: opaque, manifestDigest: digest, input: z.object({
     kind: z.enum(['attachment', 'directory']), ref: opaque,
   }).strict().readonly(),
   sourceKey: digest, inputRef: opaque, digest, supplement: supplementSchema.optional(),
 }).strict();
-export const sourceSchema = attemptSchema.extend({ toolCallId: toolId }).strict().readonly();
+const call = z.object({ toolName: toolId, callId: toolId, detailsDigest: digest }).strict();
+const sessionResult = call.omit({ callId: true }).extend({
+  buildId: opaque, files: z.array(call.extend({ displayName: label }).readonly()).nonempty().readonly(),
+}).readonly();
+export const sourceSchema = attemptSchema.extend({
+  toolCallId: toolId, sessionResult: sessionResult.optional(),
+}).strict().readonly();
 const fileSchema = z.object({
   bytes: z.number().int().safe().nonnegative(), digest, version: digest,
 }).strict();
@@ -42,7 +49,7 @@ const outputSchema = fileSchema.extend({
 export const detailsSchema = z.object({
   source: sourceSchema, input: fileSchema.readonly(), outputs: z.array(outputSchema).nonempty().readonly(),
 }).strict();
-export const receiptSchema = detailsSchema.extend({ schemaVersion: z.literal(1), evidenceHash: digest }).strict().readonly();
+export const receiptSchema = detailsSchema.extend({ schemaVersion: z.union([z.literal(1), z.literal(2)]), evidenceHash: digest }).strict().readonly();
 
 export const observationSchema = z.union([
   z.object({ state: z.enum(['running', 'unknown']) }).strict(),

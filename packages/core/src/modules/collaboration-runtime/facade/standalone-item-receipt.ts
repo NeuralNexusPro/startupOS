@@ -38,6 +38,7 @@ export function standaloneItemSessionId(claim: StandaloneItemClaim): string {
 export function standaloneItemAttempt(
   ledger: StandaloneRunLedger, claim: StandaloneItemClaim, sessionId: string, toolName: string, ordinal?: number,
   operations: readonly StandaloneRunOperation[] = ledger.operations,
+  newMode?: StandaloneItemAttempt['executionMode'],
 ): StandaloneItemAttempt {
   const parent = ledger.workItems.find(item => item.id === claim.workItemId);
   const batch = parent?.batch;
@@ -55,7 +56,9 @@ export function standaloneItemAttempt(
   // a later answer to an earlier claim when reconstructing its receipt, lease or issue.
   const supplement = claim.itemRevision > 1 && operations.findLast(op => op.itemId === row.itemId
     && op.resumption?.supplement && op.resumption.expectedItemRevision < claim.itemRevision)?.resumption?.supplement;
+  const executionMode = newMode ?? row.workerAttempts?.find(entry => entry.attemptId === claim.attemptId)?.executionMode;
   const result = attemptSchema.readonly().safeParse({
+    ...(executionMode !== undefined ? { executionMode } : {}),
     ...claim, userId, assignedAgentId: parent.assignedAgentId, sessionId, toolName,
     batchId: batch.batchId, manifestDigest: batch.manifestDigest, input,
     sourceKey: row.sourceKey, inputRef: row.inputRef, digest: row.digest, ...(supplement ? { supplement } : {}),
@@ -94,8 +97,18 @@ export function acceptStandaloneItemDetails(
   value: unknown, source: StandaloneItemScope, input: StandaloneItemFile, outputs: readonly StandaloneItemOutput[],
 ): StandaloneItemReceipt {
   const parsed = detailsSchema.safeParse(value);
-  check(parsed.success && isDeepStrictEqual(parsed.data, { source, input, outputs }));
+  check(parsed.success && !source.executionMode && !source.sessionResult
+    && isDeepStrictEqual(parsed.data, { source, input, outputs }));
   return Object.freeze({ schemaVersion: 1, ...parsed.data, evidenceHash: evidenceHash(parsed.data) });
+}
+
+/** The reader supplies native provenance, never a preassembled receipt or a legacy tool return. */
+export function sessionItemReceipt(
+  source: StandaloneItemScope, input: StandaloneItemFile, outputs: readonly StandaloneItemOutput[],
+): StandaloneItemReceipt {
+  check(source.executionMode === 'agent-session-v1' && source.sessionResult);
+  const details = detailsSchema.parse({ source, input, outputs });
+  return Object.freeze({ schemaVersion: 2, ...details, evidenceHash: evidenceHash(details) });
 }
 
 /** For ledger replay. First admission additionally requires isCapturedStandaloneItemReceipt. */
@@ -105,7 +118,17 @@ export function verifyStandaloneItemReceipt(
   const parsed = receiptSchema.safeParse(value);
   check(parsed.success);
   const receipt = parsed.data;
-  const { toolCallId: _call, ...owner } = receipt.source;
+  const { toolCallId, sessionResult, ...owner } = receipt.source;
+  if (attempt.executionMode === 'agent-session-v1') {
+    check(receipt.schemaVersion === 2 && sessionResult && sessionResult.files.length === receipt.outputs.length);
+    const calls = new Map<string, { toolName?: string; detailsDigest?: string }>([[toolCallId, sessionResult]]);
+    for (const [index, file] of sessionResult.files.entries()) {
+      const prior = calls.get(file.callId);
+      check(file.displayName === receipt.outputs[index]?.displayName && receipt.outputs[index]!.bytes > 0
+        && (!prior || prior.toolName === file.toolName && prior.detailsDigest === file.detailsDigest));
+      if (!prior) calls.set(file.callId, file);
+    }
+  } else check(receipt.schemaVersion === 1 && !sessionResult);
   check(isDeepStrictEqual(owner, attempt) && receipt.input.digest === attempt.digest
     && receipt.evidenceHash === expectedEvidenceHash && evidenceHash(receipt) === expectedEvidenceHash);
   const refs = new Set<string>();

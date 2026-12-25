@@ -13,8 +13,6 @@ import type {
   StandaloneItemScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
-const dispatch = 'batch-drawing-dispatch';
-const modeler = 'engine-3d';
 const maxDrawing = 32 * 1024 * 1024;
 const maxMetadata = 1024 * 1024;
 const maxInputs = 100;
@@ -24,6 +22,9 @@ const hash = (value: unknown): string => createHash('sha256').update(JSON.string
 interface Options {
   root: string;
   definitionId: string;
+  dispatchAgentId: string;
+  itemAgentId: string;
+  sessionTool?: string;
   confirmDirectory(directory: string): Promise<boolean>;
   storage: DesktopProofStorage;
 }
@@ -92,6 +93,8 @@ interface Context {
   batchId?: string;
   file: string;
   binding: string;
+  dispatchAgentId: string;
+  itemAgentId: string;
   dispatchId: string;
   parentId: string;
 }
@@ -102,13 +105,14 @@ async function context(options: Options, runId: string, signal: AbortSignal): Pr
   const root = await fs.realpath(options.root);
   const binding = await readAgentCollaborationRunBinding(options.definitionId, runId, root);
   check(binding?.boardRequest);
+  const { dispatchAgentId, itemAgentId, sessionTool } = options;
   const steps = binding.plan.levels.flat();
-  const parent = steps.find(step => step.agentId === modeler && step.execution?.mode === 'forEach');
+  const parent = steps.find(step => step.agentId === itemAgentId && step.execution?.mode === 'forEach');
   check(parent && parent.dependsOn.length === 1);
   const upstream = steps.find(step => step.deliveryId === parent.dependsOn[0]);
-  check(upstream?.agentId === dispatch);
+  check(upstream?.agentId === dispatchAgentId);
   const { directory, batchId } = source(binding.boardRequest.message);
-  const requested = directory ?? path.join(root, 'agents', modeler);
+  const requested = directory ?? path.join(root, 'agents', itemAgentId);
   const inputRoot = await fs.realpath(requested);
   check(inputRoot.normalize() === requested.normalize());
   if (directory) {
@@ -120,9 +124,11 @@ async function context(options: Options, runId: string, signal: AbortSignal): Pr
   const id = hash(['desktop-batch-inputs-v1', root, 'default', options.definitionId, runId]);
   signal.throwIfAborted();
   return {
-    root, inputRoot, batchId, file: path.join(root, '.collaboration-batch-inputs', id),
+    root, inputRoot, batchId, dispatchAgentId, itemAgentId, file: path.join(root, '.collaboration-batch-inputs', id),
     binding: hash([id, binding.definitionVersion, binding.preparedAt, binding.boardRequest.requestId,
-      binding.boardRequest.message, upstream.deliveryId, parent.deliveryId, inputRoot, identity]),
+      binding.boardRequest.message, upstream.deliveryId, parent.deliveryId, inputRoot, identity,
+      // V1 ciphertext and identity stay byte-for-byte compatible. A V2 grant cannot adopt a V1 manifest.
+      ...(sessionTool ? ['agent-session-v1', dispatchAgentId, itemAgentId, sessionTool] : [])]),
     dispatchId: `${runId}:${upstream.deliveryId}`, parentId: `${runId}:${parent.deliveryId}`,
   };
 }
@@ -181,7 +187,7 @@ async function verifyDrawing(ctx: Context, fileName: string, signal: AbortSignal
 
 async function preparedRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
   const { root, batchId } = ctx;
-  const file = path.join(root, 'agents', dispatch, 'viewer', 'batches', `${batchId}.json`);
+  const file = path.join(root, 'agents', ctx.dispatchAgentId, 'viewer', 'batches', `${batchId}.json`);
   const { data } = await inspect(file, signal, true);
   const batch = prepared.parse(JSON.parse(data.toString())).data;
   check(batch.batchId === batchId);
@@ -189,7 +195,7 @@ async function preparedRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
   for (const [index, item] of batch.items.entries()) {
     const { fileName, originalName, id } = item;
     const ext = path.extname(originalName).toLowerCase();
-    check(id === String(index + 1).padStart(3, '0') && item.sessionId === `agent-engine-3d-${batchId}-${id}`
+    check(id === String(index + 1).padStart(3, '0') && item.sessionId === `agent-${ctx.itemAgentId}-${batchId}-${id}`
       && fileName === `${batchId}-${id}-${item.sha256.slice(7, 19)}${ext}`);
     const verified = await verifyDrawing(ctx, fileName, signal);
     check(`sha256:${verified.digest}` === item.sha256 && verified.bytes === item.bytes);
@@ -268,7 +274,7 @@ export function createLocalBatchInputs(options: Options): {
   const pending = new Set<string>();
 
   const authorizeBatch: StandaloneBatchHost['authorize'] = async (scope, signal) => {
-    if (scope.userId !== 'default' || scope.assignedAgentId !== dispatch) { return null; }
+    if (scope.userId !== 'default' || scope.assignedAgentId !== options.dispatchAgentId) { return null; }
     try {
       const ctx = await context(options, scope.runId, signal);
       check(ctx.dispatchId === scope.workItemId);
@@ -318,7 +324,7 @@ export function createLocalBatchInputs(options: Options): {
   async function resolveItem(scope: StandaloneItemScope, signal: AbortSignal): Promise<{
     displayName: string; grant: StandaloneItemGrant;
   }> {
-    check(scope.userId === 'default' && scope.definitionId === options.definitionId && scope.assignedAgentId === modeler);
+    check(scope.userId === 'default' && scope.definitionId === options.definitionId && scope.assignedAgentId === options.itemAgentId);
     const ctx = await context(options, scope.runId, signal);
     const saved = await load(ctx, storage, signal);
     check(saved && ctx.parentId === scope.workItemId && scope.input.ref === saved.ref

@@ -38,7 +38,7 @@ let root: string;
 let directory: string;
 let confirmDirectory: Mock<[string], Promise<boolean>>;
 const host = (store = storage): ReturnType<typeof createLocalBatchInputs> =>
-  createLocalBatchInputs({ root, definitionId, confirmDirectory, storage: store });
+  createLocalBatchInputs({ root, definitionId, confirmDirectory, storage: store, dispatchAgentId: dispatch, itemAgentId: modeler });
 
 beforeEach(async () => {
   base = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'acb-local-')));
@@ -296,4 +296,21 @@ describe('本机图纸输入授权', () => {
     await expect(grant?.listInputs(signal)).rejects.toThrow('未获准');
     expect(confirmDirectory).not.toHaveBeenCalled();
   });
+});
+
+it('C7/C9 binds the frozen V2 authorization to the installed Agent IDs and reader version, preserving V1 identity', async () => {
+  await fs.writeFile(path.join(directory, 'first.pdf'), pdf);
+  const scope = await request();
+  const setup = (sessionTool?: string, itemAgentId = modeler) => createLocalBatchInputs({
+    root, definitionId, storage, confirmDirectory, dispatchAgentId: dispatch, itemAgentId, sessionTool,
+  });
+  const v2 = setup('native-v1');
+  const grant = (await v2.authorizeBatch(scope, signal))!;
+  const rows = await grant.listInputs(signal);
+  const first = item(grant, rows[0]!);
+  expect(await setup('native-v1').authorizeItem(first, 'read', signal)).toBeTruthy();
+  expect(await setup().authorizeBatch(scope, signal)).toBeNull();
+  expect(await setup('native-v2').authorizeItem(first, 'execute', signal)).toBeNull();
+  expect(await setup('native-v1', 'different').authorizeBatch(scope, signal)).toBeNull();
+  expect(confirmDirectory).toHaveBeenCalledOnce();
 });

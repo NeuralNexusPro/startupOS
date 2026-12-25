@@ -25,6 +25,7 @@ export type StandaloneSupplementScope = Pick<StandaloneItemAttempt,
 export interface StandaloneSupplementGrant extends Omit<StandaloneItemGrant, 'scope'> {
   readonly scope: StandaloneSupplementScope;
   readonly digest: string;
+  readonly displayName?: string;
 }
 
 export interface StandaloneItemAccess {
@@ -39,6 +40,7 @@ export interface StandaloneItemAccess {
 }
 
 export interface StandaloneItemHost extends StandaloneItemAccess {
+  readonly executionMode?: undefined;
   /** Host-only implementation, subject to the same isolation check as a session tool. */
   readonly executionTool?: AgentTool;
   /** Attest the loaded implementation, not a model-supplied name or a tool's self-description. */
@@ -86,7 +88,7 @@ async function authorizedSupplement(
   signal.throwIfAborted();
   check(grant && isDeepStrictEqual(grant.scope, scope) && /^[0-9a-f]{64}$/.test(grant.digest)
     && Number.isSafeInteger(grant.inputBytes) && grant.inputBytes > 0);
-  return { file: await itemInputPath(grant.inputRoot, grant.relativePath), bytes: grant.inputBytes, digest: grant.digest };
+  return { file: await itemInputPath(grant.inputRoot, grant.relativePath), bytes: grant.inputBytes, digest: grant.digest, displayName: grant.displayName };
 }
 
 async function checkedSupplement(
@@ -106,7 +108,7 @@ async function checkedSupplement(
 
 /** Read-only preflight on the previous attempt. The reserved read scope never produces a tool event or receipt. */
 export async function checkResumeInputs(
-  host: StandaloneItemHost, previous: StandaloneItemAttempt, reference: string | undefined, signal: AbortSignal,
+  host: StandaloneItemAccess, previous: StandaloneItemAttempt, reference: string | undefined, signal: AbortSignal,
 ) {
   const scope = standaloneItemScope(previous, 'resume-input');
   const input = await authorizedInput(host, scope, 'read', signal);
@@ -120,6 +122,44 @@ export async function checkResumeInputs(
       await recheckItemFile(input.file, metadata);
     },
   };
+}
+
+// Session input grants precede the first turn. The reserved scope can never be submitted as evidence.
+export async function prepareSessionInputs(
+  host: StandaloneItemAccess, source: StandaloneItemScope, displayName: string, signal: AbortSignal,
+) {
+  const input = await authorizedInput(host, source, 'execute', signal);
+  const primary = await snapshotItemFile(input.file, input, signal);
+  const snapshots = [primary];
+  const close = async () => { await Promise.all(snapshots.map(file => file.close())); };
+  try {
+    const attachment = (name: string, file: typeof primary) => ({
+      name, bytes: file.metadata.bytes, digest: file.metadata.digest, read: () => file.read(),
+    });
+    const attachments = [attachment(displayName, primary)];
+    const ref = source.supplement?.reference;
+    const extra = ref ? await authorizedSupplement(host, source, ref, signal) : undefined;
+    if (extra) {
+      check(extra.file !== input.file && extra.digest === source.supplement?.digest);
+      const file = await snapshotItemFile(extra.file, extra, signal);
+      snapshots.push(file);
+      attachments.push(attachment(extra.displayName ?? path.basename(extra.file), file));
+    }
+    return {
+      input: Object.freeze({ ...primary.metadata, displayName }), attachments, close,
+      async recheck() {
+        check(isDeepStrictEqual(input, await authorizedInput(host, source, 'execute', signal)));
+        if (ref && extra) {
+          check(isDeepStrictEqual(extra, await authorizedSupplement(host, source, ref, signal)));
+          await recheckItemFile(extra.file, snapshots[1]!.metadata);
+        }
+        await recheckItemFile(input.file, primary.metadata);
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 /** Prepare only inside captureAgentToolReceipt, after the real tool_execution_start event. */

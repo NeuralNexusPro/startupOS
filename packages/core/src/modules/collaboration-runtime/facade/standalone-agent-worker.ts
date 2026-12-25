@@ -11,7 +11,9 @@ import {
   standaloneItemEvidence, standaloneItemScope, verifyStandaloneItemReceipt,
   type StandaloneItemAttempt, type StandaloneItemReceipt,
 } from './standalone-item-receipt';
-import { checkStandaloneItemFiles, prepareStandaloneItemTool, type StandaloneItemHost } from './standalone-item-tool';
+import { isSessionHost, type StandaloneItemExecutionHost } from './standalone-item-session-result';
+import { runItemSession, type ItemSessionTask } from './standalone-item-session';
+import { checkStandaloneItemFiles, prepareStandaloneItemTool } from './standalone-item-tool';
 import { collectionTool, collectionToolName, type StandaloneBatchUpstream } from './standalone-batch-upstream';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
@@ -400,7 +402,8 @@ function checkedIssue(value: unknown): StandaloneItemIssue {
 interface StandaloneItemWorkerRequest extends WorkerOwner {
   readonly root: string;
   readonly attempt: StandaloneItemAttempt;
-  readonly host: StandaloneItemHost;
+  readonly host: StandaloneItemExecutionHost;
+  readonly sessionTask?: ItemSessionTask;
   readonly inspectIssue?: InspectStandaloneItemIssue;
   confirmSession(sessionId: string): Promise<void>;
   assertCurrent(): Promise<void>;
@@ -414,9 +417,21 @@ export async function executeStandaloneItemWorker(
   const { userId, assignedAgentId, sessionId, toolName } = attempt;
   if (identity.entryId !== assignedAgentId || item.assignedAgentId !== assignedAgentId
     || identity.entryType !== (item.agentType === 'assistant' ? 'agent' : 'role-agent')
-    || userId !== host.userId || toolName !== host.toolName || typeof host.isIsolatedTool !== 'function') {
+    || userId !== host.userId || toolName !== host.toolName || attempt.executionMode !== host.executionMode) {
     return { status: 'failed', stopped: true, reason: '逐项 Worker 身份或隔离授权不匹配' };
   }
+  if (isSessionHost(host)) {
+    if (!request.sessionTask) throw new Error('缺少逐项会话宿主');
+    const receipt = await runItemSession(request, host, request.sessionTask);
+    if (!receipt) {
+      const report = await request.inspectIssue?.(attempt);
+      return report && isDeepStrictEqual(report.attempt, attempt) ? checkedIssue(report.issue) : unknownExit;
+    }
+    if ('status' in receipt) return receipt;
+    capturedItems.add(receipt);
+    return Object.freeze({ sessionId, receipt, evidenceText: standaloneItemEvidence(receipt) });
+  }
+  if (typeof host.isIsolatedTool !== 'function') throw new Error('逐项工具缺少隔离能力');
   let runtime: Awaited<ReturnType<typeof launchWorker>>;
   try {
     runtime = await launchWorker(request, sessionId, userId);

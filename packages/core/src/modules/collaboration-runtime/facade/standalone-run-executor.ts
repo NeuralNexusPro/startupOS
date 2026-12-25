@@ -14,7 +14,8 @@ import {
 import {
   standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemAttempt, type StandaloneItemClaim,
 } from './standalone-item-receipt';
-import type { StandaloneItemHost } from './standalone-item-tool';
+import type { ItemQuestions } from './standalone-item-questions';
+import { assertSessionReader, isSessionHost, type StandaloneItemExecutionHost } from './standalone-item-session-result';
 import {
   completionProof, superviseLease, watchDispatch, type StandaloneItemSupervision,
 } from './standalone-execution-supervision';
@@ -237,7 +238,7 @@ export async function notifyStandaloneReview(
 
 /** Implemented by the claim owner. No default ports: a materialized row alone is not a claim. */
 export interface StandaloneItemExecutionPorts {
-  readonly host: StandaloneItemHost;
+  readonly host: StandaloneItemExecutionHost;
   readonly resolveIdentity?: StandaloneRunExecutionPorts['resolveIdentity'];
   readonly inspectIssue?: InspectStandaloneItemIssue;
   /** Return just the live claim and, after durable confirmation, its actual session. Expired claims return null. */
@@ -280,6 +281,7 @@ export function startStandaloneItems(
   options: Pick<StandaloneItemExecutionPorts, 'resolveIdentity' | 'inspectIssue'>
     & Pick<StandaloneItemSupervision, 'recordItemCompletion'> & {
       readonly clock?: () => Date;
+      readonly questions?: ItemQuestions;
       readonly onLeaseError?: (error: unknown) => void;
     } = {},
 ): readonly StandaloneItemExecution[] {
@@ -302,7 +304,7 @@ export function startStandaloneItems(
       stopLease = superviseLease(store, claim, entry, dispatch.signal, options.clock ?? (() => new Date()), options.onLeaseError);
       const save = options.recordItemCompletion;
       if (save) record = result => save(completionProof(attempt, entry.ownerId, result));
-    }).then(
+    }, options.questions, dispatch.cancellation).then(
       async result => {
         await record?.(result);
         return writeItem(() => store.submitStandaloneItemResult(claim, result));
@@ -338,6 +340,7 @@ async function captureBatchItem(
   store: Pick<CollaborationExecutionStore, 'inspectStandaloneRunForExecution'>,
   input: StandaloneItemClaim, ports: StandaloneItemExecutionPorts, root: string, shutdown: AbortSignal,
   supervise?: (attempt: StandaloneItemAttempt, entry: StandaloneBatchItemAttempt) => void,
+  questions?: ItemQuestions, cancellation = shutdown,
 ) {
   const claim = Object.freeze({ ...input });
   const sessionId = standaloneItemSessionId(claim);
@@ -355,11 +358,14 @@ async function captureBatchItem(
   }
   const host = ports.host;
   if (!host || host.userId !== parent.batch?.source.userId || typeof host.authorize !== 'function'
-    || typeof host.isIsolatedTool !== 'function' || typeof ports.confirmSession !== 'function'
+    || (isSessionHost(host) ? !questions : typeof host.isIsolatedTool !== 'function')
+    || typeof ports.confirmSession !== 'function'
     || typeof ports.currentClaim !== 'function') {
     throw new Error('逐项执行缺少有效认领或隔离授权');
   }
   const attempt = standaloneItemAttempt(ledger, claim, sessionId, host.toolName);
+  if (attempt.executionMode !== host.executionMode) throw new Error('逐项执行来源不匹配');
+  if (isSessionHost(host)) assertSessionReader(host);
   const current = await ports.currentClaim(claim);
   shutdown?.throwIfAborted();
   if (!current || !isDeepStrictEqual(current, claim) || dispatchedClaims.has(current)) {
@@ -396,7 +402,7 @@ async function captureBatchItem(
   // The Worker also uses "failed" for a rejected post-tool file check. Preserve the execution
   // phase structurally so a lost file grant cannot be mistaken for a tool's own exit report.
   let verifyingFiles = false;
-  const guardedHost: StandaloneItemHost = {
+  const guardedHost: StandaloneItemExecutionHost = isSessionHost(host) ? host : {
     userId: host.userId, toolName: host.toolName, isIsolatedTool: execute => host.isIsolatedTool(execute),
     executionTool: host.executionTool,
     authorizeSupplement: host.authorizeSupplement?.bind(host),
@@ -410,6 +416,18 @@ async function captureBatchItem(
     outcome = await executeStandaloneItemWorker({
       root, identity, attempt, host: guardedHost, inspectIssue: ports.inspectIssue, shutdown,
       item: { assignedAgentId: step.agentId, agentType: step.agentType },
+      sessionTask: isSessionHost(host) && questions ? {
+        questions, displayName: row.displayName, signal: cancellation, shutdown,
+        // Board messages may also carry a whole-directory grant or a short batch reference.
+        text: [
+          step.title, step.artifactName, ...step.criteria.map(criterion => criterion.description), binding.plan.goal,
+          ...(binding.boardRequest?.message.split(/\r?\n/) ?? []).filter(line =>
+            !/[/\\]|file:|acb-[a-f0-9]{32}/i.test(line) && !line.includes(attempt.input.ref)
+              && !line.includes(attempt.batchId) && !parent.batch?.items.some(other =>
+                line.includes(other.inputRef) || other !== row && line.includes(other.displayName))),
+          attempt.supplement?.note,
+        ].filter(Boolean).join('\n'),
+      } : undefined,
       confirmSession: actual => fenced(() => writeItem(() => ports.confirmSession(claim, actual))),
       assertCurrent: () => fenced(async () => {
         if (!isDeepStrictEqual(await ports.currentClaim(claim), { ...claim, sessionId })) {

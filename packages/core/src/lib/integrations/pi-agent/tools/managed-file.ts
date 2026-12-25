@@ -49,6 +49,9 @@ export async function canonicalToolPath(target: ResolvedToolPath): Promise<strin
 	if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
 		throw new Error("Invalid path: symlink escapes tool boundary");
 	}
+	if (currentToolCall()?.context.isolated && (file !== target.fullPath || boundary !== target.boundary)) {
+		throw new Error("Invalid item path");
+	}
 	return file;
 }
 
@@ -59,6 +62,7 @@ function keyOf(file: string): string {
 async function inspect(file: string) {
 	try {
 		const stat = await fs.stat(file, { bigint: true });
+		if (currentToolCall()?.context.isolated && stat.isFile() && stat.nlink !== 1n) throw new Error("Invalid item link");
 		return { stat, version: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-") };
 	} catch (error) {
 		if (!missing(error)) throw error;
@@ -139,6 +143,10 @@ export function changeManagedFile(
 		let file: string;
 		try {
 			file = await canonicalToolPath(target);
+			// The upload root is also the native tool's fallback search directory. Only generic outputs are writable.
+			if (currentToolCall()?.context.isolated && !file.startsWith(path.join(target.boundary, "output") + path.sep)) {
+				throw new Error("Item file tools can only write under output/");
+			}
 		} finally {
 			resolving.delete(committed);
 		}

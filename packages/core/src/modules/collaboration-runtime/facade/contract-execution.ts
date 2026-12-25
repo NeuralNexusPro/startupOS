@@ -90,8 +90,9 @@ import { authorizeBatchRoot, checkQueuedResumptions, reserveStandaloneItems, typ
 import {
   parseStandaloneItemLocator, standaloneItemAttempt, standaloneItemEvidence, type StandaloneItemClaim, type StandaloneItemLocator,
 } from './standalone-item-receipt';
+import { assertSessionReader, isSessionHost, type StandaloneItemExecutionHost } from './standalone-item-session-result';
 import {
-  checkResumeInputs, checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess, type StandaloneItemHost,
+  checkResumeInputs, checkStandaloneItemFiles, readStandaloneItemArtifact, type StandaloneItemAccess,
 } from './standalone-item-tool';
 import {
   parseResumeRequest, queueReceipt, resumeOperation, resumeTarget, StandaloneItemResumeAccessError,
@@ -117,7 +118,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private readonly batchWorker?: StandaloneWorkerPort;
   private readonly batchHost?: StandaloneBatchHost;
   private readonly batchOwner?: Pick<StandaloneBatchHost, 'userId' | 'toolName'>;
-  private readonly itemHost?: StandaloneItemHost;
+  private readonly itemHost?: StandaloneItemExecutionHost;
 
   constructor(
     private readonly contractPort: SolutionExecutionContractPort,
@@ -128,7 +129,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       /** A file grant alone never enables dispatch or acquires a claim. */
       readonly standaloneItemAccess?: StandaloneItemAccess;
       /** Trusted executor only. Requires the original batch host to recheck its local grant. */
-      readonly standaloneItemHost?: StandaloneItemHost;
+      readonly standaloneItemHost?: StandaloneItemExecutionHost;
     } = {},
     /** Process-local host lifetime. Only fences new claims and starts, never confirmations or results. */
     readonly standaloneShutdown?: AbortSignal,
@@ -141,13 +142,32 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     }
     const item = dependencies.standaloneItemHost;
     if (item) {
-      if (!host || item.userId !== host.userId || typeof item.isIsolatedTool !== 'function'
-        || typeof item.authorize !== 'function') throw new Error('逐项宿主与分发授权不一致');
-      this.itemHost = Object.freeze({
+      if (!host || item.userId !== host.userId || typeof item.authorize !== 'function') {
+        throw new Error('逐项宿主与分发授权不一致');
+      }
+      const access = {
         userId: item.userId, toolName: item.toolName, authorize: item.authorize.bind(item),
-        executionTool: pinStandaloneExecutionTool(item.executionTool, item.toolName, item.isIsolatedTool.bind(item)),
-        isIsolatedTool: item.isIsolatedTool.bind(item), authorizeSupplement: item.authorizeSupplement?.bind(item),
-      });
+        authorizeSupplement: item.authorizeSupplement?.bind(item),
+      };
+      if (isSessionHost(item)) {
+        assertSessionReader(item);
+        const reader = item.readSessionResult;
+        const attest = item.isSessionReader.bind(item);
+        this.itemHost = Object.freeze({
+          ...access, executionMode: item.executionMode, readSessionResult: reader,
+          isSessionReader: (candidate: unknown) => candidate === reader && item.readSessionResult === reader
+            && item.executionMode === 'agent-session-v1' && attest(reader) === true,
+        });
+      } else {
+        if (item.executionMode !== undefined || typeof item.isIsolatedTool !== 'function') {
+          throw new Error('逐项宿主与分发授权不一致');
+        }
+        this.itemHost = Object.freeze({
+          ...access,
+          executionTool: pinStandaloneExecutionTool(item.executionTool, item.toolName, item.isIsolatedTool.bind(item)),
+          isIsolatedTool: item.isIsolatedTool.bind(item),
+        });
+      }
     }
     this.mutationLock =
       dependencies.mutationLock ?? new FileCollaborationMutationLock(dataRoot);
@@ -417,6 +437,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     // new grant for the supplement and cannot launch a second attempt.
     const checkInputs = async () => {
       const { parent, row, entry } = resumeTarget(before, request, host.toolName);
+      if (entry.executionMode !== host.executionMode) throw new StandaloneItemResumeAccessError();
       const attempt = standaloneItemAttempt(before, claimOf(before, row, entry), entry.expectedSessionId, host.toolName);
       const reference = request.action === 'supplementItem' ? request.reference : attempt.supplement?.reference;
       try {
@@ -469,6 +490,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const owner = { ownerId: this.hostId, toolName: host.toolName };
     const request = { ...input };
     const { before, locked, grant } = await this.prepareStandaloneItemMutation(request);
+    if (isSessionHost(host)) assertSessionReader(host);
     const checkQueued = await checkQueuedResumptions(before, request, batchHost, host,
       this.standaloneShutdown ?? new AbortController().signal);
     const { ledger, claims } = await locked(async (current, parent) => {
@@ -480,7 +502,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         return { ledger: checked, claims: [] };
       }
       const next = reserveStandaloneItems(current, parent, request, this.hostId, host.toolName, this.clock(),
-        this.dependencies.claimTtlMs ?? STANDALONE_ITEM_LEASE_MS);
+        this.dependencies.claimTtlMs ?? STANDALONE_ITEM_LEASE_MS, host.executionMode);
       if (next.ledger !== current) await this.replaceStandaloneRunLedger(next.ledger, this.standaloneShutdown);
       return next;
     });
@@ -559,7 +581,9 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const acquired = await locked(async current => {
       const previous = replayReconciliation(current, request, host.toolName);
       if (previous) return { ledger: current, replayed: true, observation: previous } as const;
-      return openReconciliation(current, request, host.toolName, this.clock()).ticket;
+      const { ticket } = openReconciliation(current, request, host.toolName, this.clock());
+      if (ticket.attempt.executionMode !== host.executionMode) throw new Error('逐项核对与原执行来源不一致');
+      return ticket;
     });
     if ('ledger' in acquired) return acquired;
 

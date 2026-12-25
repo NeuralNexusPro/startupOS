@@ -3,15 +3,23 @@ import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Type } from '@sinclair/typebox';
+import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
 import type { BrowserWindow } from 'electron';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  StandaloneItemRecoveryTicket, StandaloneRunLedger, StandaloneSupplementScope,
+  StandaloneItemRecoveryTicket, StandaloneItemSessionReader, StandaloneRunLedger, StandaloneSupplementScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { IPC_CHANNELS as IPC, type StandaloneBatchCommand, type StandaloneBatchResult } from '../../ipc-protocol';
 import type { DesktopBatchOptions } from '../collaboration-standalone-batch-ipc';
 import type { DesktopProofStorage } from '../collaboration-standalone-recovery';
 import { controlledTools } from './collaboration-batch-tools';
+
+vi.mock('@originos/pi-agent-adapter/ai', async importOriginal => ({
+  ...await importOriginal<typeof import('@originos/pi-agent-adapter/ai')>(), getModel: vi.fn(), streamSimple: vi.fn(),
+  completeSimple: async () => ({ role: 'assistant', stopReason: 'stop',
+    content: [{ type: 'text', text: JSON.stringify({ status: 'complete', reason: 'fixture' }) }] }),
+}));
 
 const rendererUrl = 'http://127.0.0.1:3111/';
 const channel = IPC.COLLAB_STANDALONE_BATCH_DISPATCH;
@@ -1302,4 +1310,170 @@ describe('ACB.11 启动与命令隔离', () => {
     expect(await run.disk()).toEqual(bytes);
     expect(capacity.available).toBe(1);
   });
+});
+
+describe('ACB.8 原生逐项会话桌面宿主', () => {
+  async function sessionOptions() {
+    const f = await controlledTools(root, 1);
+    const data = Buffer.from('1');
+    const result: StandaloneItemSessionReader = async ({ attempt, calls, input }) => {
+      const call = calls.at(-1)!;
+      if (call.toolName !== 'save_note' || call.isError) return null;
+      expect(call.details).toEqual({ ok: true, value: '1' });
+      const source = { toolName: call.toolName, callId: call.callId, inputDigest: input.digest, buildId: 'edition-1' };
+      return { attempt, stopped: true, source, expectedFiles: ['item.txt'],
+        files: [{ ...source, displayName: 'item.txt', bytes: 1, digest: input.digest, async *read() { yield data; } }] };
+    };
+    const sessionReader = vi.fn(result);
+    let authorized = true;
+    const options: DesktopBatchOptions = {
+      root, capabilities, capacity: new facade.StandaloneItemCapacity(1), onError: vi.fn(),
+      authorizeRun: () => authorized, sessionReader,
+      dependencies: {
+        standaloneBatchHost: { ...f.dependencies.standaloneBatchHost, executionTool: {
+          name: 'drawings', label: 'dispatch', description: 'dispatch', parameters: Type.Object({}), execute: f.isolatedItemTool,
+        } },
+        standaloneItemHost: {
+          userId: 'default', toolName: 'note-reader', executionMode: 'agent-session-v1',
+          isSessionReader: fn => fn === sessionReader, readSessionResult: sessionReader,
+          authorize: f.dependencies.standaloneItemHost.authorize, authorizeSupplement: async () => null,
+        },
+      },
+    };
+    return { options, sessionReader, setAllowed(value: boolean) { authorized = value; } };
+  }
+
+  it('C7 登记独立校验读取器，拒绝替换、混装、撤权和跨根请求', async () => {
+    const { options, setAllowed } = await sessionOptions();
+    const installHost = desktop.service.standaloneBatches.install.bind(desktop.service.standaloneBatches);
+    for (const patch of [{ sessionReader: undefined }, { sessionReader: vi.fn() }, { isolatedItemTool: vi.fn() }]) {
+      await expect(installHost({ ...options, ...patch })).rejects.toThrow();
+    }
+    const grant = await installHost(options);
+    cleanup.push(grant.drain);
+    await availability(true);
+    setAllowed(false);
+    await availability(false);
+    expect(await desktop.dispatch(launch())).toEqual(denied);
+    setAllowed(true);
+    Object.assign(options.dependencies.standaloneItemHost, { readSessionResult: vi.fn() });
+    await availability(false);
+    expect(await desktop.dispatch(launch())).toEqual(disabled);
+    expect(await desktop.dispatch(launch('ordinary'))).toEqual({ status: 'ordinary' });
+  });
+
+  it('C9 在不同授权模式重启时保留旧占用，不登记、推进或重投旧运行', async () => {
+    const legacy = await install(2, 1, 1);
+    legacy.finishAll();
+    const request = launch();
+    const result = await desktop.dispatch(request);
+    if (result.status !== 'accepted') throw new Error('未受理');
+    await legacy.grant.drain();
+    const original = await reader.inspectStandaloneRun('flow', result.runId);
+    expect(rows(original).map(row => row.status)).toEqual(['unknown', 'pending']);
+    const { options, sessionReader } = await sessionOptions();
+    const recover = vi.spyOn(facade.StandaloneBoardHost.prototype, 'recover');
+    const grant = await restart(options);
+    await grant.drain();
+    expect(recover).not.toHaveBeenCalled();
+    expect(options.capacity.available).toBe(0);
+    expect(await desktop.dispatch(advance(result.runId))).toEqual(denied);
+    expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
+    expect(await reader.inspectStandaloneRun('flow', result.runId)).toEqual(original);
+    expect(sessionReader).not.toHaveBeenCalled();
+    expect(legacy.starts).toEqual([1]);
+  });
+
+  it.each(['interrupt', 'unknown'])('C8/C9 仅活跃项能续答一次，重启后只核对原会话和完成证明 %s', async phase => {
+    const { options, sessionReader, setAllowed } = await sessionOptions();
+    const { agentManager } = await import('@originos/core/lib/features/agent/server');
+    const { getModel, streamSimple } = await import('@originos/pi-agent-adapter/ai');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
+    vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
+    const calls: string[] = [];
+    vi.mocked(streamSimple).mockImplementation((model, context) => {
+      const prior = context.messages.filter(message => message.role === 'toolResult');
+      const dispatcher = context.tools?.some(tool => tool.name === 'drawings');
+      const next = dispatcher ? (prior.length ? undefined : 'drawings') : ['inspect_note', 'ask_user_question', 'save_note'][prior.length];
+      if (next) calls.push(next);
+      const call = { type: 'toolCall', id: 'native-' + prior.length, name: next, arguments: next === 'ask_user_question'
+        ? { question: '继续吗？', options: [{ label: '好', description: '继续' }], multiSelect: false } : {} };
+      const message = { role: 'assistant', api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        stopReason: next ? 'toolUse' : 'stop', content: next ? [call] : [{ type: 'text', text: '已完成' }],
+        usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; },
+        result: async () => message } as unknown as AssistantMessageEventStream;
+    });
+    const base = path.join(root, 'agents/modeler');
+    await mkdir(path.join(base, 'runtime'), { recursive: true });
+    await writeFile(path.join(base, 'Tool.md'), '---\nruntimeModule: runtime/native.cjs\nallowedTools: [inspect_note,save_note]\n---\n');
+    await writeFile(path.join(base, 'runtime/native.cjs'), `
+      const fs = require('node:fs/promises'), path = require('node:path');
+      exports.createTools = async ({agentBaseDir}) => ['inspect_note','save_note'].map(name => ({
+        name,label:name,description:name,category:'system',enabled:true,parameters:{type:'object',properties:{}},
+        async execute() { return {content:[], details:{ok:true, value:await fs.readFile(path.join(agentBaseDir,'1.dwg'),'utf8')}}; }
+      }));`);
+    const grant = await desktop.service.standaloneBatches.install(options);
+    cleanup.push(async () => {
+      await grant.drain();
+      agentManager.destroyAll();
+      for (const [request] of sessionReader.mock.calls) {
+        await rm(request.dataRoot, { recursive: true, force: true });
+      }
+      await rm(path.join(base, 'Tool.md'), { force: true });
+      await rm(path.join(base, 'runtime'), { recursive: true, force: true });
+    });
+    if (phase === 'interrupt') {
+      vi.spyOn(facade.CollaborationExecutionStore.prototype, 'submitStandaloneItemResult')
+        .mockRejectedValueOnce(new Error('模拟持久化完成证明后断开'));
+    } else sessionReader.mockResolvedValue(null);
+    const run = await submitRequest('review');
+    await vi.waitFor(() => expect(calls).toEqual(['drawings', 'inspect_note', 'ask_user_question']), { timeout: 5000 });
+    const row = rows(await run.read())[0]!;
+    const { itemId, workItemId } = row;
+    const attempt = row.workerAttempts![0]!;
+    const locator = { definitionId: 'review', runId: run.result.runId, workItemId, itemId, attemptId: attempt.attemptId };
+    const query = { action: 'itemQuestion', ...locator };
+    const answer = { action: 'answerItemQuestion', ...locator, questionId: 'native-1', answer: '好' };
+    const unavailable = { status: 'unavailable' };
+    await vi.waitFor(async () => expect(await desktop.dispatch(query)).toMatchObject({
+      status: 'available', ...locator, questionId: 'native-1', question: '继续吗？',
+    }));
+    expect(JSON.stringify(await desktop.dispatch(query))).not.toContain(attempt.expectedSessionId);
+    expect(options.capacity.available).toBe(0);
+    expect(await desktop.dispatch(answer, new TestWindow())).toEqual(denied);
+    for (const patch of [{ attemptId: 'old' }, { userId: 'default' }, { answer: '' }, { sessionId: attempt.expectedSessionId },
+      { questionId: 'other' }, { runId: 'other' }, { reader: 'other' }]) {
+      expect(await desktop.dispatch({ ...answer, ...patch })).toEqual(unavailable);
+    }
+    setAllowed(false);
+    expect(await desktop.dispatch(query)).toEqual(unavailable);
+    expect(await desktop.dispatch(answer)).toEqual(unavailable);
+    setAllowed(true);
+    const replies = await Promise.all([desktop.dispatch(answer), desktop.dispatch(answer)]);
+    expect(replies).toContainEqual({ status: 'accepted', ...locator, questionId: answer.questionId });
+    expect(replies).toContainEqual(unavailable);
+    await grant.drain();
+    expect(sessionReader).toHaveBeenCalledOnce();
+    expect(await desktop.dispatch(query)).toEqual(unavailable);
+    const expiry = Date.parse(attempt.leaseExpiresAt) + 1;
+    for (let i = 0; i < 2; i++) {
+      const capacity = new facade.StandaloneItemCapacity(1);
+      const reopened = await restart({ ...options, capacity, dependencies: { ...options.dependencies, clock: () => new Date(expiry) } });
+      await reopened.drain();
+      const current = rows(await run.read())[0]!;
+      expect(current.workerAttempts).toHaveLength(1);
+      if (phase === 'interrupt') {
+        expect(current.workerAttempts![0]!.submission?.receipt).toMatchObject({ schemaVersion: 2,
+          source: { toolName: 'note-reader', toolCallId: 'native-2', sessionResult: { toolName: 'save_note' } } });
+        expect(capacity.available).toBe(1);
+      } else {
+        expect(current.status).toBe('unknown');
+        expect(capacity.available).toBe(0);
+      }
+      expect(await desktop.dispatch(answer)).toEqual(unavailable);
+      expect(calls).toEqual(['drawings', 'inspect_note', 'ask_user_question', 'save_note']);
+    }
+  }, 20000);
 });

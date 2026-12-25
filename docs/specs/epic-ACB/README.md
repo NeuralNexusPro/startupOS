@@ -45,9 +45,9 @@
 | [ACB.5](story-ACB.5/README.md) | 任务看板与恢复 | In Progress：交付验收与历史已接入；[ACB5-T1 看板会话发起](story-ACB.5/interaction.md)已在功能分支实现并完成[分层验证](story-ACB.5/testing.md) | ACB.3–4 |
 | [ACB.6](story-ACB.6/README.md) | 从任务看板查看执行会话与模型 | Review · 在任务详情打开真实执行记录和受信工作台 | ACB.3、ACB.5 |
 | [ACB.7](story-ACB.7/README.md) | 在 Flow 节点配置按需并发 | Review · 冻结执行方式与最大并发数 | ACB.1、ACB.2、ACB.3 |
-| [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | Review · 一份有效清单生成可追溯的子项 | ACB.7 |
+| [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | Review · 已接入逐项交付，[原生会话与逐项应答](story-ACB.8/implementation.md)已在本地集成 | ACB.7 |
 | [ACB.9](story-ACB.9/README.md) | 限流调度、滚动补位与单项异常隔离 | Review · 后台按空位补入，异常仅影响当前项 | ACB.7、ACB.8 |
-| [ACB.10](story-ACB.10/README.md) | 逐项更新汇总工作台与整批交付 | Review · 先看全部条目，按项更新，通过验收后正式交付 | ACB.6、ACB.8、ACB.9 |
+| [ACB.10](story-ACB.10/README.md) | 执行进度与通用交付物展示 | Review · 已接入整批交接，[看板进度与报告预览](story-ACB.10/implementation.md)实施中 | ACB.6、ACB.8、ACB.9 |
 | [ACB.11](story-ACB.11/README.md) | 单项补料重试与中断恢复 | Review · 续租、重启核对、定向补料和重试 | ACB.6、ACB.9、ACB.10 |
 
 ## 批量执行规划 · 2026-12-24

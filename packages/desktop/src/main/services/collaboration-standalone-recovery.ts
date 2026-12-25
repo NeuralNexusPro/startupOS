@@ -8,7 +8,7 @@ import {
 } from '@originos/core/lib/features/agent-collaboration';
 import type {
   StandaloneBoardHost, StandaloneBoardHostOptions, StandaloneBoardRecoveryRequest,
-  StandaloneItemCapacity, StandaloneItemCompletionProof, StandaloneItemRecoveryTicket,
+  StandaloneItemCapacity, StandaloneItemCompletionProof, StandaloneItemRecoveryTicket, StandaloneRunLedger,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 export type DesktopProofStorage = Pick<SafeStorage,
@@ -108,6 +108,7 @@ interface RecoveryOptions {
   readonly inspections: Map<string, { failed: boolean }>;
   readonly capacity: StandaloneItemCapacity;
   readonly authorize: (target: DesktopRun) => boolean;
+  readonly matches: (ledger: StandaloneRunLedger) => Promise<boolean>;
   readonly signal: AbortSignal;
   readonly clock?: () => Date;
   readonly onError: StandaloneBoardHostOptions['onError'];
@@ -160,12 +161,11 @@ export async function recoverDesktopBatches(
 
   const recovered: Pending[] = [];
   for await (const target of boardRuns(root, signal)) {
-    if (!authorize(target)) {
+    const ledger = await host.store.inspectStandaloneRun(target.definitionId, target.runId);
+    if (!authorize(target) || !await options.matches(ledger) || !authorize(target)) {
       signal.throwIfAborted();
       // Revoked execution rights cannot free a shared slot. Only read the same user's verified
       // ledger here, without consulting Worker sessions, requesting stops or modifying the run.
-      const ledger = await host.store.inspectStandaloneRun(target.definitionId, target.runId);
-      signal.throwIfAborted();
       capacity.reconcile(path.resolve(root), ledger, true);
       continue;
     }

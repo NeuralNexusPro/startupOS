@@ -11,8 +11,9 @@ import {
   launchStandaloneBoardRun, type StandaloneBatchGrant, type StandaloneBatchItem, type StandaloneBoardCancellationRequest,
   type StandaloneBoardHostOptions, type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
   readStandaloneItemHistory, StandaloneItemResumeAccessError, type StandaloneItemHistoryQuery, type StandaloneItemHistoryResult,
-  type StandaloneItemGrant, type StandaloneItemResumeReceipt, type StandaloneItemResumeRequest,
-  type StandaloneSupplementGrant, type StandaloneWorkerSessionAccess,
+  type StandaloneItemAccess, type StandaloneItemAnswer, type StandaloneItemExecutionHost, type StandaloneItemHost,
+  type StandaloneItemLocator, type StandaloneItemResumeReceipt, type StandaloneItemResumeRequest, type StandaloneItemSessionHost,
+  type StandaloneWorkerSessionAccess,
   type StandaloneRunLedger, type StandaloneSummaryRetryRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -39,6 +40,8 @@ function resumeTarget(ledger: StandaloneRunLedger): Target | undefined {
 
 interface Registration {
   readonly host: StandaloneBoardHost;
+  readonly executionMode: StandaloneItemExecutionHost['executionMode'];
+  readonly permitsBatch: CollaborationExecutionCapabilities['permitsBatch'];
   readonly current: () => boolean;
   readonly commands: Map<string, Promise<BoardBatchResult>>;
   ready: boolean;
@@ -56,16 +59,53 @@ const { hosts, launching } = processState[key] ??= {
 };
 const scopeKey = (root: string, id: string): string => JSON.stringify([root, id]);
 
-export type WebBoardHostOptions = Omit<StandaloneBoardHostOptions, 'root'> & {
-  /** Actual tool implementation from the trusted registry. Never supplied by a request. */
-  readonly isolatedItemTool?: unknown;
-  /** Complete authorized startup set for this resource pool. Omit only for a clean start. */
-  readonly startup?: readonly StandaloneBoardRecoveryRequest[];
-};
+export type WebBoardHostOptions<T extends StandaloneItemExecutionHost = StandaloneItemHost> =
+  Omit<StandaloneBoardHostOptions<T>, 'root'> & {
+    /** Only the legacy registry supplies a separate isolated tool implementation. */
+    readonly isolatedItemTool?: T extends StandaloneItemSessionHost ? never : unknown;
+    /** Complete authorized startup set for this resource pool. Omit only for a clean start. */
+    readonly startup?: readonly StandaloneBoardRecoveryRequest[];
+  };
+
+type RegistrationOptions = WebBoardHostOptions | WebBoardHostOptions<StandaloneItemSessionHost>;
+
+/** Pin the original implementation and its authority. A matching tool name alone is insufficient. */
+function itemAttestation(item: StandaloneItemExecutionHost, isolatedItemTool: unknown): () => boolean {
+  if (item.executionMode === 'agent-session-v1') {
+    const { readSessionResult, isSessionReader, authorize, authorizeSupplement } = item;
+    return () => item.executionMode === 'agent-session-v1' && isolatedItemTool === undefined
+      && item.executionTool === undefined && item.isIsolatedTool === undefined
+      && item.authorize === authorize && item.authorizeSupplement === authorizeSupplement
+      && (authorizeSupplement === undefined || typeof authorizeSupplement === 'function')
+      && typeof readSessionResult === 'function' && item.readSessionResult === readSessionResult
+      && typeof isSessionReader === 'function' && item.isSessionReader === isSessionReader
+      && isSessionReader.call(item, readSessionResult) === true;
+  }
+  return () => item.executionMode === undefined && !('readSessionResult' in item) && !('isSessionReader' in item)
+    && typeof isolatedItemTool === 'function' && item.isIsolatedTool(isolatedItemTool) === true;
+}
+
+function executionPortsCurrent(options: RegistrationOptions): () => boolean {
+  const { capacity, capabilities, recordItemCompletion, dependencies, onError, isolatedItemTool, ports } = options;
+  const { inspectStandaloneItemRecovery } = dependencies;
+  const permitsBatch = capabilities?.permitsBatch;
+  const worker = ports?.worker?.execute;
+  const resolve = ports?.resolveIdentity;
+  const configured = capabilities?.supportsForEach === true && capacity instanceof StandaloneItemCapacity
+    && typeof onError === 'function' && typeof recordItemCompletion === 'function'
+    && typeof inspectStandaloneItemRecovery === 'function'
+    && (permitsBatch === undefined || typeof permitsBatch === 'function')
+    && (ports === undefined || (typeof worker === 'function' && typeof resolve === 'function'));
+  return () => configured && options.capabilities === capabilities && capabilities.supportsForEach === true
+    && capabilities.permitsBatch === permitsBatch && options.capacity === capacity && options.onError === onError
+    && options.dependencies === dependencies && dependencies.inspectStandaloneItemRecovery === inspectStandaloneItemRecovery
+    && options.recordItemCompletion === recordItemCompletion && options.isolatedItemTool === isolatedItemTool
+    && options.ports === ports && ports?.worker?.execute === worker && ports?.resolveIdentity === resolve;
+}
 
 /** Service lifetime only. The owner supplies the shared pool, private journal and stop ports.
  * No HTTP command can enroll a run for startup recovery or install a tool. */
-export function registerWebBoardHost(options: WebBoardHostOptions): {
+export function registerWebBoardHost(options: RegistrationOptions): {
   ready: Promise<void>; close(): void; drain(): Promise<void>;
 } {
   const root = path.resolve(getDataRoot());
@@ -75,34 +115,52 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
   }
   const scope = scopeKey(root, batch.userId);
   if (hosts.has(scope)) { throw new Error('当前数据根已登记协作宿主'); }
-  const { startup = [], ...ports } = options;
+  const { startup = [], isolatedItemTool, ...core } = options;
   const targets = startup.map(target => ({ ...target }));
   const batchTool = batch.toolName;
   const itemTool = item.toolName;
-  const { isolatedItemTool, recordItemCompletion, capacity } = options;
-  const { inspectStandaloneItemRecovery } = options.dependencies;
-  // Core freezes its execution ports at construction. A later flag change cannot install missing ports.
-  const configured = options.capabilities?.supportsForEach === true && capacity instanceof StandaloneItemCapacity
-    && !!batchTool?.trim() && !!itemTool?.trim()
-    && typeof options.onError === 'function' && typeof recordItemCompletion === 'function'
-    && typeof inspectStandaloneItemRecovery === 'function' && typeof isolatedItemTool === 'function'
-    && (options.ports === undefined || (typeof options.ports.worker?.execute === 'function'
-      && typeof options.ports.resolveIdentity === 'function'));
+  const { capacity, dependencies, capabilities, onError } = core;
+  const { executionMode } = item;
+  const batchAuthorize = batch.authorize;
+  const portsCurrent = executionPortsCurrent(options);
+  const trustedItem = itemAttestation(item, isolatedItemTool);
   const authorized = (): boolean => {
     try {
-      return configured && path.resolve(getDataRoot()) === root && options.capabilities?.supportsForEach === true
-        && batch.userId === 'default' && item.userId === 'default' && batch.toolName === batchTool && item.toolName === itemTool
-        && typeof batch.authorize === 'function' && typeof item.authorize === 'function'
-        && options.recordItemCompletion === recordItemCompletion
-        && options.dependencies.inspectStandaloneItemRecovery === inspectStandaloneItemRecovery
-        && options.isolatedItemTool === isolatedItemTool && item.isIsolatedTool(isolatedItemTool) === true;
+      return portsCurrent() && path.resolve(getDataRoot()) === root && dependencies.standaloneBatchHost === batch
+        && dependencies.standaloneItemHost === item && batch.userId === 'default' && item.userId === 'default'
+        && batch.toolName === batchTool && item.toolName === itemTool && typeof batch.authorize === 'function'
+        && typeof item.authorize === 'function' && (executionMode === undefined || batch.authorize === batchAuthorize) && trustedItem();
     } catch { return false; }
+  };
+  // A registration missing an execution port cannot be upgraded in place by a later flag change.
+  const enabled = !!batchTool?.trim() && !!itemTool?.trim() && authorized();
+  const permitsBatch: NonNullable<CollaborationExecutionCapabilities['permitsBatch']> = definition => {
+    try { return registration.current() && (!capabilities?.permitsBatch || capabilities.permitsBatch(definition) === true); }
+    catch { return false; }
+  };
+  const access: StandaloneItemAccess = {
+    userId: item.userId, toolName: itemTool,
+    async authorize(scope, purpose, signal) {
+      const grant = authorized() ? await item.authorize(scope, purpose, signal) : null;
+      return authorized() ? grant : null;
+    },
+    async authorizeSupplement(scope, signal) {
+      const grant = authorized() ? await item.authorizeSupplement?.(scope, signal) : null;
+      return authorized() ? grant ?? null : null;
+    },
+  };
+  const reader = item.executionMode === 'agent-session-v1' ? item.readSessionResult : undefined;
+  const standaloneItemHost: StandaloneItemExecutionHost = item.executionMode === 'agent-session-v1' ? {
+    ...access, executionMode: 'agent-session-v1', readSessionResult: item.readSessionResult,
+    isSessionReader: fn => fn === reader && authorized(),
+  } : {
+    ...access, isIsolatedTool: execute => execute === isolatedItemTool && authorized(),
   };
   let recoveryFailed = false;
   const host = new StandaloneBoardHost(contracts(root), {
-    ...ports, root,
+    ...core, root, capabilities: { supportsForEach: enabled, permitsBatch },
     dependencies: {
-      ...ports.dependencies,
+      ...dependencies, standaloneItemHost,
       // Recheck even on autonomous refills. Closing still allows an authorized in-flight result to commit.
       standaloneBatchHost: {
         userId: batch.userId, toolName: batchTool,
@@ -111,34 +169,22 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
           return authorized() ? grant : null;
         },
       },
-      standaloneItemHost: {
-        userId: item.userId, toolName: itemTool,
-        isIsolatedTool: (execute): boolean => execute === isolatedItemTool && authorized(),
-        async authorize(scope, purpose, signal): Promise<StandaloneItemGrant | null> {
-          const grant = authorized() ? await item.authorize(scope, purpose, signal) : null;
-          return authorized() ? grant : null;
-        },
-        async authorizeSupplement(scope, signal): Promise<StandaloneSupplementGrant | null> {
-          const grant = authorized() ? await item.authorizeSupplement?.(scope, signal) : null;
-          return authorized() ? grant ?? null : null;
-        },
-      },
     },
     onError(target, error): void | Promise<void> {
       // Core retains the slot and reports an invalid proof without rejecting the sweep.
       if (!registration.ready) { recoveryFailed = true; }
-      return options.onError(target, error);
+      return onError(target, error);
     },
   });
   const registration: Registration = {
-    host, commands: new Map(), ready: !targets.length,
-    current: () => hosts.get(scope) === registration && authorized(),
+    host, executionMode, permitsBatch, commands: new Map(), ready: !targets.length,
+    current: () => enabled && hosts.get(scope) === registration && authorized(),
     async resume(target): Promise<void> {
       if (!registration.current()) { return; }
       // Advance rereads the binding and stop fence. A wake failure cannot undo a committed reconciliation.
       try { await host.advance(target); }
       catch (error) {
-        try { await options.onError(target, error); } catch { /* Keep the durable result. */ }
+        try { await onError(target, error); } catch { /* Keep the durable result. */ }
       }
     },
   };
@@ -153,12 +199,12 @@ export function registerWebBoardHost(options: WebBoardHostOptions): {
   }
   async function recover(): Promise<void> {
     // Charge every live generation before a journal lookup can release capacity to another waiter.
-    if (ports.capacity) {
+    if (capacity) {
       for (const { definitionId, runId } of targets) {
         checkRegistration();
         const { ledger } = await host.store.inspectStandaloneRunForExecution(definitionId, runId);
         checkRegistration();
-        ports.capacity.reconcile(root, ledger, true);
+        capacity.reconcile(root, ledger, true);
       }
     }
     const recovered: Target[] = [];
@@ -189,9 +235,13 @@ export function boardStore(root = getDataRoot()): CollaborationExecutionStore {
   return new CollaborationExecutionStore(contracts(root), root);
 }
 
-function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
+function readyRegistration(root: string, userId: string | null): Registration | undefined {
   const registration = userId && hosts.get(scopeKey(root, userId));
-  return registration && registration.ready && registration.current() ? registration.host : undefined;
+  return registration && registration.ready && registration.current() ? registration : undefined;
+}
+
+function registeredHost(root: string, userId: string | null): StandaloneBoardHost | undefined {
+  return readyRegistration(root, userId)?.host;
 }
 
 // Keep the same registration and root through Core's asynchronous draft/snapshot reads.
@@ -201,15 +251,16 @@ export function boardDefinitionHost(userId: string | null): {
   publish(id: string): ReturnType<typeof publishAgentCollaboration>;
 } {
   const root = path.resolve(getDataRoot());
-  const host = registeredHost(root, userId);
+  const registration = readyRegistration(root, userId);
   const capabilities = {
-    get supportsForEach(): boolean { return !!host && host === registeredHost(root, userId); },
+    get supportsForEach(): boolean { return !!registration && registration === readyRegistration(root, userId); },
+    permitsBatch: registration?.permitsBatch,
   };
   return {
     capabilities,
     async launchable(): ReturnType<typeof listLaunchableAgentCollaborations> {
       const data = await listLaunchableAgentCollaborations(root, undefined, capabilities);
-      if (root !== path.resolve(getDataRoot()) || (host && !capabilities.supportsForEach)) {
+      if (root !== path.resolve(getDataRoot()) || (registration && !capabilities.supportsForEach)) {
         throw new Error('协作执行宿主已变更，请刷新清单');
       }
       return data;
@@ -231,6 +282,32 @@ export async function boardItemHistory(query: StandaloneItemHistoryQuery, userId
     const access = await itemAccess(root, userId, query);
     return await readStandaloneItemHistory(access, query, root);
   } catch { return { status: 'unavailable' }; }
+}
+
+// Questions belong only to the live host. Core rechecks the pending session's original item
+// execution grant and batch claim. Never consult history, cache an answer or retry on a successor.
+async function withItemQuestion<T>(
+  target: StandaloneItemLocator, userId: string,
+  operation: (host: StandaloneBoardHost, access: StandaloneWorkerSessionAccess) => Promise<T>,
+): Promise<T | { status: 'unavailable' }> {
+  const unavailable = { status: 'unavailable' } as const;
+  try {
+    const root = path.resolve(getDataRoot());
+    const registration = readyRegistration(root, userId);
+    if (registration?.executionMode !== 'agent-session-v1') { return unavailable; }
+    const access = await itemAccess(root, userId, target);
+    if (!registration.current()) { return unavailable; }
+    const result = await operation(registration.host, access);
+    return registration.current() ? result : unavailable;
+  } catch { return unavailable; }
+}
+
+export function boardItemQuestion(query: StandaloneItemLocator, userId: string): ReturnType<StandaloneBoardHost['readItemQuestion']> {
+  return withItemQuestion(query, userId, (host, access) => host.readItemQuestion(access, query));
+}
+
+export function answerBoardItemQuestion(input: StandaloneItemAnswer, userId: string): ReturnType<StandaloneBoardHost['answerItemQuestion']> {
+  return withItemQuestion(input, userId, (host, access) => host.answerItemQuestion(access, input));
 }
 
 /** Let Core compare every payload under the ledger lock and wake only a new admission. */

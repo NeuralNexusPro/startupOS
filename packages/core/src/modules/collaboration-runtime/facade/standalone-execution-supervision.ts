@@ -7,6 +7,7 @@ import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { verifyCapturedStandaloneItemResult, type StandaloneItemWorkerResult } from './standalone-agent-worker';
+import { sessionInFlight } from './standalone-item-session';
 import type { StandaloneItemAttempt, StandaloneItemClaim } from './standalone-item-receipt';
 import {
   initialExpiry, type InspectStandaloneItemRecovery, type StandaloneItemRecoveryTicket,
@@ -41,6 +42,8 @@ export function watchDispatch(root: string, target: Target, shutdown?: AbortSign
   dispatches.set(id, group);
   return {
     signal: shutdown ? AbortSignal.any([shutdown, controller.signal]) : controller.signal,
+    // A durable cancellation fences late results. Process shutdown only gates new work.
+    cancellation: controller.signal,
     dispose() {
       group.delete(controller);
       if (!group.size) dispatches.delete(id);
@@ -98,13 +101,16 @@ export function superviseLease(
   return () => { stop(); return pending; };
 }
 
+function completionDigest(ownerId: string, attempt: StandaloneItemAttempt, callId: string, evidenceHash: string) {
+  return createHash('sha256').update(JSON.stringify([ownerId, attempt, callId, evidenceHash])).digest('hex');
+}
+
 export function completionProof(
   attempt: StandaloneItemAttempt, ownerId: string, result: StandaloneItemWorkerResult,
 ): StandaloneItemCompletionProof {
   const receipt = verifyCapturedStandaloneItemResult(result, attempt);
   const evidenceHash = createHash('sha256').update(result.evidenceText).digest('hex');
-  const proofDigest = createHash('sha256').update(JSON.stringify([ownerId, attempt, receipt.source.toolCallId, evidenceHash]))
-    .digest('hex');
+  const proofDigest = completionDigest(ownerId, attempt, receipt.source.toolCallId, evidenceHash);
   return Object.freeze({ state: 'completed', ownerId, attempt, receipt, evidenceHash, proofDigest });
 }
 
@@ -188,11 +194,23 @@ export async function inspectExecution(
     return report;
   }
   // Missing local runtime is inconclusive. Only a corroborated terminal report may free a slot.
-  if (!confirmedAt || !history || history === 'absent' || (await localSession(attempt))?.isBusy()) return unknown;
+  if (!confirmedAt || !history || history === 'absent' || sessionInFlight(attempt.sessionId)
+    || (await localSession(attempt))?.isBusy()) return unknown;
   if (report.state === 'completed') {
     // History proves which tool and session ran, never the bytes or the external job's exit.
     const events = history.events.filter(event => event.type === 'tool');
-    if (events.length !== 2 || events[0]?.state !== 'started' || events[1]?.state !== 'completed'
+    if (attempt.executionMode === 'agent-session-v1') {
+      const { toolCallId, sessionResult } = report.receipt.source;
+      if (!sessionResult || report.receipt.schemaVersion !== 2
+        || report.proofDigest !== completionDigest(ownerId, attempt, toolCallId, report.evidenceHash)) {
+        throw new Error('原生会话回执或核对凭据不一致');
+      }
+      for (const { toolName, callId } of [{ toolName: sessionResult.toolName, callId: toolCallId }, ...sessionResult.files]) {
+        const pair = events.filter(event => event.toolCallId === callId && event.state !== 'working');
+        if (pair.length !== 2 || pair[0]?.state !== 'started' || pair[1]?.state !== 'completed'
+          || pair.some(event => event.toolName !== toolName)) throw new Error('逐项回执与原始工具会话不一致');
+      }
+    } else if (events.length !== 2 || events[0]?.state !== 'started' || events[1]?.state !== 'completed'
       || !events.every(event => event.toolName === attempt.toolName && event.toolCallId === report.receipt.source.toolCallId)) {
       throw new Error('逐项回执与原始工具会话不一致');
     }

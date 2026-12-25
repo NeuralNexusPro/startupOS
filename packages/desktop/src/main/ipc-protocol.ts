@@ -4,6 +4,7 @@ import type {
 import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneSummaryRetryRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
+  StandaloneBoardHost, StandaloneItemAnswer, StandaloneItemLocator,
   StandaloneItemHistoryQuery, StandaloneItemHistoryResult, StandaloneItemResumeReceipt, StandaloneItemResumeRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -27,6 +28,8 @@ export type StandaloneBatchCommand =
   | ({ action: 'launch' } & BoardLaunchRequest)
   | { action: 'advance'; definitionId: string; runId: string }
   | StandaloneItemResumeRequest
+  | ({ action: 'itemQuestion' } & StandaloneItemLocator)
+  | ({ action: 'answerItemQuestion' } & StandaloneItemAnswer)
   | ({ action: 'itemHistory' } & StandaloneItemHistoryQuery)
   | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
   | ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
@@ -38,6 +41,8 @@ export type StandaloneBatchResult =
   | { status: 'published'; data: AgentCollaborationDefinition }
   | { status: 'invalid'; issues: readonly CollaborationValidationIssue[] }
   | StandaloneItemResumeReceipt
+  | Awaited<ReturnType<StandaloneBoardHost['readItemQuestion']>>
+  | Awaited<ReturnType<StandaloneBoardHost['answerItemQuestion']>>
   | StandaloneItemHistoryResult
   | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }
   | { status: 'ordinary' }

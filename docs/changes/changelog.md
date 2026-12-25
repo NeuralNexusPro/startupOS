@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-25 — 批量任务按项使用原助手会话
+
+**类型** feat
+**影响模块** Core 启动器及协作运行门面、Web 看板与同源接口、桌面主进程、ACB.8
+**摘要** 支持用原助手的工具处理各自的附件，在当前子项回答原生问题，并按真实工具回执核验整组文件。每次认领独占会话，等待应答时保留执行名额。旧运行按原模式核对。桌面端需单独安装 V2 授权，本次未更改助手资产、原运行和本机授权。
+**版本** [v0.6.4](releases/v0.6.4/changelog.md)
+
+## 2026-12-25 — 逐项助手复用和交付物展示设计
+
+**类型** docs
+**影响模块** ACB.8、ACB.10
+**摘要** [ACB8-T3](../../openspec/changes/reuse-agent-sessions-for-collaboration-items/proposal.md) 规划按项复用既有助手的普通会话和实际工具回执。[ACB10-T3](../../openspec/changes/present-collaboration-deliverables/proposal.md) 将实时进度归到执行节点，明确通用网页交付与助手自带界面的边界。两份提案获准依托现有批量功能分支本地实施，沿用独立工作树与回归流程，不提 PR、不合入 dev。
+**版本** [v0.6.4](releases/v0.6.4/changelog.md)
+
 ## 2026-12-25 — 批量协作能力与单项恢复
 
 **类型** feat

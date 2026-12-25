@@ -6,6 +6,11 @@
 |---|---|---|---|---|
 | ACB10-T1 | 提供只读批次快照与增量更新 | [`expose-collaboration-batch-progress`](../../../../openspec/changes/expose-collaboration-batch-progress/proposal.md) | [本地联合验收通过](../../../../openspec/changes/expose-collaboration-batch-progress/tasks.md) | AC1–3、AC6–7 |
 | ACB10-T2 | 生成阶段汇总并按原门控正式交接 | [`finalize-collaboration-batch-deliveries`](../../../../openspec/changes/finalize-collaboration-batch-deliveries/proposal.md) | [本地联合验收通过](../../../../openspec/changes/finalize-collaboration-batch-deliveries/tasks.md) | AC3–8 |
+| ACB10-T3 | 看板进度与通用交付物展示 | [`present-collaboration-deliverables`](../../../../openspec/changes/present-collaboration-deliverables/proposal.md) | [实施中](../../../../openspec/changes/present-collaboration-deliverables/tasks.md) | 更新 AC1、AC4、AC7，新增 AC9–11 |
+
+## ACB10-T3 将进度与最终交付分开
+
+先扩展 Core 交付定义、计划与受控文件核验。双端接入只读查询，Flow 检查器增加展示方式。看板在 `BatchItems.tsx` 和父节点状态中显示进度，移除 `useTaskDrawer.ts` 按连接关系推导的工作台入口。复用交付物区域和工作台外壳。新报告由交付助手真实生成，历史版本不转换。详见[交付物设计](../../../../openspec/changes/present-collaboration-deliverables/design.md)。
 
 ## ACB10-T1 提供只读批次快照与增量更新
 

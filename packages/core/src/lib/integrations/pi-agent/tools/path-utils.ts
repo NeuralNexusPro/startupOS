@@ -62,6 +62,15 @@ export function resolveToolPath(rawPath: string): ResolvedToolPath {
 	const dataRootAbs = path.resolve(getDataRoot());
 	const normalizedInput = stripLeadingDotSlash(toPosixPath(rawPath.trim()));
 
+	if (toolContext.isolated) {
+		// The ordinary data/ alias and absolute paths can reach all sessions under the host data root.
+		if (normalizedInput === "data" || normalizedInput.startsWith("data/") || normalizedInput.split("/").includes("..")
+			|| isWindowsAbsolutePath(rawPath) && !path.isAbsolute(rawPath)) throw new Error("Invalid item path");
+		const fullPath = path.resolve(boundaryAbs, normalizedInput);
+		if (!isInsidePath(fullPath, boundaryAbs)) throw new Error("Invalid item path");
+		return { fullPath, boundary: boundaryAbs, displayPath: toPosixPath(path.relative(boundaryAbs, fullPath)) || "." };
+	}
+
 	if (normalizedInput === "data") {
 		return {
 			fullPath: dataRootAbs,

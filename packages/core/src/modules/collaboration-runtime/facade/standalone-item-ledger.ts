@@ -119,7 +119,7 @@ export function verifyStandaloneItemHistory(
       check(!legacy || !resumed);
       const { itemId, attemptId, claimOperationId: _claim, itemRevision, claimedAt, leaseExpiresAt, ownerId,
         assignedAgentId, toolName, expectedSessionId, confirmedAt, submission, issue, interruption,
-        renewals: _renewals, ...extra } = entry;
+        renewals: _renewals, executionMode: _mode, ...extra } = entry;
       status = 'running';
       revision++;
       check(!Object.keys(extra).length && itemId === row.itemId && assignedAgentId === parent.assignedAgentId

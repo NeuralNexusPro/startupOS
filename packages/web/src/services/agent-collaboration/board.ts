@@ -1,5 +1,5 @@
 import { boardRunsUrl as runs, dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
-import { batchParent, itemHistory, submitItem } from './board-items';
+import { answerItemQuestion, batchParent, itemHistory, itemQuestion, submitItem } from './board-items';
 import { definitions } from './definitions';
 
 import type { WorkerSessionSelection } from './worker-session';
@@ -148,7 +148,7 @@ async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
 }
 
 export const boardApi = {
-  batchParent, itemHistory, submitItem,
+  batchParent, itemHistory, itemQuestion, answerItemQuestion, submitItem,
   projection(query: Record<string, string> = {}): Promise<BoardProjection> {
     const search = new URLSearchParams(query).toString();
     return read(`/api/collaboration/task-board${search ? `?${search}` : ''}`);

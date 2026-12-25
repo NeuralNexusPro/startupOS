@@ -5,7 +5,7 @@ import { CollaborationMutationConflictError } from './contract-execution-shared'
 import { appendItemChanges, claimOf, itemClaimOperation } from './standalone-item-ledger';
 import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
 import { revokedResumeOperation } from './standalone-item-resumption';
-import { checkResumeInputs, type StandaloneItemHost } from './standalone-item-tool';
+import { checkResumeInputs, type StandaloneItemAccess } from './standalone-item-tool';
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
 import type {
   StandaloneBatch, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneRunOperation, StandaloneWorkItemState,
@@ -46,7 +46,7 @@ function availableSlots(parent: StandaloneWorkItemState, capacity = Number.MAX_S
  * A withdrawal advances the version, so the scheduler releases its reservation and rechecks siblings. */
 export async function checkQueuedResumptions(
   ledger: StandaloneRunLedger, request: StandaloneItemClaimRequest, batchHost: StandaloneBatchHost,
-  host: StandaloneItemHost, signal: AbortSignal,
+  host: StandaloneItemAccess, signal: AbortSignal,
 ) {
   const parent = ledger.workItems.find(item => item.id === request.workItemId);
   if (!parent?.batch || parent.status !== 'running' || ledger.stopRequestedAt
@@ -101,6 +101,7 @@ export async function checkQueuedResumptions(
 export function reserveStandaloneItems(
   ledger: StandaloneRunLedger, parent: StandaloneWorkItemState, request: StandaloneItemClaimRequest,
   ownerId: string, toolName: string, now: Date, ttlMs: number,
+  executionMode?: StandaloneBatchItemAttempt['executionMode'],
 ) {
   const { expectedRunRevision, expectedWorkItemRevision, hostCapacity = Number.MAX_SAFE_INTEGER } = request;
   if (![expectedRunRevision, expectedWorkItemRevision, hostCapacity].every(n => Number.isSafeInteger(n) && n >= 0)
@@ -120,6 +121,9 @@ export function reserveStandaloneItems(
   if (expectedRunRevision !== ledger.revision || expectedWorkItemRevision !== parent.revision) return { ledger, claims };
 
   const rows = parent.batch.items;
+  // A newly installed reader cannot turn a suspended dedicated-tool run into a session run or vice versa.
+  if (rows.some(row => row.workerAttempts?.some(entry => entry.executionMode !== executionMode
+    || executionMode && entry.toolName !== toolName))) throw new Error('逐项执行来源与原运行不一致');
   const slots = availableSlots(parent, hostCapacity);
   if (!slots) return { ledger, claims };
 
@@ -134,11 +138,11 @@ export function reserveStandaloneItems(
       attemptId: `attempt-${randomUUID()}`, claimOperationId: `claim-${randomUUID()}`, itemRevision: row.revision + 1,
     });
     const expectedSessionId = standaloneItemSessionId(claim);
-    const attempt = standaloneItemAttempt(ledger, claim, expectedSessionId, toolName, row.ordinal);
+    const attempt = standaloneItemAttempt(ledger, claim, expectedSessionId, toolName, row.ordinal, ledger.operations, executionMode);
     const entry: StandaloneBatchItemAttempt = {
       itemId: row.itemId, itemRevision: claim.itemRevision, attemptId: claim.attemptId,
       assignedAgentId: parent.assignedAgentId, claimOperationId: claim.claimOperationId,
-      ownerId, claimedAt, leaseExpiresAt, toolName, expectedSessionId,
+      ownerId, claimedAt, leaseExpiresAt, toolName, expectedSessionId, ...(executionMode ? { executionMode } : {}),
     };
     operations.push(itemClaimOperation(attempt, entry));
     claims.push(claim);
