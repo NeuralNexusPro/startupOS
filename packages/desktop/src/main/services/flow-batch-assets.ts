@@ -1,7 +1,8 @@
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { compileFunction } from 'node:vm';
 import { createHash } from 'node:crypto';
+import { readVerifiedFile, statCanonicalFile } from '@originos/core/lib/storage';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 import { parse } from 'yaml';
 import { z } from 'zod';
@@ -26,29 +27,22 @@ export function validAgentDirectory(id: string) {
 
 function version(stat: BigIntStats) {
   check(stat.isFile() && stat.nlink === 1n);
-  return [stat.dev, stat.ino, stat.ctimeNs, stat.size].join(':');
+  return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(':');
 }
 
 async function stamp(file: string, optional = false) {
-  const stat = await fs.lstat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+  const stat = await statCanonicalFile(file).catch((error: NodeJS.ErrnoException) => {
     if (optional && error.code === 'ENOENT') return undefined;
     throw error;
   });
   if (!stat) return;
-  check(await fs.realpath(file) === file);
   return version(stat);
 }
 
 async function text(file: string, expected: string) {
-  check(constants.O_NOFOLLOW);
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await handle.stat({ bigint: true });
-    check(version(stat) === expected && stat.size <= 1024 * 1024);
-    const content = await handle.readFile('utf8');
-    check(version(await handle.stat({ bigint: true })) === expected);
-    return content;
-  } finally { await handle.close(); }
+  const stat = await statCanonicalFile(file);
+  check(version(stat) === expected);
+  return (await readVerifiedFile(file, stat, 1024 * 1024)).toString('utf8');
 }
 
 async function toolDefinition(dir: string) {

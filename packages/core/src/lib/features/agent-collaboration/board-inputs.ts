@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import { promises as fs, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { isUint8Array } from 'node:util/types';
 import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
+import { readVerifiedFile, statCanonicalFile, verifyWrittenFile } from '../../storage';
 import { boardAttachmentFileName, maxBoardFileBytes, validateBoardFile } from './board-attachment';
 import { boardRequestDigest, requestFile, type BoardLaunchRequest } from './board-request';
 import { getPublishedAgentCollaboration } from './definition';
@@ -62,39 +63,28 @@ function identity(stat: BigIntStats) {
 }
 
 async function current(file: string) {
-  check(await fs.realpath(file) === file);
-  return identity(await fs.lstat(file, { bigint: true }));
+  return identity(await statCanonicalFile(file));
 }
 
 /** Bound each read before allocation. Compare both the opened inode and its name across the read. */
 async function read(file: string, receipt?: BoardAttachment, expected?: string) {
-  const before = await current(file);
-  check(constants.O_NOFOLLOW && (!expected || before === expected));
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await handle.stat({ bigint: true });
-    const size = Number(stat.size);
-    check(identity(stat) === before && size > 0 && (receipt ? size === receipt.size : size <= 16 * 1024));
-    const bytes = Buffer.alloc(size);
-    for (let offset = 0; offset < size;) {
-      const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
-      check(bytesRead);
-      offset += bytesRead;
-    }
-    check(identity(await handle.stat({ bigint: true })) === before && await current(file) === before);
-    if (receipt) check(digest(bytes) === receipt.sha256);
-    return bytes;
-  } finally { await handle.close(); }
+  const stat = await statCanonicalFile(file);
+  const version = identity(stat);
+  check((!expected || version === expected) && stat.size > 0n && (!receipt || stat.size === BigInt(receipt.size)));
+  const bytes = await readVerifiedFile(file, stat, receipt ? maxBoardFileBytes : 16 * 1024);
+  if (receipt) check(digest(bytes) === receipt.sha256);
+  return bytes;
 }
 
 async function write(file: string, bytes: Buffer | string) {
   const handle = await fs.open(file, 'wx', 0o600);
+  let written: BigIntStats;
   try {
     await handle.writeFile(bytes);
-    const version = identity(await handle.stat({ bigint: true }));
-    check(await current(file) === version);
-    return version;
+    written = await handle.stat({ bigint: true });
+    check(written.size === BigInt(Buffer.byteLength(bytes)));
   } finally { await handle.close(); }
+  return identity(await verifyWrittenFile(file, written, digest(bytes)));
 }
 
 async function savePins(file: string, owner: string, files: string[]) {

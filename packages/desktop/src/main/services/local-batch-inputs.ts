@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import { promises as fs, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
   boardAttachmentFileName, getAgentCollaborationRunDirectory, openBoardWorkerInputs, type BoardAttachment,
 } from '@originos/core/lib/features/agent-collaboration';
+import { readVerifiedFileChunks, statCanonicalFile } from '@originos/core/lib/storage';
 import { canProtectCompletions, type DesktopProofStorage } from './collaboration-standalone-recovery';
 import {
   createFlowBatchReader, resolveFlowBatchSource, type FlowBatchDirectoryInfo, type FlowBatchInputOptions,
@@ -204,9 +205,7 @@ function fileVersion(stat: BigIntStats): string {
 }
 
 async function versionAt(file: string): Promise<string> {
-  const stat = await fs.lstat(file, { bigint: true });
-  check(await fs.realpath(file) === file);
-  return fileVersion(stat);
+  return fileVersion(await statCanonicalFile(file));
 }
 
 /** Inspect one opened inode. Keep only the first KiB of inputs, and bound metadata separately. */
@@ -214,39 +213,27 @@ async function inspect(file: string, signal: AbortSignal, metadata = false): Pro
   data: Buffer; verified: Row['verified'];
 }> {
   signal.throwIfAborted();
-  const version = await versionAt(file);
-  check(constants.O_NOFOLLOW);
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await handle.stat({ bigint: true });
-    const size = Number(stat.size);
-    check(fileVersion(stat) === version && size > 0 && size <= (metadata ? maxMetadata : maxFileBytes));
-    const data = Buffer.alloc(metadata ? size : Math.min(size, 1024));
-    const buffer = Buffer.alloc(Math.min(size, 128 * 1024));
-    const sha = createHash('sha256');
-    const text = !metadata && !drawing.test(file) ? new TextDecoder('utf-8', { fatal: true }) : undefined;
-    let tail = '';
-    for (let offset = 0; offset < size;) {
-      signal.throwIfAborted();
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
-      check(bytesRead);
-      if (offset < data.length) { buffer.copy(data, offset, 0, bytesRead); }
-      const chunk = buffer.subarray(0, bytesRead);
-      if (text) {
-        const value = tail + text.decode(chunk, { stream: offset + bytesRead < size });
-        check(!/[\x00-\x08\x0b\x0e-\x1f]/.test(value) && !value.startsWith('#!')
-          && !/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|passwd|api[_-]?key|access[_-]?key|token|secret|authorization|密码|密钥|令牌)["']?\s*[:=]/i.test(value));
-        tail = value.slice(-128);
-      }
-      sha.update(chunk);
-      offset += bytesRead;
+  const stat = await statCanonicalFile(file);
+  const version = fileVersion(stat);
+  const size = Number(stat.size);
+  check(size > 0 && size <= (metadata ? maxMetadata : maxFileBytes));
+  const data = Buffer.alloc(metadata ? size : Math.min(size, 1024));
+  const sha = createHash('sha256');
+  const text = !metadata && !drawing.test(file) ? new TextDecoder('utf-8', { fatal: true }) : undefined;
+  let tail = '';
+  let offset = 0;
+  for await (const chunk of readVerifiedFileChunks(file, stat, signal)) {
+    if (offset < data.length) chunk.copy(data, offset);
+    if (text) {
+      const value = tail + text.decode(chunk, { stream: offset + chunk.length < size });
+      check(!/[\x00-\x08\x0b\x0e-\x1f]/.test(value) && !value.startsWith('#!')
+        && !/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|passwd|api[_-]?key|access[_-]?key|token|secret|authorization|密码|密钥|令牌)["']?\s*[:=]/i.test(value));
+      tail = value.slice(-128);
     }
-    check(fileVersion(await handle.stat({ bigint: true })) === version && await versionAt(file) === version);
-    signal.throwIfAborted();
-    return { data, verified: { bytes: size, digest: sha.digest('hex'), version } };
-  } finally {
-    await handle.close();
+    sha.update(chunk);
+    offset += chunk.length;
   }
+  return { data, verified: { bytes: size, digest: sha.digest('hex'), version } };
 }
 
 async function verifyInput(ctx: Context, fileName: string, signal: AbortSignal): Promise<Row['verified']> {
