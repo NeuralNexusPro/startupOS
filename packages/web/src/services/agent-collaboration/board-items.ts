@@ -55,6 +55,7 @@ const itemStatus = z.enum(['pending', ...attemptStatus.options]);
 const action = z.enum(['retryItem', 'supplementItem']);
 const history = z.object({
   ...item, status: z.literal('available'), ordinal: z.number().int().safe().positive(),
+  executorMismatch: z.literal(true).optional(),
   itemRevision: revision, itemStatus, stopped: z.boolean(), attemptId: operation.optional(), resumeAction: action.optional(),
   attempts: z.array(z.object({
     attemptId: operation, status: z.enum(['not_dispatched', ...attemptStatus.options]), confirmed: z.boolean(),

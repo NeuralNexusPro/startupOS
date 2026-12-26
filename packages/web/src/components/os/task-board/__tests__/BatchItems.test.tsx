@@ -141,6 +141,15 @@ describe('ACB.11 看板批次详情', () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  it('核对后仍无退出凭据时说明原因，不能重发', async () => {
+    const { submit } = mount({ workItemId, itemId: itemId(5), attemptId: 'attempt-5' });
+    submit.mockResolvedValueOnce(json({ ...ref, revision: 22, itemRevision: 3, itemStatus: 'unknown' }));
+    fireEvent.click(await screen.findByRole('button', { name: '核对第 5 项执行状态' }));
+    expect(await screen.findByText(/已核对，仍缺少执行结束或交付记录/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /重试/ })).toBeNull();
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
   it('旧尝试的通知不打开新尝试或其他待处理项', async () => {
     const { submit, read } = mount({ workItemId, itemId: itemId(7), attemptId: 'original' });
     expect(await screen.findByText(/提醒对应的执行状态已变化/)).toBeVisible();
@@ -209,6 +218,26 @@ describe('ACB.11 看板批次详情', () => {
     expect(screen.queryByRole('button', { name: '重试第 7 项' })).toBeNull();
     expect(submit.mock.calls).toEqual([[{ ...ref, action: 'retryItem', workItemId, itemId: itemId(7), attemptId: 'attempt-7',
       operationId: expect.any(String), expectedItemRevision: 3 }]]);
+  });
+
+  it.each(['failed', 'unknown', 'needs_input'] as const)('执行工具不匹配时保留 %s 历史，隐藏无法执行的单项操作', async status => {
+    const item = row(1, status);
+    const { open, read, submit } = mount(undefined, [item]);
+    read.mockResolvedValue(json({ ...history(item), executorMismatch: true }));
+    await open();
+    expect(await screen.findByText(/本批次使用了不同的执行工具/)).toBeVisible();
+    expect(screen.getByRole('button', { name: /查看第 1 项第 1 次执行会话/ })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /重试第|核对第|提交第/ })).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('核对遭拒时提示批次权限，不误报为图纸或补料授权问题', async () => {
+    const { open, submit } = mount(undefined, [row(1, 'unknown')]);
+    submit.mockResolvedValueOnce(json('PRIVATE', 403));
+    await open();
+    fireEvent.click(await screen.findByRole('button', { name: '核对第 1 项执行状态' }));
+    expect(await screen.findByText(/请核对所选批次及运行权限/)).toBeVisible();
+    expect(screen.queryByText(/原图及补充资料|PRIVATE/)).toBeNull();
   });
 
   it('C1 本地路径不发出，拒绝后保留说明；更正授权引用再独立提交', async () => {
@@ -323,16 +352,14 @@ describe('ACB.10 执行节点进度与原行文件', () => {
       expiresAt, revision: 3, state: 'candidate', artifactDisplay: 'default',
     };
     const list = (): Response => Response.json({ status: 'available', files: [file] });
-    deliverables.mockResolvedValueOnce(list()).mockResolvedValueOnce(new Response(new TextEncoder().encode('本项'),
-      { headers: { 'content-type': 'application/octet-stream' } })).mockResolvedValueOnce(list())
+    deliverables.mockResolvedValueOnce(list()).mockResolvedValueOnce(list())
       .mockResolvedValueOnce(Response.json({ status: 'unavailable' }, { status: 403 }));
     await open();
     await screen.findByLabelText('第 3 项补充说明');
     expect(deliverables).not.toHaveBeenCalled();
     fireEvent.click(button(/第 1 项 · 同名图纸/));
-    fireEvent.click(await screen.findByRole('button', { name: /查看文件/ }));
-    await screen.findByText('本项');
-    fireEvent.click(button('返回任务详情'));
+    expect(await screen.findByRole('button', { name: '下载 零件.txt' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /查看文件|查看页面|查看文档/ })).toBeNull();
     const selector = screen.getByLabelText('第 1 项历史尝试');
     fireEvent.change(selector, { target: { value: 'former' } });
     expect(screen.queryByText('零件.txt')).toBeNull();
@@ -341,12 +368,14 @@ describe('ACB.10 执行节点进度与原行文件', () => {
     await screen.findByText(/文件已失效/);
     expect(screen.queryByRole('button', { name: /查看文件/ })).toBeNull();
     const query = { ...ref, workItemId, itemId: itemId(1) };
-    expect(deliverables.mock.calls.flat()).toEqual(['preview', 'download'].flatMap(purpose =>
-      [{ action: 'list', query }, { action: 'file', query: { ...query, ref: file.ref, purpose } }]));
+    expect(deliverables.mock.calls.flat()).toEqual([
+      { action: 'list', query }, { action: 'list', query },
+      { action: 'file', query: { ...query, ref: file.ref, purpose: 'download' } },
+    ]);
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it('C2 原行只有显式配置且匹配的文件可看页面，其余保持普通查看', async () => {
+  it('C2 原行只有显式配置且匹配的文件可看页面，其余只可下载', async () => {
     const { open, deliverables } = mount(undefined, [
       { ...row(1, 'submitted'), artifactRefs: [`file-${'e'.repeat(64)}`, `file-${'d'.repeat(64)}`] },
     ], 'html');
@@ -358,7 +387,8 @@ describe('ACB.10 执行节点进度与原行文件', () => {
     ] }));
     await open();
     expect(await screen.findByRole('button', { name: '查看页面 零件.html' })).toBeVisible();
-    expect(button('查看文件 模型.bin')).toBeVisible();
+    expect(button('下载 模型.bin')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /查看文件/ })).toBeNull();
     expect(deliverables).toHaveBeenCalledOnce();
   });
 

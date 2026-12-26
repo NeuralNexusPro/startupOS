@@ -1,14 +1,16 @@
 import type { AgentEvent } from '@originos/pi-agent-adapter';
 
+import { hasToolFailureStatus } from '../../integrations/pi-agent/core/tool-event-status';
 import { assertSessionMessageOwnership, mapSessionDisplayMessages, mapSessionToolExecutions } from '../../integrations/pi-agent/session-restore';
 import {
-  createPresentationToolReceipt, parseSessionPresentationAction, validateSessionPresentationNavigation,
+  createPresentationToolReceipt, parseWorkerPresentation,
   type SessionPresentationAction,
 } from './presentation';
 
 import type { AgentMessage, AgentSession } from '../../../types/agent';
 
 export interface WorkerHistoryOwner {
+  readonly runId?: string;
   readonly sessionId: string;
   readonly agentId: string;
   readonly agentType: 'assistant' | 'role-agent';
@@ -31,7 +33,6 @@ export interface WorkerHistory {
 const MAX_EVENTS = 200;
 const MAX_TEXT = 4096;
 const toolIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const stepIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function isWorkerSessionId(id: string): boolean {
   return /^acb-[a-f0-9]{32}$/.test(id);
@@ -75,48 +76,12 @@ function messageEvent(raw: unknown, sequence: number, timestamp: number): Worker
   return undefined;
 }
 
-// An action persisted by createPresentationToolReceipt always has a concrete
-// session. Never fill in a missing source on replay or accept a free-form URL.
 function verifiedPresentation(
   owner: WorkerHistoryOwner, toolCallId: string, toolName: string, action: unknown,
 ): SessionPresentationAction | undefined {
-  if (!action || typeof action !== 'object' || !('source' in action) || !action.source
-    || typeof action.source !== 'object' || !('sessionId' in action.source)
-    || action.source.sessionId !== owner.sessionId) return;
-  const parsed = parseSessionPresentationAction({ presentationAction: action }, {
-    sessionId: owner.sessionId, toolCallId, toolName,
-  });
-  if (parsed.status !== 'valid') return;
-  let preview = parsed.action;
-  const { view } = preview;
-  if (view.kind !== 'artifact' || !publicText(view.title) || publicText(view.title) !== view.title
-    || !/^[\w.+-]+\/[\w.+-]+$/.test(view.artifact.mediaType)) return;
-  const route = `/api/sandbox/apps/agents/${encodeURIComponent(owner.agentId)}/viewer`;
-  const currentOrigin = 'https://originos.invalid';
-  if (view.url !== undefined) {
-    if (!view.url.startsWith(`${route}?`) || view.url.includes('#')) return;
-    const searchParams = new URLSearchParams(view.url.slice(route.length));
-    const allowed = new Map([
-      ['project', view.artifact.projectId], ['build', view.artifact.buildId],
-      ['artifact', view.artifact.artifactId], ['session', owner.sessionId],
-    ]);
-    // A companion STEP is private. Only a fully bound GLB can survive its removal.
-    const step = searchParams.get('step');
-    if (step !== null) {
-      if (view.artifact.mediaType !== 'model/gltf-binary' || !stepIdentifier.test(step)
-        || searchParams.getAll('step').length !== 1) return;
-      searchParams.delete('step');
-      if (searchParams.size !== allowed.size) return;
-      preview = { ...preview, view: { ...view, url: `${route}?${searchParams}` } };
-    }
-    for (const [key, value] of searchParams) {
-      if (allowed.get(key) !== value || searchParams.getAll(key).length !== 1) return;
-    }
-  }
-  const navigation = validateSessionPresentationNavigation(preview, {
-    currentOrigin, sameOriginRoutes: [route], workspaceEntries: [], loopbackServices: [],
-  });
-  return navigation.ok ? navigation.action : undefined;
+  const preview = parseWorkerPresentation(action, { ...owner, toolCallId, toolName });
+  if (!preview || !preview.view.title || publicText(preview.view.title) !== preview.view.title) return;
+  return preview;
 }
 
 function toolEvent(
@@ -142,9 +107,13 @@ function runtimeEvent(owner: WorkerHistoryOwner, event: AgentEvent, sequence: nu
       event.type === 'tool_execution_start' ? 'started' : 'working');
   }
   if (event.type === 'tool_execution_end') {
+    // A tool may return a structured failure even when the SDK completed the call normally.
+    const { result, toolCallId, toolName } = event;
+    if (event.isError || (result && typeof result === 'object' && hasToolFailureStatus(result))) {
+      return toolEvent(owner, sequence, timestamp, toolCallId, toolName, 'failed');
+    }
     const receipt = createPresentationToolReceipt({ ...event, sessionId: owner.sessionId });
-    return toolEvent(owner, sequence, timestamp, event.toolCallId, event.toolName,
-      event.isError ? 'failed' : 'completed', receiptAction(receipt?.toolResult));
+    return toolEvent(owner, sequence, timestamp, toolCallId, toolName, 'completed', receiptAction(receipt?.toolResult));
   }
   return undefined;
 }

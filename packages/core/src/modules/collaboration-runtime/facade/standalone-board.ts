@@ -7,7 +7,8 @@ import { NotificationManager, NotificationType } from '../../../lib/integrations
 import { getDataRoot } from '../../../lib/paths';
 import type { CollaborationExecutionStore } from './contract-execution';
 import { FileCollaborationMutationLock } from './contract-execution-lock';
-import { batchDependencies, firstClaimId, readyCollection } from './standalone-batch-handoff';
+import { firstClaimId, handoffHash, readyCollection } from './standalone-batch-handoff';
+import { canRetryBatchTask } from './standalone-batch-ledger';
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { claimOf } from './standalone-item-ledger';
 import type { StandaloneItemClaim } from './standalone-item-receipt';
@@ -87,40 +88,40 @@ export async function advanceStandaloneBoardRun(
 }
 
 /** External commands identify the attempt but never supply dispatch credentials, observations or files. */
-const summaryRetry = cancellationRequest.extend({
+const taskRetry = cancellationRequest.extend({
   workItemId: locatorSchema.shape.workItemId, expectedWorkItemRevision: reconciliationRequest.shape.expectedItemRevision,
 });
-export type StandaloneSummaryRetryRequest = Readonly<Required<ReturnType<typeof summaryRetry.parse>>>;
+export type StandaloneTaskRetryRequest = Readonly<Required<ReturnType<typeof taskRetry.parse>>>;
 
-/** A versioned, explicit retry of one failed downstream only. Never wake or enqueue its parents. */
-export async function retryStandaloneBatchSummary(
-  store: CollaborationExecutionStore, input: StandaloneSummaryRetryRequest,
+/** One explicit retry of a failed delivery, regardless of its position in the frozen plan. */
+export async function retryStandaloneTask(
+  store: CollaborationExecutionStore, input: StandaloneTaskRetryRequest,
   root = getDataRoot(), ports?: StandaloneRunExecutionPorts,
 ): Promise<StandaloneRunLedger> {
-  const request = summaryRetry.parse(input) as StandaloneSummaryRetryRequest;
+  const request = taskRetry.parse(input) as StandaloneTaskRetryRequest;
   const { operationId, workItemId, expectedRunRevision, expectedWorkItemRevision } = request;
   const inspect = () => inspectBoardBatch(store, request);
   const before = await inspect();
   const item = before.workItems.find(entry => entry.id === workItemId);
-  if (!item || item.execution?.mode === 'forEach' || !batchDependencies(before, item).length) {
-    throw new Error('仅可重试整批下游交付');
+  if (!item || item.execution?.mode === 'forEach') {
+    throw new CollaborationMutationConflictError('任务不存在或需要按项重试');
   }
   const replayed = (ledger: StandaloneRunLedger) => {
     const index = ledger.operations.findIndex(op => op.operationId === operationId);
     if (index < 0) return false;
     const op = ledger.operations[index]!;
     if (index !== expectedRunRevision || !expectedWorkItemRevision || op.kind !== 'claim'
-      || !op.handoffHash || op.workItemId !== workItemId
+      || op.workItemId !== workItemId || op.handoffHash !== handoffHash(ledger, item)
       || ledger.operations.slice(0, index).filter(entry => entry.workItemId === workItemId).length !== expectedWorkItemRevision) {
-      throw new CollaborationMutationConflictError('汇总重试操作与已有记录冲突');
+      throw new CollaborationMutationConflictError('任务重试操作与已有记录冲突');
     }
     return true;
   };
   if (replayed(before)) return before;
-  if (before.stopRequestedAt || item.status !== 'revision' || before.revision !== expectedRunRevision
-    || item.revision !== expectedWorkItemRevision) throw new CollaborationMutationConflictError('汇总状态或版本已变更');
+  if (!canRetryBatchTask(before, item) || before.revision !== expectedRunRevision
+    || item.revision !== expectedWorkItemRevision) throw new CollaborationMutationConflictError('任务状态或版本已变更');
   try {
-    return await executeStandaloneWorkItem(store, { ...request, retrySummary: true }, root, ports);
+    return await executeStandaloneWorkItem(store, { ...request, retryTask: true }, root, ports);
   } catch (error) {
     const latest = await inspect();
     if (replayed(latest)) return latest;
@@ -206,6 +207,7 @@ export type StandaloneItemHistoryResult =
       readonly itemStatus: StandaloneBatchItem['status'];
       readonly stopped: boolean;
       readonly attemptId?: string;
+      readonly executorMismatch?: true;
       readonly resumeAction?: StandaloneItemResumeRequest['action'];
       readonly attempts: readonly StandaloneItemHistoryEntry[];
     });
@@ -271,6 +273,7 @@ export async function notifyStandaloneItemIssues(
  * Resolve a confirmed entry with readStandaloneWorkerSession and verify its evidence via readStandaloneItemResult. */
 export async function readStandaloneItemHistory(
   access: StandaloneWorkerSessionAccess | undefined, input: StandaloneItemHistoryQuery, root = getDataRoot(),
+  matchesExecutor?: (ledger: StandaloneRunLedger) => boolean,
 ): Promise<StandaloneItemHistoryResult> {
   const unavailable = { status: 'unavailable' } as const;
   try {
@@ -300,6 +303,7 @@ export async function readStandaloneItemHistory(
     return {
       ...query, status: 'available', ordinal: row.ordinal, itemRevision: row.revision, itemStatus: row.status,
       stopped: !!ledger.stopRequestedAt, ...(latest ? { attemptId: latest.attemptId } : {}),
+      ...(matchesExecutor && !matchesExecutor(ledger) ? { executorMismatch: true as const } : {}),
       ...(resumeAction ? { resumeAction } : {}), attempts,
     };
   } catch { return unavailable; }

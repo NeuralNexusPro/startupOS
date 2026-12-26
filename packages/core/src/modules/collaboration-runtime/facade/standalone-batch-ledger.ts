@@ -28,6 +28,12 @@ export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: strin
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
 }
 
+/** A retry targets a failed delivery. Per-item parents have separate, attempt-scoped commands. */
+export function canRetryBatchTask(ledger: StandaloneRunLedger, item: StandaloneWorkItemState): boolean {
+  return !ledger.stopRequestedAt && item.execution?.mode !== 'forEach' && item.status === 'revision'
+    && item.dependsOn.every(id => ledger.workItems.some(parent => parent.id === id && parent.status === 'completed'));
+}
+
 /** Dispatcher and forEach paths belong to internal manifests, even before the batch exists. */
 export function hasStandaloneFileDelivery(ledger: StandaloneRunLedger, item: StandaloneWorkItemState): boolean {
   return !!item.artifactPath && item.execution?.mode !== 'forEach' && !isBatchDispatcher(ledger, item.id);

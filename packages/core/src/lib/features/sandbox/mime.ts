@@ -29,6 +29,7 @@ const MIME_MAP: Record<string, string> = {
   '.otf': 'font/otf',
 
   // Media
+  '.glb': 'model/gltf-binary',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',

@@ -28,7 +28,6 @@ const toolProgress = { started: '已开始', working: '执行中', completed: '�
 const toolStatus = { started: 'running', working: 'running', completed: 'completed', failed: 'error' } as const;
 const clock = (timestamp: number): string => new Date(timestamp).toLocaleTimeString('zh-CN');
 const SPLIT_WIDTH = 720;
-const NO_MODEL = '暂无可验证的模型回执，无法打开本次模型。';
 
 function progressAnnouncement(event?: WorkerSessionEvent): string {
   if (!event) { return ''; }
@@ -53,8 +52,7 @@ function transcriptEntries(events: readonly WorkerSessionEvent[], running: boole
     if (group !== previous) { entries.push(group); }
     group.tools.push({
       id, name: event.toolName, status: toolStatus[event.state], timestamp: event.timestamp,
-      history: { label: event.state === 'completed' && event.toolName === 'build_model_item'
-        ? '调用结束' : toolProgress[event.state], active: running && latest.get(event.toolCallId) === event.sequence },
+      history: { label: toolProgress[event.state], active: running && latest.get(event.toolCallId) === event.sequence },
     });
   }
   return entries;
@@ -115,7 +113,7 @@ const ExecutionRecord = (props: RecordProps): JSX.Element => {
   const { state } = props;
   const host = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
-  const [showWorkbench, setShowWorkbench] = useState(false);
+  const [showWorkbench, setShowWorkbench] = useState(true);
   useEffect(() => {
     const node = host.current;
     if (!node) { return; }
@@ -133,12 +131,11 @@ const ExecutionRecord = (props: RecordProps): JSX.Element => {
   }, []);
 
   const { executionSession, events, preview } = state;
-  const showModel = !compact || showWorkbench;
-  const showMissingModel = compact || (!props.item && events.some(event => event.type === 'tool' && event.state === 'completed'));
+  const showPreview = !!preview && (!compact || showWorkbench);
   return (
     <div ref={host} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <span role="status" className="sr-only">{progressAnnouncement(events.at(-1))}</span>
-      {compact && (
+      {compact && preview && (
         <div role="group" aria-label="切换查看内容" className="flex gap-1 border-b border-border bg-card px-3 py-1 text-card-foreground">
           <Button type="button" size="sm" variant={showWorkbench ? 'ghost' : 'secondary'} aria-pressed={!showWorkbench}
             onClick={() => setShowWorkbench(false)}>会话</Button>
@@ -147,12 +144,10 @@ const ExecutionRecord = (props: RecordProps): JSX.Element => {
         </div>
       )}
       <div className={preview ? 'flex min-h-0 flex-1' : 'flex min-h-0 flex-1 flex-col justify-center'}>
-        {(!compact || !showWorkbench) && <Transcript {...props} />}
-        {showModel && preview && executionSession && (
-          <WorkbenchSidebar sessionId={executionSession.sessionId} agentId={executionSession.agentId} readOnlyPreview={preview} />
-        )}
-        {showModel && !preview && showMissingModel && (
-          <p className="w-full self-center px-4 py-2 text-center text-sm text-muted-foreground">{NO_MODEL}</p>
+        {(!compact || !showPreview) && <Transcript {...props} />}
+        {showPreview && executionSession && (
+          <WorkbenchSidebar sessionId={executionSession.sessionId} agentId={executionSession.agentId} runId={state.scope.runId} readOnlyPreview={preview}
+            submittedItem={props.item?.status === 'submitted' ? state.scope : undefined} />
         )}
       </div>
     </div>

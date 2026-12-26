@@ -5,8 +5,10 @@ import { getModel, streamSimple, type AssistantMessageEventStream } from '@origi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
+import { NotificationManager } from '../../../../lib/integrations/pi-agent/notification-system';
 import { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from '../standalone-board-host';
 import type { StandaloneItemCompletionProof } from '../standalone-execution-supervision';
+import { readStandaloneDeliverableFile, readStandaloneDeliverables } from '../standalone-deliverables';
 import type { StandaloneItemSessionReader, StandaloneItemSessionHost } from '../index';
 import type { StandaloneRunLedger } from '../standalone-work-item-plan';
 import { toolName } from './standalone-batch-fixture';
@@ -24,7 +26,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setup(count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' = 'normal') {
+async function setup(count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' | 'length' | 'toolStop' = 'normal') {
   const f = await fixture(count, count, false, 'parent');
   const { root } = f;
   // Remove the dispatcher fixture's session spies. Use the real Agent manager, launcher and Pi tool loop.
@@ -41,6 +43,10 @@ async function setup(count = 1, question = false, variant: 'normal' | 'preview' 
         const input = await fs.readFile(path.join(agentBaseDir, '01.dwg'));
         const digest = crypto.createHash('sha256').update(input).digest('hex');
         if (name === 'preview_note') return {content:[], details:{presentationAction:{view:'preview'}}};
+        if (name === 'inspect_note' && callId === 'pause-0') return {
+          terminate: true, content: [{type:'text',text:'PRIVATE'}],
+          details: {execution_control: {requires_new_request:true, userSuggestion:'PRIVATE'}}
+        };
         if (name === 'save_note') await fs.writeFile(path.join(dataRoot, 'result'), input);
         return { content:[{type:'text',text:'Done'}], details:{ digest, buildId:'edition-2', callId } };
       }
@@ -49,15 +55,16 @@ async function setup(count = 1, question = false, variant: 'normal' | 'preview' 
   vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
   const send = vi.mocked(streamSimple).mockImplementation((model, context) => {
     const calls = context.messages.filter(m => m.role === 'toolResult');
+    const cut = variant === 'length' && calls.length === 1 && !JSON.stringify(context.messages).includes('分段完成');
     const ask = question && calls.length === 1;
     const done = variant === 'text' || calls.length >= (question ? 3 : variant === 'preview' ? 1 : 2);
     if (!calls.length) prompts.push(JSON.stringify(context.messages));
-    const call = { type: 'toolCall', id: 'call-' + (variant === 'duplicate' ? 0 : calls.length),
+    const call = { type: 'toolCall', id: (variant === 'toolStop' ? 'pause-' : 'call-') + (variant === 'duplicate' ? 0 : calls.length),
       name: variant === 'preview' ? 'preview_note' : !calls.length ? 'inspect_note' : ask ? 'ask_user_question' : 'save_note',
       arguments: ask ? { question: '继续吗？', options: [{ label: '好', description: '继续' }], multiSelect: false } : {} };
     const message = {
       api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), role: 'assistant',
-      stopReason: done ? 'stop' : 'toolUse', content: done ? [{ type: 'text', text: '已完成。' }] : [call],
+      stopReason: cut ? 'length' : done ? 'stop' : 'toolUse', content: cut ? [] : done ? [{ type: 'text', text: '已完成。' }] : [call],
       usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     };
@@ -67,6 +74,7 @@ async function setup(count = 1, question = false, variant: 'normal' | 'preview' 
     } as unknown as AssistantMessageEventStream;
   });
   const reader: StandaloneItemSessionReader = async ({ attempt, input, calls, dataRoot, agentBaseDir }) => {
+    if ((variant === 'length' || variant === 'toolStop') && calls.length === 1) return null;
     const first = calls[0]!;
     const last = calls.at(-1)!;
     expect(first.toolName).toBe('inspect_note');
@@ -125,6 +133,63 @@ async function setup(count = 1, question = false, variant: 'normal' | 'preview' 
 }
 
 describe('ACB.8 原生会话逐项交付', () => {
+  it('历史预览只读取当前尝试的原提交版本，其他尝试或构建不能复用引用', async () => {
+    const f = await setup();
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    const { attemptId, ...row } = f.locator(await f.current());
+    const query = { ...row, workerBuild: { attemptId, buildId: 'edition-2' } };
+    const access = { ...f.access, standaloneItemAccess: f.item, approverName: '审核员', authorize: async () => true };
+    expect((await readStandaloneDeliverables({ ...access, approverName: undefined }, query)).status).toBe('unavailable');
+    const list = await readStandaloneDeliverables(access, query);
+    if (list.status !== 'available') throw new Error('未找到原提交');
+    const request = { ...query, ref: list.files[0]!.ref, purpose: 'preview' as const };
+    const result = await readStandaloneDeliverableFile(access, request);
+    expect(result.status === 'available' && Buffer.from(result.bytes)).toEqual(f.inputs[0]);
+    for (const stale of [{ attemptId: 'stale' }, { buildId: 'edition-1' }]) {
+      const workerBuild = { ...query.workerBuild, ...stale };
+      expect((await readStandaloneDeliverables(access, { ...query, workerBuild })).status).toBe('unavailable');
+      expect((await readStandaloneDeliverableFile(access, { ...request, workerBuild })).status).toBe('unavailable');
+    }
+  });
+
+  it.each([
+    ['length', 3, '长度上限'],
+    ['toolStop', 1, '工具已暂停'],
+  ] as const)('%s 中断时提醒并保留原尝试，人工补充后只执行未完成步骤', async (variant, calls, reason) => {
+    const f = await setup(1, false, variant);
+    const host = f.create();
+    await host.advance(f.target);
+    await vi.waitFor(() => expect(f.send).toHaveBeenCalledTimes(calls));
+    const target = f.locator(await f.current());
+    const query = () => host.readItemQuestion(f.access, target);
+    await vi.waitFor(async () => expect(await query()).toMatchObject({
+      status: 'available', question: expect.stringContaining(reason), options: [{ label: '继续执行' }],
+    }));
+    const question = await query();
+    if (question.status !== 'available') throw new Error('缺少中断问题');
+    const notices = await new NotificationManager(f.root).listNotifications({ sessionId: target.runId });
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ payload: { kind: 'batch-item-issue', activationTarget: {
+      entryId: target.definitionId, runId: target.runId,
+      batchItem: { itemId: target.itemId, attemptId: target.attemptId, workItemId: target.workItemId },
+    } } });
+    expect(JSON.stringify([notices, question])).not.toMatch(/PRIVATE|acb-[a-f0-9]{32}|01\.dwg/);
+    expect(f.capacity.available).toBe(0);
+    expect(f.journal.size).toBe(0);
+    const answer = { ...target, questionId: question.questionId, answer: '分段完成' };
+    expect((await host.answerItemQuestion(f.access, answer)).status).toBe('accepted');
+    expect((await host.answerItemQuestion(f.access, answer)).status).toBe('unavailable');
+    await host.drain();
+    const row = rows(await f.current())[0]!;
+    expect(row.status).toBe('submitted');
+    expect(row.workerAttempts).toHaveLength(1);
+    expect(f.read.mock.calls[0]![0].dataRoot).toBe(f.read.mock.calls[1]![0].dataRoot);
+    expect(f.read.mock.calls[1]![0].calls.map(c => c.toolName)).toEqual(['inspect_note', 'save_note']);
+    expect(f.capacity.available).toBe(1);
+  });
+
   it('C7/C8 真实工具可多次调用，同名附件按项隔离，整组回读且历史无重复', async () => {
     const f = await setup(2);
     const host = f.create();

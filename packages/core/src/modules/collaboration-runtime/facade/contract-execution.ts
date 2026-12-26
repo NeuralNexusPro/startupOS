@@ -111,7 +111,7 @@ import {
   checkBatchFiles, checkCollectionFiles, checkItemEvidenceFile, writeStandaloneEvidence, type CheckedBatchDelivery,
 } from './standalone-batch-files';
 import {
-  acceptBatchSubmission, isBatchDispatcher,
+  acceptBatchSubmission, canRetryBatchTask, isBatchDispatcher,
   materializeAcceptedBatch, verifyStandaloneBatches,
 } from './standalone-batch-ledger';
 import { batchWorkerReceipt, type StandaloneBatchHost, type StandaloneBatchReceipt } from './standalone-batch-manifest';
@@ -824,8 +824,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         checks.push(checked.recheck);
         files.set(parent.id, await checkCollectionFiles(this.dataRoot, parent, checked.collection));
       }
-      // A mixed join still depends on every ordinary approval and artifact, even though no model
-      // text from those siblings is copied into the summary prompt.
+      // Mixed inputs retain each ordinary dependency, including its approval, evidence and artifact.
       if (item && !item.batch && parents.length) {
         const root = path.join(getAgentCollaborationRunDirectory(definitionId, runId, this.dataRoot), 'artifacts');
         for (const dependency of before.workItems) {
@@ -864,7 +863,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     expectedWorkItemRevision: number;
     leaseMs?: number;
     requireNewClaim?: boolean;
-    retrySummary?: boolean;
+    retryTask?: boolean;
   }): Promise<StandaloneRunLedger> {
     this.standaloneShutdown?.throwIfAborted();
     identifier(input.operationId, 'operationId');
@@ -898,12 +897,11 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         throw new Error('交付工作项当前不可认领');
       }
       const evidence = handoffHash(current, item);
-      if (evidence) {
-        if (input.retrySummary ? item.status !== 'revision'
-          : item.status !== 'pending' || input.operationId !== firstClaimId(current, item)) {
-          throw new Error('正式汇总仅允许首次自动认领或显式重试失败的交付');
-        }
-      } else if (input.retrySummary) throw new Error('仅可重试整批下游交付');
+      if (input.retryTask) {
+        if (!canRetryBatchTask(current, item)) throw new CollaborationMutationConflictError('任务当前不可重试');
+      } else if (evidence && (item.status !== 'pending' || input.operationId !== firstClaimId(current, item))) {
+        throw new Error('集合下游仅允许首次自动认领或显式重试失败的交付');
+      }
       const attempt = reserveWorkerAttempt(current.runId, item, input.operationId);
       const next: StandaloneRunLedger = {
         ...current, status: 'running', revision: current.revision + 1,

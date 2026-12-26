@@ -47,9 +47,9 @@ const parameters = Type.Object({
 export const collectionToolName = 'read_batch_collection';
 
 /** Pi receives a bounded page of authorized references, never file bodies or private tool receipts. */
-export function collectionTool(inputs: readonly StandaloneBatchUpstream[]): AgentTool<typeof parameters> {
+export function collectionTool(inputs: readonly StandaloneBatchUpstream[], name = collectionToolName): AgentTool<typeof parameters> {
   return {
-    name: collectionToolName, label: '查看已验收的批次引用',
+    name, label: '查看已验收的批次引用',
     description: '按上游工作项读取本次已验收的集合清单。offset 从 0 起，按 nextOffset 继续。',
     parameters,
     async execute(_id, { workItemId, offset }, signal) {

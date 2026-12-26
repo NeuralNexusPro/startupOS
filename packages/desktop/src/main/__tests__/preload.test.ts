@@ -105,7 +105,7 @@ describe('preload', () => {
     { action: 'answerItemQuestion', definitionId: 'drawings', runId: 'run', workItemId: 'run:parent',
       itemId: 'item-' + 'a'.repeat(64), attemptId: 'attempt', questionId: 'question', answer: '好' },
     { action: 'advance', definitionId: 'drawings', runId: 'run' },
-    { action: 'retrySummary', definitionId: 'drawings', runId: 'run', workItemId: 'run:reporter',
+    { action: 'retryTask', definitionId: 'drawings', runId: 'run', workItemId: 'run:reporter',
       operationId: 'retry-1', expectedRunRevision: 68, expectedWorkItemRevision: 3 },
   ])('keeps $action on the dedicated batch bridge and treats a lost receipt as uncertain', async command => {
     const api = await loadPreloadApi();

@@ -98,7 +98,7 @@ const FileActions = ({ selection, file, refresh }: FileProps): React.ReactElemen
     }
   }
 
-  const action = { html: '查看页面', markdown: '查看文档', default: selection.query.itemId ? '查看文件' : undefined }[file.artifactDisplay];
+  const action = { default: undefined, html: '查看页面', markdown: '查看文档' }[file.artifactDisplay];
   const suffix = selection.query.itemId ? ` ${file.displayName}` : '';
   return <div className="space-y-2 border-t pt-2">
     <p className="break-all font-medium">{file.displayName}</p>

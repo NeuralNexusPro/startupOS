@@ -84,7 +84,7 @@ async function selectedHistory(
     : attempt?.confirmedAt && attempt.assignedAgentId === item.assignedAgentId && attempt.expectedSessionId;
   if (!sessionId || sessionId === ledger.runId) return null;
   return readWorkerHistory({
-    sessionId, agentId: item.assignedAgentId, agentType: item.agentType, userId,
+    sessionId, runId: ledger.runId, agentId: item.assignedAgentId, agentType: item.agentType, userId,
   }, legacy);
 }
 

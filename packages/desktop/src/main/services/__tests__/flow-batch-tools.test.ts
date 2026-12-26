@@ -22,7 +22,6 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 const itemTool = 'flow_item_v1';
 const sessionId = 'acb-' + 'a'.repeat(32);
 const dispatch = 'submit_drawing_manifest';
-const summary = 'summarize_model_collection';
 const native = 'engine3d_execute_staged_quality_chain';
 const signal = new AbortController().signal;
 
@@ -164,55 +163,29 @@ it('C11 delegates both ordinary and collection workers directly, even with an un
   const { worker, request, tools } = await fixture();
   await worker.execute(request);
   expect(execute).toHaveBeenCalledWith(request);
-  await writeFile(tools, declaration(summary));
+  await writeFile(tools, declaration('convert_invoice'));
   const ordinary = { ...request, batchUserId: undefined, upstreamArtifacts: [] };
   await worker.execute(ordinary);
   expect(execute).toHaveBeenLastCalledWith(ordinary);
 });
 
-it('C12 binds the summary adapter to the authorized collection, then rechecks declaration and service lifetime', async () => {
-  const { worker, request, tools, board, collection, revoke } = await fixture();
-  await writeFile(tools, declaration(summary));
-  await writeFile(board, `const { createHash } = require('node:crypto');
-  exports.createBoardTool = async () => ({
-    name: '${summary}', async execute(_, { mode, collections }, signal) {
-      signal.throwIfAborted();
-      if (mode !== 'collection-report-v1') throw Error();
-      await collections[0].recheck();
-      return { content: [], details: {report: createHash('sha256').update(collections[0].manifest.roundId).digest('hex')} };
-    }
-  })`);
-  const params = { mode: 'collection-report-v1', collections: [collection] };
-  execute.mockImplementationOnce(async ({ summaryTool }) => {
-    const tool = summaryTool!;
-    expect(tool.name).toBe(summary);
-    await expect(tool.execute('call', { ...params, collections: [{ ...collection }] }, signal)).rejects.toThrow();
-    expect(await tool.execute('call', params, signal)).toMatchObject({ details: { report: digest('round') } });
-    await expect(tool.execute('call', params, signal)).rejects.toThrow();
-    return { sessionId, evidenceText: 'done' };
-  });
+it('uses ordinary execution for every collection consumer even when the Agent has a board adapter', async () => {
+  const { worker, request, tools, revoke } = await fixture();
+  await writeFile(tools, declaration('convert_invoice'));
   await worker.execute(request);
-  execute.mockImplementationOnce(async ({ summaryTool }) => {
-    await writeFile(tools, declaration('other'));
-    await expect(summaryTool!.execute('call', params, signal)).rejects.toThrow();
-    return { sessionId, evidenceText: 'done' };
-  });
-  await worker.execute(request);
-  await writeFile(tools, declaration(summary));
-  await worker.execute(request);
-  await expect(execute.mock.calls[2]![0].summaryTool!.execute('call', params, signal)).rejects.toThrow();
+  expect(execute).toHaveBeenCalledWith(request);
   revoke();
   await expect(worker.execute(request)).rejects.toThrow();
+  expect(execute).toHaveBeenCalledOnce();
 });
 
-it.each(['owner', 'directory', 'run', 'user', 'parent', 'tool', 'item'])('C12 refuses mismatched %s before worker launch', async fault => {
-  const { worker, request, batch, collection } = await fixture();
+it.each(['owner', 'directory', 'run', 'user', 'parent', 'item'])('C12 refuses mismatched %s before worker launch', async fault => {
+  const { worker, request, collection } = await fixture();
   if (fault === 'owner') Object.assign(request.identity, { entryId: 'elsewhere' });
   if (fault === 'directory') Object.assign(request.identity, { agentBaseDir: '/tmp' });
   if (fault === 'run') collection.manifest.runId = 'different';
   if (fault === 'parent') collection.manifest.workItemId = 'run:other';
   if (fault === 'user') Object.assign(request, { batchUserId: 'other' });
-  if (fault === 'tool') Object.assign(request, { summaryTool: batch.executionTool });
   if (fault === 'item') Object.assign(request.item, { execution: { mode: 'forEach', maxConcurrency: 1 } });
   await expect(worker.execute(request)).rejects.toThrow();
   expect(execute).not.toHaveBeenCalled();

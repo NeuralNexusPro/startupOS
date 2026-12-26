@@ -22,7 +22,7 @@ interface Props {
 
 const rejection = {
   400: '请检查单项操作和补充资料，请勿填写文件路径。',
-  403: '无权操作该项，请核对原图及补充资料的授权。',
+  403: '当前执行环境无权操作这个批次，请核对所选批次及运行权限。',
   409: '任务状态已变化，请核对最新记录。',
   503: '批量协作宿主暂不可用，请稍后刷新。',
 };
@@ -31,16 +31,21 @@ interface Feedback {
   error?: string;
   message?: string;
   queuedRevision?: number;
+  reconciled?: string;
   check: number;
 }
 
 function commandFeedback(
-  reply: Awaited<ReturnType<typeof boardApi.submitItem>>, action: ItemCommand['action'],
+  reply: Awaited<ReturnType<typeof boardApi.submitItem>>, command: ItemCommand,
 ): Omit<Feedback, 'check'> {
   switch (reply.status) {
     case 'queued': return { message: '已加入队列', queuedRevision: reply.itemRevision };
-    case 'accepted': return { message: action === 'cancel' ? '已提交整批取消请求' : '已提交核对请求' };
-    case 'rejected': return { error: rejection[reply.code] };
+    case 'accepted': return command.action === 'reconcile' ? { reconciled: command.attemptId } : { message: '已提交整批取消请求' };
+    case 'rejected':
+      if (reply.code === 403 && command.action === 'supplementItem') {
+        return { error: '无权操作该项，请核对批次权限及补充资料的授权。' };
+      }
+      return { error: rejection[reply.code] };
     case 'uncertain': return { error: '操作结果未确认，请先刷新核对。系统不会自动重发。' };
   }
 }
@@ -63,7 +68,7 @@ function useBatchCommands(onRefresh: () => void, version: number): {
     const reply = await boardApi.submitItem(command, version);
     sending.current.delete(key);
     if (!mounted.current) { return; }
-    const result = commandFeedback(reply, command.action);
+    const result = commandFeedback(reply, command);
     // Keep the draft for a correctable rejection. Otherwise fence the form until a new read completes.
     const recheck = reply.status !== 'rejected' || reply.code === 409;
     setFeedback(previous => ({ ...previous, [key]: { ...result, check: (previous[key]?.check ?? 0) + Number(recheck) } }));
@@ -176,6 +181,7 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
             {result?.error && <p role="alert" className="text-destructive">{result.error}</p>}
             {result?.message && <p role="status" className="text-green-700">{result.message}</p>}
             <ItemDetail batch={batch} row={row} parent={parent} check={refresh + (result?.check ?? 0) + (cancel?.check ?? 0)}
+              reconciled={result?.reconciled}
               disabled={blocked || !!result?.pending || queued} pendingAnswers={pendingAnswers.current}
               onView={onView} onSubmit={command => { focusAfter.current = row.itemId; void submit(command); }} />
           </div>}
@@ -240,6 +246,7 @@ interface DetailProps {
   disabled: boolean;
   pendingAnswers: Set<string>;
   check: number;
+  reconciled?: string;
   onView: Props['onView'];
   onSubmit: (command: ItemCommand) => void;
 }
@@ -251,7 +258,7 @@ function sameVersion(history: ItemHistory, row: BoardItem): boolean {
 
 function liveAttempt({ batch, row, parent, disabled }: DetailProps, history: ItemHistory, selected?: string): string | undefined {
   if (disabled || !batch.running || !parent || parent.revision > batch.revision || parent.unconfirmedItems !== undefined
-    || history.stopped || row.status !== 'running' || (selected && selected !== row.attemptId)) { return; }
+    || history.executorMismatch || history.stopped || row.status !== 'running' || (selected && selected !== row.attemptId)) { return; }
   const current = history.attempts.at(-1);
   return current?.confirmed && current.attemptId === row.attemptId ? row.attemptId : undefined;
 }
@@ -281,6 +288,8 @@ const ItemDetail = (props: DetailProps): React.ReactElement => {
   const checking = !parent || parent.revision < batch.revision;
   return <>
     {!matches && <p role="status">任务状态已变化，请刷新状态。</p>}
+    {matches && history.itemStatus === 'unknown' && props.reconciled === history.attemptId
+      && <p role="status" className="text-amber-800">已核对，仍缺少执行结束或交付记录。为避免重复执行，本项暂不能重试。</p>}
     {attemptId && <BatchItemQuestion key={JSON.stringify([attemptId, revision])}
       locator={{ definitionId, runId, workItemId, itemId, attemptId }}
       ordinal={ordinal} name={row.displayName} pending={pendingAnswers} checking={checking} />}

@@ -13,7 +13,7 @@ export interface ItemAgentSessionRequest extends WorkerHistoryOwner {
 /** Server-only. The host retains this live handle across questions and closes it after checking delivery and exit. */
 export async function openItemAgentSession(request: ItemAgentSessionRequest) {
   const { sessionId, agentId, agentType, userId } = request;
-  const owner = { sessionId, agentId, agentType, userId };
+  const owner = { sessionId, runId: request.runId, agentId, agentType, userId };
   if (!validWorkerOwner(owner) || !userId.trim() || !['assistant', 'role-agent'].includes(agentType)
     || typeof request.confirmSession !== 'function' || typeof request.assertCurrent !== 'function') {
     throw new Error('Invalid item session owner');

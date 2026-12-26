@@ -1,5 +1,12 @@
 # ACB.6 测试矩阵
 
+## 2026-12-26 统一执行会话展示
+
+- AC2 使用普通工具返回当前运行的页面，核对真实会话保存、历史查询和前端自动打开。另用图片工件验证构建授权、切换、刷新与撤权释放。
+- AC5 覆盖错运行、错会话、错工具、错 Agent、附加参数、重复参数和跳转。无有效回执时保留记录，不推断页面。此前关于平台移除业务查询参数的记录仅描述当时版本。
+- AC5 在结束事件的 `isError` 为假时，分别让工具返回 `isError: true`、`details.error`、`details.success: false` 或非零 `details.exitCode`。确认工具记录为失败，错误正文和随附的页面动作均不写入公开历史。
+- 在 `packages/core` 执行 `pnpm exec vitest run session-presentation-worker-history standalone-worker-session`，在 `packages/web` 执行 `pnpm exec vitest run worker-session-view worker-session.test conversation-workbench.test`。
+
 **状态** C1–C5 在本地联合验收中通过。见[验收标准](requirements.md)和本页末尾的测试环境与限制。
 
 ## 测试数据

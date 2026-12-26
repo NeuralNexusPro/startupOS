@@ -119,7 +119,7 @@ function ordinaryWorker({ root, current }: Options): StandaloneWorkerPort {
       const { item, identity, runId, batchUserId } = request;
       const id = item.assignedAgentId;
       request.shutdown?.throwIfAborted();
-      check(current() && !request.summaryTool && item.execution?.mode !== 'forEach'
+      check(current() && item.execution?.mode !== 'forEach'
         && validAgentDirectory(id) && identity.entryId === id
         && identity.entryType === (item.agentType === 'assistant' ? 'agent' : 'role-agent')
         && identity.agentBaseDir === path.join(root, 'agents', id));
@@ -128,27 +128,9 @@ function ordinaryWorker({ root, current }: Options): StandaloneWorkerPort {
         && (!collections.length || batchUserId === userId) && collections.every(({ manifest }) =>
         manifest.runId === runId && item.dependsOn.includes(manifest.workItemId)));
       const { originOSStandaloneWorker } = await import('@originos/core/modules/collaboration-runtime/facade');
-      const agent = collections.length ? await flowAgent(root, id, 'summary') : undefined;
       request.shutdown?.throwIfAborted();
       check(current());
-      if (!agent?.name) return originOSStandaloneWorker.execute(request);
-      // Defer loading until Core confirms the attempt, session and live upstream collection.
-      let available = true;
-      const summaryTool = hostTool(agent.name, async (call, raw, signal) => {
-        const args = raw as { mode: string; collections: unknown[] };
-        check(available && signal && args.mode === 'collection-report-v1' && Array.isArray(args.collections)
-          && args.collections.length === collections.length && collections.every((value, i) => args.collections[i] === value));
-        available = false;
-        const active = () => { signal.throwIfAborted(); check(current()); };
-        active();
-        const execute = await agent.loadBoard(active);
-        const result = await execute(call, { mode: 'collection-report-v1', collections }, signal);
-        await agent.recheck();
-        active();
-        return result;
-      });
-      try { return await originOSStandaloneWorker.execute({ ...request, summaryTool }); }
-      finally { available = false; }
+      return originOSStandaloneWorker.execute(request);
     },
   };
 }

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -12,9 +12,10 @@ import {
 } from '../standalone-agent-worker';
 import { readStandaloneDeliverables, readStandaloneDeliverableFile } from '../index';
 import { standaloneBatchCollection } from '../standalone-batch-collection';
-import { writeStandaloneSummary } from '../standalone-batch-files';
+import { bindToolsToSession } from '../../../../lib/integrations/pi-agent/tools/bind-session';
+import { setToolContext, removeToolContext } from '../../../../lib/integrations/pi-agent/tools/context';
+import { workerInputsFor } from '../../../../lib/integrations/pi-agent/tools/worker-inputs';
 import { standaloneBatchDecisionPayloadHash } from '../standalone-batch-handoff';
-import type { StandaloneBatchUpstream } from '../standalone-batch-upstream';
 import { StandaloneBoardHost, type StandaloneBoardHostOptions } from '../standalone-board-host';
 import { advanceStandaloneBoardRun } from '../standalone-board';
 import { itemOutputDirectory } from '../standalone-item-files';
@@ -210,83 +211,54 @@ describe('ACB.10-C5 仅机器检查的自动交接', () => {
     } finally { for (const child of children) child.kill(); }
   });
 
-  it.each(['ok', 'html', 'revoked', 'extra', 'empty', 'long', 'text'] as const)(
-    '受信汇总工具通过 Pi 唯一回执与集合复核后发布，结果 %s', async mode => {
-      const f = await setup(1, mode === 'html' ? 'html' : undefined);
-      await f.submitAll();
-      const report = mode === 'html' ? '<!doctype html><html><body>已核对全部</body></html>' : '# 汇总\n已核对全部交付文件。\n';
-      const file = path.join(f.artifacts, f.report.artifactPath!);
-      let pi: Awaited<ReturnType<typeof installAgent>> | undefined;
-      let input: StandaloneBatchUpstream | undefined;
-      const execute = vi.fn(async (_id: string, raw: unknown) => {
-        const params = raw as { mode: string; collections: StandaloneBatchUpstream[] };
-        expect(params).toEqual({ mode: 'collection-report-v1', collections: [input] });
-        const collection = params.collections[0]!;
-        const row = collection.manifest.items[0]!;
+  it.each(['html', 'binary'] as const)('集合下游使用原 Agent 工具交付 %s，按普通文件流程验收', async format => {
+    const f = await setup(1, format === 'html' ? 'html' : undefined);
+    await f.submitAll();
+    const original = await readFile(path.join(f.artifacts, 'output/dispatch.json'));
+    const file = path.join(f.artifacts, f.report.artifactPath!);
+    const bytes = format === 'html' ? Buffer.from('<!doctype html><html><body>交付内容</body></html>') : Buffer.from([0, 1, 255]);
+    let saved: ReturnType<typeof workerInputsFor>;
+    f.execute.mockImplementationOnce(async request => {
+      expect((await f.board())[2]!.standalone?.canRetry).toBe(false);
+      const sessionId = standaloneWorkerSessionId(request);
+      const pi = await installAgent(sessionId, 'normal', { name: 'convert_documents', arguments: {} });
+      const base = request.identity.agentBaseDir;
+      setToolContext(sessionId, { workingDirectory: base });
+      const convert = vi.fn(async () => {
+        saved = workerInputsFor(base);
+        const input = saved!.collections[0]!;
+        const row = request.upstreamArtifacts[0]!.collection!.manifest.items[0]!;
         const artifact = row.artifacts[0]!;
-        expect(sha(await collection.readFile(row.itemId, artifact.ref, collect))).toBe(artifact.digest);
-        if (mode === 'revoked') f.authorize.mockRejectedValue(new Error('已撤权'));
-        const details = mode === 'extra' ? { report, path: file }
-          : { report: mode === 'empty' ? '  ' : mode === 'long' ? 'x'.repeat(100_001) : report };
-        return { content: [{ type: 'text' as const, text: 'PRIVATE_CONTENT' }], details };
+        expect(sha(await input.readFile(row.itemId, artifact.ref, collect))).toBe(artifact.digest);
+        expect(saved!.outputPath).toBe(file);
+        await writeFile(file, bytes, { flag: 'wx' });
+        return { content: [{ type: 'text' as const, text: '已转换' }], details: { count: 1 } };
       });
-      f.execute.mockImplementationOnce(async request => {
-        pi = await installAgent(standaloneWorkerSessionId(request), mode === 'text' ? 'text' : 'normal');
-        input = request.upstreamArtifacts[0]!.collection;
-        return originOSStandaloneWorker.execute({ ...request, summaryTool: { ...pi.tools[0]!, execute } });
-      });
-      const result = await f.advance();
-      expect(pi!.seen.length).toBeGreaterThan(0);
-      for (const tools of pi!.seen) expect(tools).toEqual([toolName]);
-      expect(pi!.execute).not.toHaveBeenCalled();
-      expect(execute).toHaveBeenCalledTimes(mode === 'text' ? 0 : 1);
-      expect(pi!.session.getTools()).toEqual(pi!.tools);
-      expect(JSON.stringify(pi!.pi.state.messages)).not.toMatch(/PRIVATE_CONTENT|file-[a-f0-9]{64}|已核对全部|read_batch_collection/);
-      await expect(input!.recheck()).rejects.toThrow();
-      if (mode === 'html') {
-        expect(result.status).toBe('completed');
-        const access = { ...f.target, userId, authorize: async () => true };
-        const query = { ...f.target, workItemId: f.report.id };
-        expect(await readFile(file, 'utf8')).toBe(report);
-        expect((await f.board()).at(-1)?.output).not.toContain('<html>');
-        const view = await readStandaloneDeliverables(access, query);
-        if (view.status !== 'available') throw new Error('缺少汇总交付');
-        const read = await readStandaloneDeliverableFile(access, { ...query, ref: view.files[0]!.ref, purpose: 'preview' });
-        expect(read.status === 'available' && Buffer.from(read.bytes).toString()).toBe(report);
-        expect(f.execute).toHaveBeenCalledTimes(1);
-      } else if (mode === 'ok') {
-        expect(result.status).toBe('completed');
-        expect(await readFile(file, 'utf8')).toBe(report);
-        expect(await f.store.readStandaloneEvidence(f.target.definitionId, result.runId, f.report.id)).toBe(report);
-      } else {
-        expect(result.workItems[2]!.status).toBe('revision');
-        await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
-      }
+      const tools = bindToolsToSession([
+        { ...pi.tools[0]!, name: 'convert_documents', execute: convert },
+        { ...pi.tools[0]!, name: 'read_batch_collection', execute: convert },
+      ], sessionId);
+      pi.session.setTools(tools);
+      try {
+        const result = await originOSStandaloneWorker.execute(request);
+        expect(convert).toHaveBeenCalledOnce();
+        expect(pi.seen[0]).toEqual(['convert_documents', 'read_batch_collection', 'read_batch_collection_']);
+        expect(pi.session.prompt.mock.calls[0]![0]).toContain('read_batch_collection_');
+        expect(pi.session.getTools()).toEqual(tools);
+        expect(pi.session.prompt.mock.calls[0]![0]).toContain(file);
+        return result;
+      } finally { removeToolContext(sessionId); }
     });
-
-  it('汇总报告拒绝逃逸、保留目录、目录和文件链接、覆盖及发布前撤权', async () => {
-    const dir = await mkdtemp(path.join(root, 'report-'));
-    const artifacts = path.join(dir, 'artifacts');
-    const outside = path.join(dir, 'outside');
-    await mkdir(artifacts);
-    await mkdir(outside);
-    const old = path.join(artifacts, 'existing.md');
-    await writeFile(old, '原报告');
-    await symlink(outside, path.join(artifacts, 'folder'));
-    await symlink(path.join(outside, 'new.md'), path.join(artifacts, 'file'));
-    await link(old, path.join(artifacts, 'hard'));
-    const authorized = async () => {};
-    for (const invalid of [undefined, '', '../x', '/x', 'a/./b', 'a//b', 'C:/x', 'a\\b', 'a/..', '.items/x',
-      '.batch/x', 'evidence/x', 'folder/new.md', 'file', 'hard', 'existing.md']) {
-      await expect(writeStandaloneSummary(artifacts, invalid, '新报告', authorized)).rejects.toThrow('汇总报告');
-    }
-    await expect(writeStandaloneSummary(path.join(artifacts, 'folder'), 'new.md', '新报告', authorized)).rejects.toThrow();
-    const revoke = vi.fn(authorized).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('已撤权'));
-    await expect(writeStandaloneSummary(artifacts, 'new.md', '新报告', revoke)).rejects.toThrow();
-    expect(revoke).toHaveBeenCalledTimes(2);
-    expect(await readdir(outside)).toEqual([]);
-    expect((await readdir(artifacts)).sort()).toEqual(['existing.md', 'file', 'folder', 'hard']);
-    expect(await readFile(old, 'utf8')).toBe('原报告');
+    const result = await f.advance();
+    expect(result.status).toBe('completed');
+    expect(await readFile(path.join(f.artifacts, 'output/dispatch.json'))).toEqual(original);
+    await expect(saved!.collections[0]!.recheck()).rejects.toThrow();
+    const access = { ...f.target, userId, authorize: async () => true };
+    const query = { ...f.target, workItemId: f.report.id };
+    const view = await readStandaloneDeliverables(access, query);
+    if (view.status !== 'available') throw new Error('缺少交付文件');
+    const read = await readStandaloneDeliverableFile(access, { ...query, ref: view.files[0]!.ref, purpose: 'download' });
+    expect(read.status === 'available' && Buffer.from(read.bytes)).toEqual(bytes);
   });
 
   it('默认 Pi Worker 在会话内调用受限集合工具，结束后撤销工具', async () => {
@@ -297,13 +269,12 @@ describe('ACB.10-C5 仅机器检查的自动交接', () => {
       pi = await installAgent(standaloneWorkerSessionId(request), 'normal', {
         name: 'read_batch_collection', arguments: { workItemId: f.workItemId, offset: 0 },
       });
-      const result = await originOSStandaloneWorker.execute(request);
-      await writeFile(path.join(f.artifacts, request.item.artifactPath!), result.evidenceText);
-      return result;
+      return originOSStandaloneWorker.execute(request);
     });
     const ledger = await f.advance();
-    expect(ledger.status).toBe('completed');
-    expect(pi!.seen[0]).toContain('read_batch_collection');
+    expect(ledger.workItems[2]).toMatchObject({ status: 'revision', machineReceipt: { status: 'rework' } });
+    expect(pi!.seen[0]).toEqual([...pi!.tools.map(tool => tool.name), 'read_batch_collection']);
+    expect(pi!.session.prompt.mock.calls[0]![0]).toContain(path.join(f.artifacts, f.report.artifactPath!));
     const messages = JSON.stringify(pi!.pi.state.messages);
     expect(messages).toContain(standaloneBatchCollection(ledger, f.workItemId)!.manifest.items[1]!.artifacts[1]!.ref);
     expect(messages).not.toContain('PRIVATE_CONTENT');
@@ -311,7 +282,7 @@ describe('ACB.10-C5 仅机器检查的自动交接', () => {
   });
 });
 
-describe('ACB.10-C7 仅重试汇总', () => {
+describe('ACB.10-C7 按任务重试失败的交付', () => {
   it('失败后不能靠查询、恢复、直接认领或 advance 重跑，双宿主仅接纳一次指定重试', async () => {
     const f = await setup();
     const before = await f.submitAll();
@@ -320,6 +291,7 @@ describe('ACB.10-C7 仅重试汇总', () => {
     const report = failed.workItems[2]!;
     expect(report.status).toBe('revision');
     expect(report.failureReason).toBe('汇总失败');
+    expect((await f.board())[2]!.standalone?.canRetry).toBe(true);
     expect(rows(failed)).toEqual(rows(before));
     const retry = {
       ...f.target, operationId: 'retry-only-report', workItemId: report.id,
@@ -335,14 +307,14 @@ describe('ACB.10-C7 仅重试汇总', () => {
     await Promise.all([a.drain(), b.drain()]);
     expect(await f.disk()).toBe(disk);
     expect(f.execute).toHaveBeenCalledOnce();
-    await expect(a.retrySummary({ ...retry, workItemId: f.workItemId })).rejects.toThrow();
-    await expect(a.retrySummary({ ...retry, expectedRunRevision: failed.revision - 1 })).rejects.toThrow();
-    await Promise.all([a.retrySummary(retry), b.retrySummary(retry)]);
+    await expect(a.retryTask({ ...retry, workItemId: f.workItemId })).rejects.toThrow();
+    await expect(a.retryTask({ ...retry, expectedRunRevision: failed.revision - 1 })).rejects.toThrow();
+    await Promise.all([a.retryTask(retry), b.retryTask(retry)]);
     const done = await f.inspect();
     expect(done.status).toBe('completed');
-    expect(await a.retrySummary(retry)).toEqual(done);
-    await expect(b.retrySummary({ ...retry, operationId: 'new' })).rejects.toThrow();
-    await expect(b.retrySummary({ ...retry, expectedRunRevision: done.revision })).rejects.toThrow();
+    expect(await a.retryTask(retry)).toEqual(done);
+    await expect(b.retryTask({ ...retry, operationId: 'new' })).rejects.toThrow();
+    await expect(b.retryTask({ ...retry, expectedRunRevision: done.revision })).rejects.toThrow();
     expect(done.workItems.slice(0, 2)).toEqual(failed.workItems.slice(0, 2));
     expect(done.workItems[2]!.workerAttempts).toHaveLength(2);
     expect(f.execute).toHaveBeenCalledTimes(2);
@@ -522,7 +494,7 @@ describe('ACB.10-C5/C6 交接竞争和失效证据', () => {
     await expect(restart.claimStandaloneWorkItem({ ...request, payloadHash: 'other' })).rejects.toThrow();
     const next = f.create();
     await next.recover({ ...f.target, operationId: 'restart' });
-    await expect(next.retrySummary(request)).rejects.toThrow();
+    await expect(next.retryTask(request)).rejects.toThrow();
     expect(await f.advance(restart)).toEqual(ledger);
     expect(f.execute).not.toHaveBeenCalled();
     next.close();
@@ -580,7 +552,7 @@ describe('ACB.10-C5/C6 交接竞争和失效证据', () => {
   });
 });
 
-it('ACB.10-C5 还依赖普通审批时先等待，审批后复核其产物，不将模型回复拼入汇总提示', async () => {
+it('ACB.10-C5 混合依赖在审批后同时保留普通文件、文字证据和集合输入', async () => {
   const f = await setup(1, 'sibling');
   await f.submitAll();
   const waiting = await f.advance();
@@ -600,5 +572,7 @@ it('ACB.10-C5 还依赖普通审批时先等待，审批后复核其产物，不
   expect((await f.advance()).status).toBe('completed');
   const request = f.execute.mock.calls[0]![0];
   expect(request.upstreamArtifacts).toHaveLength(2);
-  expect(buildStandaloneWorkerPrompt(request)).not.toContain('清单核对');
+  expect(buildStandaloneWorkerPrompt(request)).toContain('清单核对');
+  expect(buildStandaloneWorkerPrompt(request)).toContain(output);
+  expect(request.upstreamArtifacts.some(entry => entry.collection)).toBe(true);
 });

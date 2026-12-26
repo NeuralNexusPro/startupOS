@@ -2,7 +2,7 @@ import { AlertCircle, Bot, CheckCircle2, Circle, Clock3, Database, FileText, Fol
 
 import { expiredTask, type BoardRun, type BoardTask } from '@/services/agent-collaboration/board';
 
-import { batchCounts, batchStatus, lane, mainLane, type Card, type Lane, type MainTask } from './boardTasks';
+import { batchCounts, batchStatus, canRetryTask, lane, mainLane, type Card, type Lane, type MainTask } from './boardTasks';
 
 const columns = [
   { id: 'todo', title: '待执行', icon: Circle, color: 'text-muted-foreground' },
@@ -17,7 +17,9 @@ export function taskStatus(task: BoardTask, unconfirmed?: number): string {
     case 'planned': return '等待上游';
     case 'assigned': return '已分配';
     case 'pending': return '等待执行';
-    case 'running': return batchStatus(task, unconfirmed)?.label ?? (expiredTask(task) ? '执行超时' : '执行中');
+    case 'running':
+      if (expiredTask(task) && !canRetryTask(task)) { return '执行状态待确认'; }
+      return batchStatus(task, unconfirmed)?.label ?? (expiredTask(task) ? '执行超时' : '执行中');
     case 'verifying': return '待自动验证';
     case 'reported': return '待 Supervisor 验收';
     case 'waiting_hitl':
@@ -58,7 +60,7 @@ interface Props {
 }
 
 function cardAction(task: BoardTask): string | undefined {
-  if (expiredTask(task)) {return '查看并重试';}
+  if (expiredTask(task)) {return canRetryTask(task) ? '查看并重试' : '查看详情';}
   if (task.status === 'waiting_hitl') {return task.standalone ? '查看证据' : '去确认';}
   if (task.status === 'needs_review' || task.status === 'revision' || task.status === 'failed') {return '查看详情';}
   if (task.standalone?.evidenceHash) {return '查看交付';}

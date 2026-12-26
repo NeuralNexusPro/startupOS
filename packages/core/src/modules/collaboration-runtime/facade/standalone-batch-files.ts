@@ -65,54 +65,6 @@ async function verifyFile(target: string, content: string, create: boolean, excl
   }
 }
 
-/** Stage only after reauthorization. Publish the verified bytes once, never a pre-existing report. */
-export async function writeStandaloneSummary(
-  root: string, relative: string | undefined, report: string, recheck: BatchFileCheck,
-): Promise<void> {
-  await recheck();
-  try {
-    check(path.isAbsolute(root) && path.resolve(root) === root && root !== path.parse(root).root);
-    check(relative && !path.isAbsolute(relative) && !/[\\:\p{Cc}]/u.test(relative)
-      && !/^(?:\.items|\.batch|evidence)(?:\/|$)/i.test(relative)
-      && !relative.split('/').some(part => !part || part.trim() !== part || part.endsWith('.')));
-    const base = path.dirname(root);
-    check(await fs.realpath(base) === base);
-    await directory(base, path.basename(root), true);
-    const target = path.join(root, relative);
-    const parent = path.dirname(target);
-    if (parent !== root) await directory(root, path.relative(root, parent), true);
-    const temporary = path.join(root, `.${randomUUID()}.tmp`);
-    const handle = await fs.open(temporary, 'wx', 0o600);
-    const checkOwned = async (file: string, links: bigint) => {
-      const stat = await handle.stat({ bigint: true });
-      check(stat.isFile() && stat.nlink === links && await fs.realpath(file) === file
-        && sameFile(stat, await fs.lstat(file, { bigint: true })));
-    };
-    try {
-      let published = false;
-      try {
-        await checkOwned(temporary, 1n);
-        await handle.writeFile(report);
-        const verify = await verifyFile(temporary, report, false, true);
-        await recheck();
-        await verify();
-        check(await fs.realpath(parent) === parent && (await fs.lstat(parent)).isDirectory());
-        await fs.link(temporary, target);
-        published = true;
-      } finally {
-        await checkOwned(temporary, published ? 2n : 1n);
-        await fs.unlink(temporary);
-      }
-      await checkOwned(target, 1n);
-      await verifyFile(target, report, false, true);
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    throw new Error('汇总报告未获授权、交付路径无效或已被占用');
-  }
-}
-
 /** Share the same write-once and path checks with single-file deliveries. */
 export async function writeStandaloneEvidence(
   dataRoot: string, definitionId: string, runId: string, evidenceRef: string, text: string,

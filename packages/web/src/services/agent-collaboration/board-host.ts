@@ -16,7 +16,7 @@ import {
   type StandaloneItemAccess, type StandaloneItemAnswer, type StandaloneItemExecutionHost, type StandaloneItemHost,
   type StandaloneItemLocator, type StandaloneItemResumeReceipt, type StandaloneItemResumeRequest, type StandaloneItemSessionHost,
   type StandaloneWorkerSessionAccess,
-  type StandaloneRunLedger, type StandaloneSummaryRetryRequest,
+  type StandaloneRunLedger, type StandaloneTaskRetryRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 function contracts(root: string): SolutionExecutionContractPort {
@@ -26,7 +26,7 @@ function contracts(root: string): SolutionExecutionContractPort {
 
 export type BoardBatchCommand = ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
   | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest)
-  | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest);
+  | ({ action: 'retryTask' } & StandaloneTaskRetryRequest);
 
 export interface BoardBatchResult {
   readonly ledger: StandaloneRunLedger;
@@ -275,7 +275,7 @@ export async function boardDeliverableHost(
   const ready = registration?.ready && registration.current() ? registration : undefined;
   const binding = await readAgentCollaborationRunBinding(definitionId, runId, root, 'current');
   if (!binding) { return; }
-  // A formal summary has no itemId. The entire frozen plan determines whether a live host is required.
+  // Ordinary deliveries have no itemId. The entire frozen plan determines whether a live host is required.
   const batch = binding.plan.levels.some(level => level.some(step => step.execution?.mode === 'forEach'));
   const current = (): boolean => !signal.aborted && path.resolve(getDataRoot()) === root
     && (batch ? ready?.current() === true : hosts.get(key) === registration);
@@ -375,7 +375,7 @@ export async function resumeBoardItem(
 export async function controlBoardBatch(command: BoardBatchCommand, userId: string): Promise<BoardBatchResult | 'ordinary' | null> {
   const root = path.resolve(getDataRoot());
   const registration = hosts.get(scopeKey(root, userId));
-  if (command.action === 'retrySummary') {
+  if (command.action === 'retryTask') {
     const ready = registration?.ready && registration.current();
     const { binding, ledger } = await boardStore(root).inspectStandaloneRunWithBinding(command.definitionId, command.runId);
     const item = ledger.workItems.find(entry => entry.id === command.workItemId);
@@ -402,16 +402,16 @@ export async function controlBoardBatch(command: BoardBatchCommand, userId: stri
 
 async function applyBatchCommand(registration: Registration, command: BoardBatchCommand): Promise<BoardBatchResult> {
   const { host } = registration;
-  if (command.action === 'retrySummary') {
+  if (command.action === 'retryTask') {
     const { action: _action, ...input } = command;
-    // Core checks the direct dependency, original versions, live grants and idempotent replay under the run lock.
-    const ledger = await host.retrySummary(input);
+    // Core checks the task, frozen dependencies, versions and idempotent replay.
+    const ledger = await host.retryTask(input);
     if (!registration.current()) { throw new Error('协作宿主授权已失效'); }
     // A concurrent stop can return a ledger without a claim. Replays retain the original claim position.
     const claim = ledger.operations[input.expectedRunRevision];
     if (claim?.kind !== 'claim' || claim.operationId !== input.operationId
-      || claim.workItemId !== input.workItemId || !claim.handoffHash) {
-      throw new Error('汇总重试认领未确认');
+      || claim.workItemId !== input.workItemId) {
+      throw new Error('任务重试认领未确认');
     }
     return { ledger };
   }

@@ -54,6 +54,13 @@ export function batchStatus(task: BoardTask, unconfirmed?: number): { label: str
   return { label: '已交付，等待验收', attention: false };
 }
 
+export function canRetryTask(task: BoardTask): boolean {
+  if (task.standalone?.items) { return false; }
+  if (task.standalone?.canRetry !== undefined) { return task.standalone.canRetry; }
+  return task.status === 'needs_review' || (task.source === 'standalone'
+    && (task.status === 'revision' || task.status === 'failed' || expiredTask(task)));
+}
+
 export function lane(task: BoardTask, unconfirmed?: number): Lane {
   switch (task.status) {
     case 'pending': case 'assigned': case 'planned': return 'todo';

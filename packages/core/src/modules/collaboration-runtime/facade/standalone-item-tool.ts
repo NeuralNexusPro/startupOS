@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
 import {
-  inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
+  acceptedOutputPin, inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
 } from './standalone-item-files';
 import {
   acceptStandaloneItemDetails, standaloneItemFileRef, standaloneItemScope, verifyStandaloneItemReceipt,
@@ -254,7 +254,13 @@ export async function checkStandaloneItemFiles(
       ? await checkedSupplement(host, source, source.supplement.reference, input.file, signal) : undefined;
     if (extra) check(extra.digest === source.supplement?.digest);
     const folder = await itemOutputDirectory(root, source);
-    for (const file of outputs) await inspectItemFile(path.join(folder, file.ref), file, signal);
+    const pins: StandaloneItemOutput[] = [];
+    for (const output of outputs) {
+      const file = path.join(folder, output.ref);
+      const pin = purpose === 'read' ? await acceptedOutputPin(root, file, output) : output;
+      await inspectItemFile(file, pin, signal);
+      pins.push(pin);
+    }
     return {
       receipt,
       async recheck() {
@@ -263,7 +269,7 @@ export async function checkStandaloneItemFiles(
           check(isDeepStrictEqual(input, current) && folder === await itemOutputDirectory(root, source));
           await extra?.recheck();
           await recheckItemFile(input.file, receipt.input);
-          for (const file of outputs) await recheckItemFile(path.join(folder, file.ref), file);
+          for (const file of pins) await recheckItemFile(path.join(folder, file.ref), file);
         } catch {
           throw new Error('逐项文件已变更或授权已失效');
         }
@@ -290,11 +296,12 @@ export async function readStandaloneItemArtifact<T>(
     await inspectItemFile(input.file, receipt.input, signal);
     const folder = await itemOutputDirectory(root, source);
     const file = path.join(folder, output.ref);
-    const snapshot = await snapshotItemFile(file, output, signal);
+    const pin = await acceptedOutputPin(root, file, output);
+    const snapshot = await snapshotItemFile(file, pin, signal);
     try {
       check(isDeepStrictEqual(input, await authorizedInput(host, source, 'read', signal)));
       await recheckItemFile(input.file, receipt.input);
-      await recheckItemFile(file, output);
+      await recheckItemFile(file, pin);
       return await consume(snapshot.read());
     } finally {
       await snapshot.close();

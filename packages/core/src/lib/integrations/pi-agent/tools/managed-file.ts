@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
+import { checkWorkerWrite } from "./worker-inputs";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
 import type { ResolvedToolPath } from "./path-utils";
@@ -146,7 +147,9 @@ export function changeManagedFile(
 		resolving.add(committed);
 		let file: string;
 		try {
+			checkWorkerWrite(target.fullPath);
 			file = await canonicalToolPath(target);
+			checkWorkerWrite(file);
 			// The upload root is also the native tool's fallback search directory. Only generic outputs are writable.
 			if (currentToolCall()?.context.isolated && !file.startsWith(path.join(target.boundary, "output") + path.sep)) {
 				throw new Error("Item file tools can only write under output/");

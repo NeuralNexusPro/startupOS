@@ -160,7 +160,7 @@ export interface StandaloneRunOperation {
   readonly itemId?: string;
   /** The accepted dependency versions, bound to this downstream claim only. */
   readonly handoffHash?: string;
-  /** Only a failed delivery or a rework outcome may precede a new summary claim. */
+  /** Only a failed delivery or a rework outcome may precede a new claim against the same accepted inputs. */
   readonly handoffOutcome?: 'completed' | 'waiting_hitl' | 'revision';
   readonly batchOwner?: { readonly userId: string; readonly toolName: string };
   readonly batchReceipt?: StandaloneBatchReceipt;

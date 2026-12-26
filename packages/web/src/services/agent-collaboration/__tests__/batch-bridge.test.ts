@@ -17,7 +17,7 @@ const report: BoardTask = {
   standalone: { definitionId: ref.definitionId, requestId: 'request', workItemRevision: 3, runRevision: 10,
     artifactName: '汇总', criteria: [], upstream: ['模型'], downstream: [] },
 };
-const retry = { action: 'retrySummary', ...ref, workItemId: report.id, operationId: expect.any(String),
+const retry = { action: 'retryTask', ...ref, workItemId: report.id, operationId: expect.any(String),
   expectedRunRevision: 10, expectedWorkItemRevision: 3 };
 const data = {
   runId: ref.runId, scope: { kind: 'agent-collaboration', definitionId: ref.definitionId }, definitionVersion: 2,
@@ -118,7 +118,8 @@ describe('看板后台命令的专用桌面桥', () => {
     dispatch.mockResolvedValue({ status: 'rejected', code });
     await expect(boardApi.launch(request())).rejects.toMatchObject({ status: code });
     await expect(boardApi.advance(ref)).rejects.toMatchObject({ status: code });
-    await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: code });
+    await expect(boardApi.deliver(report)).rejects.toMatchObject({ status: code,
+      ...(code === 409 ? { message: expect.stringContaining('关闭详情后重新查看') } : {}) });
     expect(web).not.toHaveBeenCalled();
   });
 

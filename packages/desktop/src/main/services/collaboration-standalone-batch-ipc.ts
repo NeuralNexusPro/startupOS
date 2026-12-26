@@ -43,7 +43,7 @@ const commandSchema = z.discriminatedUnion('action', [
     expectedRunRevision: revision, expectedWorkItemRevision: revision,
   }),
   targetSchema.extend({
-    action: z.literal('retrySummary'), workItemId: operation, operationId: operation,
+    action: z.literal('retryTask'), workItemId: operation, operationId: operation,
     expectedRunRevision: revision, expectedWorkItemRevision: revision,
   }),
   targetSchema.extend({ action: z.literal('cancel'), operationId: operation, expectedRunRevision: revision }),
@@ -87,6 +87,7 @@ interface Registration {
   readonly standaloneItemAccess: StandaloneItemAccess;
   readonly batchTool: string;
   readonly sessionTool?: string;
+  readonly matchesExecutor: (ledger: StandaloneRunLedger) => boolean;
   readonly matches: (ledger: StandaloneRunLedger) => Promise<boolean>;
   readonly lifetime: AbortController;
   readonly current: () => boolean;
@@ -174,7 +175,7 @@ async function dispatchItem(
     if (!authorized(query)) return forbidden;
     const result = await readStandaloneItemHistory({
       userId: desktopUser, definitionId: binding.scope.definitionId, runId: binding.runId,
-    }, query, root);
+    }, query, root, registration?.matchesExecutor);
     return authorized(query) ? result : forbidden;
   }
   if (!isStandaloneItemResumeRequest(command)) return invalid;
@@ -336,7 +337,7 @@ export class StandaloneBatchIpc {
     });
     // A new grant must not wake a historical run under a different executor, even on an explicit replay.
     const permitsBatch = options.capabilities?.permitsBatch;
-    async function matches(ledger: StandaloneRunLedger) {
+    function matchesExecutor(ledger: StandaloneRunLedger) {
       let claimed = false;
       for (const { batchOwner, stopUserId } of ledger.operations) {
         if (stopUserId !== undefined && stopUserId !== desktopUser) return false;
@@ -351,13 +352,17 @@ export class StandaloneBatchIpc {
           || batch.items.some(row => row.workerAttempts?.some(attempt =>
             attempt.executionMode !== mode || attempt.toolName !== itemTool))) return false;
       }
+      return true;
+    }
+    async function matches(ledger: StandaloneRunLedger) {
+      if (!matchesExecutor(ledger)) return false;
       if (!permitsBatch) return true;
       const definition = await getPublishedAgentCollaboration(ledger.scope.definitionId, ledger.definitionVersion, root);
       return !!definition && permitsBatch(definition);
     }
     const registration: Registration = {
       host, reader, awaitingDispatcher, batchTool, sessionTool: mode && itemTool, lifetime, current, authorized: allowed,
-      ready: false, permitsBatch, matches,
+      ready: false, permitsBatch, matchesExecutor, matches,
       standaloneItemAccess: {
         userId: desktopUser, toolName: itemTool,
         async authorize(scope, purpose, signal) {
@@ -499,17 +504,13 @@ export class StandaloneBatchIpc {
         batch = ledger.workItems.some(item => item.execution?.mode === 'forEach');
         if (batch && registration && !await registration.matches(ledger)) return forbidden;
         if (command.action === 'decide') review = ledger.workItems.find(item => item.id === command.workItemId);
-        if (!batch && command.action === 'retrySummary') {
+        if (!batch && command.action === 'retryTask') {
           // The retry button also serves ordinary runs prepared outside the board.
           const item = ledger.workItems.find(entry => entry.id === command.workItemId);
           if (!item || ledger.stopRequestedAt || ledger.revision !== command.expectedRunRevision
             || item.revision !== command.expectedWorkItemRevision
             || ledger.operations.some(op => op.operationId === command.operationId)) return failure;
         } else if (!binding.boardRequest) return forbidden;
-        // A summary retry needs a prior handoff. Core checks both original revisions
-        // against the claim on replay, even after completion.
-        if (batch && command.action === 'retrySummary' && !ledger.operations.some(op =>
-          op.kind === 'claim' && op.workItemId === command.workItemId && op.handoffHash)) return failure;
         if (command.action === 'reconcile') {
           const row = ledger.workItems.find(item => item.id === command.workItemId)?.batch?.items
             .find(item => item.itemId === command.itemId);
@@ -555,13 +556,13 @@ export class StandaloneBatchIpc {
           } else if (command.action === 'cancel') {
             const { action: _, ...request } = command;
             ledger = await host.cancel(request);
-          } else if (command.action === 'retrySummary') {
+          } else if (command.action === 'retryTask') {
             const { action: _, ...request } = command;
-            ledger = await host.retrySummary(request);
+            ledger = await host.retryTask(request);
             // A concurrent stop can return a valid ledger without ever claiming this retry.
             const claim = ledger.operations[request.expectedRunRevision];
             if (claim?.kind !== 'claim' || claim.operationId !== request.operationId
-              || claim.workItemId !== request.workItemId || !claim.handoffHash) return uncertain;
+              || claim.workItemId !== request.workItemId) return uncertain;
           } else {
             const { action: _, ...request } = command;
             const result = await host.reconcile(request);

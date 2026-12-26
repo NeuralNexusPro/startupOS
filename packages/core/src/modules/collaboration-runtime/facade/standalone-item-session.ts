@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { AgentEvent } from '@originos/pi-agent-adapter';
 
@@ -78,11 +79,19 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
   let invalid = false;
   let accepting = false;
   let stopped = false;
+  let interrupted = false;
+  let requestedInput = false;
+  let truncated = false;
   const observe = (event: AgentEvent) => {
+    if (accepting && event.type === 'message_end' && event.message.role === 'assistant'
+      && event.message.stopReason === 'length') truncated = true;
     if (event.type === 'agent_end') {
       if (!accepting) invalid = true;
       const last = event.messages?.at(-1);
       stopped = last?.role === 'assistant' && last.stopReason === 'stop';
+      // Pi emits a synthetic stop after exhausting recovery. Never infer this from assistant prose.
+      interrupted = last?.role === 'assistant' && (last.stopReason === 'length'
+        || 'completionFailure' in last && last.completionFailure === true);
       accepting = false;
       return;
     }
@@ -97,6 +106,13 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
       }
       check(started.get(callId) === toolName && !completed.has(callId));
       const details: unknown = structuredClone(event.result?.details);
+      // A tool can end the Pi turn and explicitly require a new user request.
+      // This permits a question only, never an exit claim or an automatic retry.
+      if (event.result?.terminate === true && details && typeof details === 'object' && 'execution_control' in details) {
+        const control = details.execution_control;
+        if (control && typeof control === 'object' && 'requires_new_request' in control
+          && control.requires_new_request === true) requestedInput = true;
+      }
       if (output && details && typeof details === 'object') Object.freeze(details);
       const isError = event.isError !== false;
       completed.set(callId, Object.freeze({ toolName, callId, details, isError }));
@@ -113,7 +129,19 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
     get accepting() { return accepting; },
     startTurn() {
       check(!invalid && !accepting);
+      requestedInput = interrupted = truncated = false;
       accepting = true;
+    },
+    interruption(): StandaloneItemQuestion | undefined {
+      if (!interrupted && !requestedInput) return;
+      const reason = truncated ? '模型输出达到长度上限' : '模型未能完成本轮回复';
+      return {
+        type: 'ask_user_question', questionId: 'continue-' + randomUUID(), multiSelect: false,
+        question: requestedInput
+          ? '工具已暂停，尚未交付。请核对上一步结果，补充说明或继续当前会话。'
+          : reason + '，自动重试后仍未交付。可以继续原会话，或在下方补充说明。',
+        options: [{ label: '继续执行', description: '保留已完成的步骤，接着处理本项。' }],
+      };
     },
     finishTurn() {
       check(!invalid && !accepting && started.size === completed.size && !session.agent.isBusy());
@@ -127,6 +155,7 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
 
 export interface ItemSessionTask {
   readonly questions: ItemQuestions;
+  notifyInterruption(question: StandaloneItemQuestion): Promise<void>;
   readonly displayName: string;
   readonly artifactPath?: string;
   readonly text: string;
@@ -161,7 +190,7 @@ export async function runItemSession(request: {
   let events: ReturnType<typeof captureCalls> | undefined;
   let dispatched = false;
   const session = await openItemAgentSession({
-    sessionId, agentId, agentType: item.agentType, userId, confirmSession: request.confirmSession,
+    sessionId, runId: attempt.runId, agentId, agentType: item.agentType, userId, confirmSession: request.confirmSession,
     async assertCurrent() {
       await assertCurrent();
       // The launcher checks before staging, before each tool and again when the turn drains.
@@ -198,25 +227,33 @@ export async function runItemSession(request: {
       for (;;) {
         const question = events.finishTurn();
         await checkIdleSession();
-        if (!question) break;
-        const answer = await questions.wait(attempt, question, checkIdleSession, task.shutdown);
+        let next = question;
+        if (!next) {
+          const result: ReaderRequest = {
+            attempt, input: inputs.input, calls: events.calls(), signal,
+            agentBaseDir: session.agentBaseDir, dataRoot: session.dataRoot,
+          };
+          if (events.output && events.stopped) {
+            runtime.managed = { request: result, output: events.output, assertCurrent: checkIdleSession };
+          }
+          const receipt = await captureSessionFiles(root, host, result, checkIdleSession);
+          if (receipt) await runtime.managed?.recheck?.(receipt);
+          runtime.managed = undefined;
+          signal.throwIfAborted();
+          // An already verified delivery wins even if the final explanation was cut off.
+          next = events.interruption();
+          if (receipt || !next) return receipt;
+          await checkIdleSession();
+          task.shutdown.throwIfAborted();
+          await task.notifyInterruption(next);
+        }
+        const answer = await questions.wait(attempt, next, checkIdleSession, task.shutdown);
         await checkIdleSession();
         task.shutdown.throwIfAborted();
         events.startTurn();
-        await session.dispatch(answer);
+        await session.dispatch(question ? answer : '请从上次中断处继续本项，保留已完成的步骤，避免重复操作。\n' + answer);
       }
     } finally { events.unsubscribe(); }
-    const result: ReaderRequest = {
-      attempt, input: inputs.input, calls: events.calls(), signal,
-      agentBaseDir: session.agentBaseDir, dataRoot: session.dataRoot,
-    };
-    if (events.output && events.stopped) {
-      runtime.managed = { request: result, output: events.output, assertCurrent: checkIdleSession };
-    }
-    const receipt = await captureSessionFiles(root, host, result, checkIdleSession);
-    if (receipt) await runtime.managed?.recheck?.(receipt);
-    signal.throwIfAborted();
-    return receipt;
   } finally {
     events = undefined;
     runtime.managed = undefined;

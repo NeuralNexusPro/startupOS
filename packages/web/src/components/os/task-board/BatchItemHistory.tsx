@@ -79,6 +79,11 @@ const ItemActions = ({ history, parent, batch, disabled, onSubmit }: Props): Rea
   const [note, setNote] = useState('');
   const [reference, setReference] = useState('');
   const { definitionId, runId, workItemId, itemId, ordinal, attemptId, resumeAction, itemStatus } = history;
+  if (history.executorMismatch) {
+    return <p role="status" className="text-amber-800">
+      本批次使用了不同的执行工具，当前只能查看记录。请在原执行环境中核对、重试或补料。
+    </p>;
+  }
   if (!attemptId) { return null; }
   const stopped = history.stopped || parent?.unconfirmedItems !== undefined;
   const label = `第 ${ordinal} 项`;

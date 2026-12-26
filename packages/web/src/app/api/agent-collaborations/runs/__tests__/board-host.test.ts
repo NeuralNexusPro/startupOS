@@ -16,7 +16,7 @@ import {
   type StandaloneBatchToolParameters, type StandaloneItemCompletionProof, type StandaloneItemRecoveryTicket,
   type StandaloneBatchItemAttempt, type StandaloneBoardReconciliationRequest, type StandaloneItemHistoryQuery,
   type StandaloneBatchItem, type StandaloneItemToolParameters, type StandaloneRunLedger, type StandaloneBoardHostOptions,
-  type StandaloneSummaryRetryRequest, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+  type StandaloneTaskRetryRequest, type StandaloneWorkerRequest, type StandaloneWorkerResult,
   type SupervisorTaskBoardProjection,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { Agent, type AgentEvent, type AgentTool, type AgentToolResult } from '@originos/pi-agent-adapter';
@@ -45,7 +45,7 @@ const inputs = Array.from({ length: 20 }, (_, i) => {
 });
 const get = (query: Record<string, string>): Promise<Response> => GET(new Request(`${url}?${new URLSearchParams(query)}`));
 const send = (body: { action: string } & Record<string, unknown>, headers: Record<string, string> = { origin }): Promise<Response> => {
-  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry', 'retrySummary', 'retryItem', 'supplementItem']
+  const method = ['launch', 'cancel', 'reconcile', 'recover', 'retry', 'retryTask', 'retryItem', 'supplementItem']
     .includes(body.action) ? 'POST' : 'PATCH';
   return (method === 'POST' ? POST : PATCH)(new Request(url, { method, headers, body: JSON.stringify(body) }));
 };
@@ -516,16 +516,16 @@ const attempt = (ledger: StandaloneRunLedger, index = 0): StandaloneBatchItemAtt
   rows(ledger)[index]!.workerAttempts!.at(-1)!;
 const current = (runId: string): Promise<StandaloneRunLedger> => boardStore().inspectStandaloneRun(definitionId, runId);
 
-function retrySummary(ledger: StandaloneRunLedger): StandaloneSummaryRetryRequest & { action: 'retrySummary' } {
-  const report = ledger.workItems[2]!;
+function retryTask(ledger: StandaloneRunLedger, index = 2): StandaloneTaskRetryRequest & { action: 'retryTask' } {
+  const task = ledger.workItems[index]!;
   return {
-    action: 'retrySummary', definitionId, runId: ledger.runId, workItemId: report.id, operationId: randomUUID(),
-    expectedRunRevision: ledger.revision, expectedWorkItemRevision: report.revision,
+    action: 'retryTask', definitionId, runId: ledger.runId, workItemId: task.id, operationId: randomUUID(),
+    expectedRunRevision: ledger.revision, expectedWorkItemRevision: task.revision,
   };
 }
 
 async function failedSummary(): Promise<{
-  host: ReturnType<typeof controlledHost>; ledger: StandaloneRunLedger; retry: ReturnType<typeof retrySummary>;
+  host: ReturnType<typeof controlledHost>; ledger: StandaloneRunLedger; retry: ReturnType<typeof retryTask>;
 }> {
   const host = controlledHost(2, 2);
   vi.mocked(host.summarize).mockImplementationOnce(async request => {
@@ -539,10 +539,29 @@ async function failedSummary(): Promise<{
   const ledger = await current(runId);
   expect(ledger.workItems.map(item => item.status)).toEqual(['completed', 'completed', 'revision']);
   expect(host.summarize).toHaveBeenCalledOnce();
-  return { host, ledger, retry: retrySummary(ledger) };
+  return { host, ledger, retry: retryTask(ledger) };
 }
 
 describe('ACB.10 看板正式交付', () => {
+  it('通用重试允许分发节点恢复，拒绝已完成的节点与逐项父节点', async () => {
+    const host = controlledHost(1, 1);
+    vi.mocked(host.listInputs).mockRejectedValueOnce(new Error('输入暂不可读'));
+    service = registerWebBoardHost(host.options);
+    const { runId } = await receipt(await send(launch), 201);
+    await service.drain();
+    const failed = await current(runId);
+    expect(failed.workItems[0]!.status).toBe('revision');
+    const retry = retryTask(failed, 0);
+    expect((await send(retry)).status).toBe(200);
+    expect((await send(retry)).status).toBe(200);
+    const done = await current(runId);
+    expect(done.workItems[0]!.status).toBe('completed');
+    await controlReply(await send(retryTask(done, 0)), 409);
+    await controlReply(await send(retryTask(done, 1)), 409);
+    expect(host.listInputs).toHaveBeenCalledTimes(2);
+    expect(host.starts).toEqual([]);
+  });
+
   it('C7 失败后重连只读，重试应答丢失、并发提交和操作重放都只执行一次汇总', async () => {
     const { host, ledger, retry } = await failedSummary();
     const { runId } = ledger;
@@ -591,7 +610,7 @@ describe('ACB.10 看板正式交付', () => {
     const cancel = {
       action: 'cancel', definitionId, runId: ledger.runId, operationId: randomUUID(), expectedRunRevision: ledger.revision,
     };
-    const retries = vi.spyOn(StandaloneBoardHost.prototype, 'retrySummary');
+    const retries = vi.spyOn(StandaloneBoardHost.prototype, 'retryTask');
     const inspect = CollaborationExecutionStore.prototype.inspectStandaloneRunForExecution;
     vi.spyOn(CollaborationExecutionStore.prototype, 'inspectStandaloneRunForExecution').mockImplementationOnce(
       async function (this: CollaborationExecutionStore, ...args: Parameters<typeof inspect>) {
@@ -672,7 +691,7 @@ describe('ACB.10 看板正式交付', () => {
     };
     expect((await send({ ...decide, expectedWorkItemRevision: parent.revision - 1 })).status).toBe(409);
     expect((await send({ ...decide, expectedRunRevision: ledger.revision - 1 })).status).toBe(409);
-    await controlReply(await send(retrySummary(ledger)), 409);
+    await controlReply(await send(retryTask(ledger)), 409);
     expect(await current(runId)).toEqual(ledger);
     expect(host.summarize).not.toHaveBeenCalled();
     await receipt(await send(decide), 200, version);
@@ -828,7 +847,7 @@ describe('ACB.11-C4 启动恢复与安全续排', () => {
       expect((await send({ ...launch, requestId: randomUUID() })).status).toBe(400);
       expect((await send({ action: 'advance', definitionId, runId: other.runId })).status).toBe(400);
       await controlReply(await send(reconcile(ledger)), 503);
-      await controlReply(await send(retrySummary(ledger)), 503);
+      await controlReply(await send(retryTask(ledger)), 503);
       await receipt(await lookup());
       expect(advance).not.toHaveBeenCalled();
       expect(await snapshot()).toEqual(before);
@@ -1019,7 +1038,7 @@ describe('ACB.11-C5 批次命令与只读边界', () => {
     });
     const { version } = await publishAgentCollaboration(definitionId);
     const { runId } = await receipt(await send({ ...launch, version }), 201, version);
-    const ordinary = retrySummary(await current(runId));
+    const ordinary = retryTask(await current(runId));
     expect(await (await send(ordinary)).json()).toEqual({ status: 'ordinary' });
     const host = controlledHost(1);
     service = registerWebBoardHost(host.options);

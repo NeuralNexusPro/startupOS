@@ -28,6 +28,7 @@ import {
 } from './task-runtime';
 import { loadFrozenSessionContext } from './session-prompt-context';
 import { loadAssetTools, loadItemTools, type ItemAgentWorkspace } from './tools/asset-runtime';
+import { isToolDisabled, loadToolConfig } from './tool-config-loader';
 
 type CognitiveSessionEndManager = Pick<CognitiveManager, 'on_session_end' | 'bindAssistantWindow' | 'takeAssistantMaintenance'>;
 
@@ -578,7 +579,10 @@ export class AgentManager {
       }
     }
     const privateTools = await loadAssetTools(options?.agentBaseDir);
-    const scopeTools = [...getAgentToolsForScope(options?.agentType, options?.toolScopes), ...privateTools];
+    const config = options?.agentBaseDir ? loadToolConfig(options.agentBaseDir) : null;
+    const builtins = getAgentToolsForScope(options?.agentType, options?.toolScopes)
+      .filter(tool => !isToolDisabled(tool.name, config));
+    const scopeTools = [...builtins, ...privateTools];
     const tools = bindToolsToSession(
       filterDisallowedToolsForAgentType(scopeTools, options?.agentType),
       sessionId

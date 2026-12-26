@@ -7,7 +7,7 @@ import { suggestArtifactDisplay, type ArtifactDisplay } from '../../../lib/featu
 import { getDataRoot } from '../../../lib/paths';
 import { hasStandaloneFileDelivery } from './standalone-batch-ledger';
 import { currentDeliveryFile, deliveryFileVersion, verifyDeliveryFile } from './standalone-delivery-file';
-import { itemOutputDirectory, recheckItemFile } from './standalone-item-files';
+import { acceptedOutputPin, itemOutputDirectory, recheckItemFile } from './standalone-item-files';
 import { locatorSchema } from './standalone-item-schema';
 import type { StandaloneItemAccess } from './standalone-item-tool';
 import { standaloneQueryStore, type StandaloneWorkerSessionAccess } from './standalone-worker-session';
@@ -18,6 +18,8 @@ export interface StandaloneDeliverablesQuery {
   readonly workItemId: string;
   /** For a row, use its own forEach parent and itemId. No observer or historical attempt. */
   readonly itemId?: string;
+  /** An execution viewer can further restrict a row read to its own attempt and build. */
+  readonly workerBuild?: { readonly attemptId: string; readonly buildId: string };
 }
 
 export interface StandaloneDeliverableFileQuery extends StandaloneDeliverablesQuery {
@@ -61,7 +63,11 @@ export type StandaloneDeliverableFileResult = typeof unavailable
   | { readonly status: 'unsupported' | 'too_large' }
   | { readonly status: 'available'; readonly file: StandaloneDeliverable; readonly bytes: Uint8Array };
 
-const target = locatorSchema.omit({ attemptId: true }).partial({ itemId: true }).strict();
+const target = locatorSchema.omit({ attemptId: true }).partial({ itemId: true }).extend({
+  workerBuild: z.object({
+    attemptId: locatorSchema.shape.attemptId, buildId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/),
+  }).strict().optional(),
+}).strict();
 const selection = target.extend({
   ref: z.string().regex(/^delivery-\d{13}-[a-f0-9]{64}$/), purpose: z.enum(['preview', 'download']),
 });
@@ -106,6 +112,10 @@ async function resolve(
   const row = item.batch?.items.find(entry => entry.itemId === itemId);
   const receipt = row?.workerAttempts?.at(-1)?.submission?.receipt;
   const source = receipt?.source;
+  if (query.workerBuild) {
+    requireAccess(source?.executionMode === 'agent-session-v1' && source.attemptId === query.workerBuild.attemptId
+      && source.sessionResult?.buildId === query.workerBuild.buildId);
+  }
   if (itemId !== undefined) {
     requireAccess(item.batch?.source.userId === userId && row?.status === 'submitted' && source
       && source.userId === userId && host?.userId === userId && host.toolName === source.toolName);
@@ -189,7 +199,9 @@ async function resolve(
     });
     const { itemId, attemptId } = source;
     const output = receipt.outputs[index]!;
-    const bytes = await reader.readStandaloneItemFile({ ...query, itemId, attemptId }, output.ref, async stream => {
+    const target = path.join(await itemOutputDirectory(root, source), output.ref);
+    const pin = await acceptedOutputPin(root, target, output);
+    const bytes = await reader.readStandaloneItemFile({ definitionId, runId, workItemId, itemId, attemptId }, output.ref, async stream => {
       const data = new Uint8Array(output.bytes);
       let offset = 0;
       for await (const chunk of stream) {
@@ -201,7 +213,7 @@ async function resolve(
       return data;
     }, signal);
     await recheck();
-    await recheckItemFile(path.join(await itemOutputDirectory(root, source), output.ref), output);
+    await recheckItemFile(target, pin);
     return bytes;
   };
   return { files, item, ledger, readRow, recheck, live, signal };

@@ -13,7 +13,8 @@ import {
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { CollaborationExecutionStore, FileCollaborationMutationLock, type CollaborationExecutionDependencies } from '../contract-execution';
 import { standaloneWorkerSessionId } from '../standalone-agent-worker';
-import { advanceStandaloneBoardRun, launchStandaloneBoardRun } from '../standalone-board';
+import { advanceStandaloneBoardRun, launchStandaloneBoardRun, retryStandaloneTask } from '../standalone-board';
+import { readSupervisorTaskBoard } from '../task-board-projection';
 import { executeStandaloneWorkItem } from '../standalone-run-executor';
 import { installAgent, toolDetails, toolName } from './standalone-batch-fixture';
 import type { StandaloneBatchHost, StandaloneBatchScope, StandaloneBatchToolParameters } from '../standalone-batch-manifest';
@@ -199,6 +200,30 @@ describe('ACB.8-C1 分发验收与原子拆项', () => {
 });
 
 describe('ACB.8-C2 分发门控', () => {
+  it('分发任务失败也可使用通用重试，保持工具授权和操作幂等，不启动逐项执行', async () => {
+    const f = await fixture();
+    f.ports.resolveIdentity.mockRejectedValueOnce(new Error('助手暂时不可用'));
+    const failed = await f.run();
+    const dispatcher = failed.workItems[0]!;
+    expect(dispatcher.status).toBe('revision');
+    const tasks = async () => (await readSupervisorTaskBoard(root, undefined, f.target)).standaloneRuns![0]!.tasks;
+    expect((await tasks()).map(t => t.standalone?.canRetry)).toEqual([true, false, false]);
+    const command = { ...f.target, workItemId: dispatcher.id, operationId: 'retry-dispatch',
+      expectedRunRevision: failed.revision, expectedWorkItemRevision: dispatcher.revision };
+    const retry = (input = command) => retryStandaloneTask(f.store, input, root, f.ports);
+    await expect(retry({ ...command, expectedRunRevision: failed.revision - 1 })).rejects.toThrow();
+    await expect(retry({ ...command, workItemId: failed.workItems[1]!.id })).rejects.toThrow();
+    const pi = await f.install(command.operationId);
+    const result = await retry();
+    expect(result.workItems[0]!.status).toBe('completed');
+    expect(result.workItems[1]!.batch!.items.every(row => row.status === 'pending')).toBe(true);
+    expect(await retry()).toEqual(result);
+    expect((await tasks()).map(t => t.standalone?.canRetry)).toEqual([false, false, false]);
+    expect(pi.execute).toHaveBeenCalledOnce();
+    expect(f.listInputs).toHaveBeenCalledOnce();
+    expect(f.ports.worker.execute).not.toHaveBeenCalled();
+  });
+
   it.each(['denied', 'empty', 'duplicate', 'text'] as const)('拒绝 %s，整批不登记', async mode => {
     const f = await fixture('auto', 'directory', mode);
     const ledger = await f.run();

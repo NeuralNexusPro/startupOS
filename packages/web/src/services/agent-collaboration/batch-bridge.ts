@@ -3,11 +3,11 @@ import { isElectron } from '@originos/core/lib/integrations/electron/env';
 import { z } from 'zod';
 
 import type { BoardLaunchRequest } from '@originos/core/lib/features/agent-collaboration';
-import type { StandaloneSummaryRetryRequest } from '@originos/core/modules/collaboration-runtime/facade';
+import type { StandaloneTaskRetryRequest } from '@originos/core/modules/collaboration-runtime/facade';
 
 export const boardRunsUrl = '/api/agent-collaborations/runs';
 export type BoardCommand = ({ action: 'launch' } & BoardLaunchRequest)
-  | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
+  | ({ action: 'retryTask' } & StandaloneTaskRetryRequest)
   | { action: 'decide'; definitionId: string; runId: string; workItemId: string; operationId: string;
       decision: 'approve' | 'reject' | 'revise'; note?: string; expectedRunRevision: number; expectedWorkItemRevision: number }
   | { action: 'advance'; definitionId: string; runId: string };
@@ -53,7 +53,7 @@ export async function dispatchBatch(command: BoardCommand): Promise<Result> {
     let value: unknown;
     if (desktopHost()) {
       value = await dispatchDesktop(command);
-    } else if (command.action === 'retrySummary') {
+    } else if (command.action === 'retryTask') {
       const response = await fetch(boardRunsUrl, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(command),
         redirect: 'error', signal: AbortSignal.timeout(300000),

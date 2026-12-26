@@ -2,7 +2,7 @@
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { link, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -363,6 +363,51 @@ describe('ACB.8-C5 认领、工具和文件边界', () => {
     expect(sha(await readOther())).toBe(valid.digest);
     await writeFile(path.join(f.inputRoot, f.names[1]!), Buffer.alloc(f.inputs[1]!.length, 99));
     await expect(readOther()).rejects.toThrow();
+  });
+
+  it('拆除导出硬链接后仅接受离线核实的精确只读版本，原始回执、首次提交与后续版本仍受保护', async () => {
+    const f = await fixture(1);
+    const worker = await f.worker(0);
+    const { receipt } = await worker.run();
+    const output = receipt.outputs[0]!;
+    const original = JSON.stringify(receipt);
+    const file = path.join(await itemOutputDirectory(root, receipt.source), output.ref);
+    const copy = path.join(root, randomUUID());
+    const read = () => readStandaloneItemArtifact(root, f.host, receipt, worker.attempt,
+      receipt.evidenceHash, output.ref, collect);
+    const verify = (purpose: 'read' | 'submit') =>
+      checkStandaloneItemFiles(root, f.host, receipt, worker.attempt, receipt.evidenceHash, purpose);
+    const pins = path.join(root, '.collaboration-file-repairs');
+    await mkdir(pins, { recursive: true, mode: 0o700 });
+    const pin = path.join(pins, output.version);
+    const proof = async () => {
+      const st = await lstat(file, { bigint: true });
+      const current = sha(JSON.stringify([file, st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].map(String)));
+      return sha(JSON.stringify(['detached-export-v1', output.version, current, output.digest]));
+    };
+    await link(file, copy);
+    await expect(read()).rejects.toThrow();
+    await rm(copy);
+    await expect(verify('read')).rejects.toThrow();
+    await writeFile(pin, '0'.repeat(64), { mode: 0o600, flag: 'wx' });
+    await expect(read()).rejects.toThrow();
+    await writeFile(pin, await proof());
+    await link(pin, copy);
+    await expect(read()).rejects.toThrow();
+    await rm(copy);
+    const checked = await verify('read');
+    await checked.recheck();
+    expect(sha(await read())).toBe(output.digest);
+    expect(JSON.stringify(receipt)).toBe(original);
+    await expect(verify('submit')).rejects.toThrow();
+    await link(file, copy);
+    await rm(copy);
+    await expect(checked.recheck()).rejects.toThrow();
+    await expect(read()).rejects.toThrow();
+    await rename(file, copy);
+    await writeFile(file, await readFile(copy));
+    await writeFile(pin, await proof());
+    await expect(read()).rejects.toThrow();
   });
 
   it('读取使用校验后的私有快照，替换尝试目录为越界链接不会向外写入', async () => {

@@ -112,13 +112,13 @@ async function lookup(requestId: string): Promise<StandaloneRunLedger> {
 }
 
 function ordinaryCommand(input: BoardCommand): Promise<StandaloneRunLedger> {
-  if (input.action !== 'retrySummary') { return command(input.action === 'launch' ? 'POST' : 'PATCH', input); }
+  if (input.action !== 'retryTask') { return command(input.action === 'launch' ? 'POST' : 'PATCH', input); }
   const { definitionId, runId, workItemId, operationId } = input;
   return command('PATCH', { action: 'execute', definitionId, runId, workItemId, operationId });
 }
 
 function verifyChange(input: BoardCommand, ledger: StandaloneRunLedger): void {
-  if (input.action !== 'retrySummary' && input.action !== 'decide') { return; }
+  if (input.action !== 'retryTask' && input.action !== 'decide') { return; }
   const item = ledger.workItems.find(entry => entry?.id === input.workItemId);
   if (!item || !(ledger.revision > input.expectedRunRevision && item.revision > input.expectedWorkItemRevision)) {
     throw uncertain();
@@ -131,8 +131,8 @@ async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
   const reply = await dispatchBatch(input);
   if (reply.status === 'ordinary') { return ordinaryCommand(input); }
   if (reply.status === 'rejected') {
-    const message = input.action === 'retrySummary' && reply.code === 409
-      ? '重试未确认，请刷新后核对当前任务' : rejected[reply.code];
+    const message = input.action === 'retryTask' && reply.code === 409
+      ? '当前任务状态或版本不允许重试，请关闭详情后重新查看。' : rejected[reply.code];
     throw new BoardRequestError(message, reply.code);
   }
   if (reply.status !== 'accepted' || reply.definitionId !== input.definitionId) { throw uncertain(); }
@@ -176,6 +176,6 @@ export const boardApi = {
       return item.requestId ? dispatch(input) : command('PATCH', input);
     }
     if (!item.requestId) { return command('PATCH', { ...target, action: 'execute' }); }
-    return dispatch({ ...target, action: 'retrySummary', ...snapshot });
+    return dispatch({ ...target, action: 'retryTask', ...snapshot });
   },
 };

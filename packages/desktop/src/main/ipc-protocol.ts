@@ -2,7 +2,7 @@ import type {
   AgentCollaborationDefinition, BoardLaunchRequest, CollaborationValidationIssue, listLaunchableAgentCollaborations,
 } from '@originos/core/lib/features/agent-collaboration';
 import type {
-  StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneSummaryRetryRequest,
+  StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneTaskRetryRequest,
   StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
   StandaloneBoardHost, StandaloneItemAnswer, StandaloneItemLocator,
   StandaloneDeliverableFileQuery, StandaloneDeliverableFileResult, StandaloneDeliverablesQuery, StandaloneDeliverablesResult,
@@ -37,7 +37,7 @@ export type StandaloneBatchCommand =
   | ({ action: 'itemQuestion' } & StandaloneItemLocator)
   | ({ action: 'answerItemQuestion' } & StandaloneItemAnswer)
   | ({ action: 'itemHistory' } & StandaloneItemHistoryQuery)
-  | ({ action: 'retrySummary' } & StandaloneSummaryRetryRequest)
+  | ({ action: 'retryTask' } & StandaloneTaskRetryRequest)
   | ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
   | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
 

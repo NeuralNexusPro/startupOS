@@ -1,7 +1,9 @@
+import { getMimeType } from '@originos/core/lib/features/sandbox/mime';
 import { z } from 'zod';
 
 import { desktopHost } from './batch-bridge';
 
+import type { WorkerSessionPreview, WorkerSessionScope } from './worker-session';
 import type {
   StandaloneDeliverable, StandaloneDeliverableFileQuery, StandaloneDeliverablesQuery,
 } from '@originos/core/modules/collaboration-runtime/facade';
@@ -69,16 +71,50 @@ async function request(command: Command, owner: AbortSignal): Promise<unknown> {
   }
 }
 
-export async function listDeliverables(
-  { query, revision, state, display }: DeliverySelection, signal: AbortSignal,
-): Promise<readonly StandaloneDeliverable[] | undefined> {
+async function inventory(query: StandaloneDeliverablesQuery, signal: AbortSignal): Promise<readonly StandaloneDeliverable[] | undefined> {
   const result = list.safeParse(await request({ action: 'list', query }, signal));
   if (signal.aborted || !result.success) { return; }
   const { files } = result.data;
-  if ((!query.itemId && files.length !== 1) || new Set(files.map(file => file.ref)).size !== files.length
-    || files.some(file => file.revision !== revision || file.state !== state
-      || (file.artifactDisplay !== display && !(query.itemId && file.artifactDisplay === 'default')))) { return; }
+  if ((!query.itemId && files.length !== 1) || new Set(files.map(file => file.ref)).size !== files.length) { return; }
   return files;
+}
+
+export async function listDeliverables(
+  { query, revision, state, display }: DeliverySelection, signal: AbortSignal,
+): Promise<readonly StandaloneDeliverable[] | undefined> {
+  const files = await inventory(query, signal);
+  if (files?.some(file => file.revision !== revision || file.state !== state
+    || (file.artifactDisplay !== display && !(query.itemId && file.artifactDisplay === 'default')))) { return; }
+  return files;
+}
+
+/** Only an unambiguous file from this submitted attempt and build may supply viewer bytes. */
+export async function readWorkerArtifact(
+  scope: WorkerSessionScope, preview: WorkerSessionPreview, signal: AbortSignal,
+): Promise<{ blob: Blob; current: () => Promise<boolean> } | undefined> {
+  const { itemId, attemptId, definitionId, runId, workItemId } = scope;
+  if (!itemId || preview.view.kind !== 'artifact') { return; }
+  const { buildId, mediaType } = preview.view.artifact;
+  if (!buildId || mediaType === 'application/octet-stream') { return; }
+  const query = { definitionId, runId, workItemId, itemId, workerBuild: { attemptId, buildId } };
+  const lookup = async (): Promise<StandaloneDeliverable | undefined> => {
+    const files = await inventory(query, signal);
+    if (!files || files.some(file => file.state !== 'candidate')) { return; }
+    const matches = files.filter(file => file.artifactDisplay === 'default'
+      && getMimeType(file.displayName.toLowerCase()).split(';')[0] === mediaType);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const file = await lookup();
+  if (!file) { return; }
+  const bytes = await readDeliverable(query, file, 'preview', signal);
+  if (signal.aborted || typeof bytes === 'string') { return; }
+  return {
+    blob: new Blob([bytes], { type: 'application/octet-stream' }),
+    async current(): Promise<boolean> {
+      const latest = await lookup();
+      return !!latest && sameDelivery(latest, file);
+    },
+  };
 }
 
 // A metadata recheck issues a fresh expiring ref. Keep the original pin and compare the submission itself.

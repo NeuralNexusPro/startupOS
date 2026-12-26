@@ -244,7 +244,7 @@ describe('ACB.9 桌面主进程后台批次', () => {
     await writeFile(file, changed);
     await expect(desktop.service.standaloneBatches.install(f.options)).rejects.toThrow();
     expect(await desktop.dispatch(advance(runId))).toEqual({ status: 'rejected', code: 409 });
-    expect(await desktop.dispatch(retrySummary(prepared!))).toEqual(conflict);
+    expect(await desktop.dispatch(retryTask(prepared!))).toEqual(conflict);
     expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
     expect(await readFile(file, 'utf8')).toBe(changed);
     expect(f.launches).not.toHaveBeenCalled();
@@ -455,9 +455,9 @@ async function submitRequest(definitionId = 'flow') {
   };
 }
 
-function retrySummary(ledger: StandaloneRunLedger, index = 2) {
+function retryTask(ledger: StandaloneRunLedger, index = 2) {
   const item = ledger.workItems[index]!;
-  return { action: 'retrySummary', definitionId: ledger.scope.definitionId, runId: ledger.runId, workItemId: item.id,
+  return { action: 'retryTask', definitionId: ledger.scope.definitionId, runId: ledger.runId, workItemId: item.id,
     operationId: randomUUID(), expectedRunRevision: ledger.revision, expectedWorkItemRevision: item.revision,
   } satisfies StandaloneBatchCommand;
 }
@@ -830,8 +830,25 @@ describe('ACB.10 桌面正式汇总', () => {
     await f.grant.drain();
     const failed = await run.read();
     expect(failed.workItems[2]).toMatchObject({ status: 'revision', machineReceipt: { status: 'rework' } });
-    return { f, run, failed, command: retrySummary(failed) };
+    return { f, run, failed, command: retryTask(failed) };
   }
+
+  it('分发失败通过同一条任务命令重试一次，不需要集合交接凭证', async () => {
+    const f = await install(1, 1);
+    f.launches.mockRejectedValueOnce(new Error('助手暂时无法启动'));
+    const run = await submitRequest();
+    await f.grant.drain();
+    const failed = await run.read();
+    expect(failed.workItems[0]!.status).toBe('revision');
+    const command = retryTask(failed, 0);
+    expect(await desktop.dispatch(command)).toEqual(run.result);
+    expect(await desktop.dispatch(command)).toEqual(run.result);
+    const done = await run.read();
+    expect(done.workItems[0]!.status).toBe('completed');
+    expect(done.workItems[0]!.workerAttempts).toHaveLength(2);
+    expect(f.scans()).toBe(1);
+    expect(f.starts).toEqual([]);
+  });
 
   it('C7 重启、查看、推进都不重跑，两个窗口重试及原操作重放只增加一次汇总', async () => {
     const { f, run, failed, command } = await failedSummary();
@@ -842,7 +859,7 @@ describe('ACB.10 桌面正式汇总', () => {
     expect(await run.read()).toEqual(failed);
     const { dispatch } = desktop;
     for (const invalid of [
-      retrySummary(failed, 0), retrySummary(failed, 1), { ...command, workItemId: 'other:reporter' },
+      retryTask(failed, 0), retryTask(failed, 1), { ...command, workItemId: 'other:reporter' },
       { ...command, definitionId: 'ordinary' }, { ...command, expectedRunRevision: failed.revision - 1 },
       { ...command, expectedWorkItemRevision: command.expectedWorkItemRevision - 1 },
       { ...command, operationId: failed.workItems[2]!.claimOperationId },
@@ -861,7 +878,7 @@ describe('ACB.10 桌面正式汇总', () => {
     expect(await dispatch(command)).toEqual(run.result);
     expect(await dispatch({ ...command, expectedRunRevision: done.revision })).toEqual(conflict);
     expect(await dispatch({ ...command, expectedWorkItemRevision: done.workItems[2]!.revision })).toEqual(conflict);
-    expect(await dispatch(retrySummary(done))).toEqual(conflict);
+    expect(await dispatch(retryTask(done))).toEqual(conflict);
     expect(await run.disk()).toEqual(saved);
     expect(f.launches.mock.calls.map(([, agent]) => agent)).toEqual([
       'dispatcher', 'modeler', 'modeler', 'reporter', 'reporter',
@@ -876,8 +893,8 @@ describe('ACB.10 桌面正式汇总', () => {
     const { f, run, command } = await failedSummary({ authorizeRun: () => allowed });
     const saved = await run.disk();
     const { dispatch, invoke, home } = desktop;
-    const retry = facade.StandaloneBoardHost.prototype.retrySummary;
-    const calls = vi.spyOn(facade.StandaloneBoardHost.prototype, 'retrySummary');
+    const retry = facade.StandaloneBoardHost.prototype.retryTask;
+    const calls = vi.spyOn(facade.StandaloneBoardHost.prototype, 'retryTask');
     for (const invalid of [
       { ...command, action: 'retry' }, { ...command, operationId: '../bad' }, { ...command, expectedRunRevision: -1 },
       { ...command, expectedWorkItemRevision: 0.5 }, { ...command, expectedWorkItemRevision: undefined },
@@ -944,7 +961,7 @@ describe('ACB.10 桌面正式汇总', () => {
     const failed = await reader.recordStandaloneWorkerFailure({ ...target, operationId: 'failure',
       claimOperationId: 'first', reason: '未能生成文件', expectedRunRevision: claim.revision,
       expectedWorkItemRevision: claim.workItems[0]!.revision });
-    const command = retrySummary(failed, 0);
+    const command = retryTask(failed, 0);
     const { dispatch } = desktop;
     expect(await dispatch(command)).toEqual({ status: 'ordinary' });
     expect(await dispatch({ ...command, runId: 'missing' })).toEqual(conflict);
@@ -962,8 +979,8 @@ describe('ACB.10 桌面正式汇总', () => {
     const waiting = await run.read();
     const parent = waiting.workItems[1]!;
     expect(parent.status).toBe('waiting_hitl');
-    expect(await desktop.dispatch(retrySummary(waiting))).toEqual(conflict);
-    expect(await desktop.dispatch(retrySummary(waiting, 1))).toEqual(conflict);
+    expect(await desktop.dispatch(retryTask(waiting))).toEqual(conflict);
+    expect(await desktop.dispatch(retryTask(waiting, 1))).toEqual(conflict);
     const store = await executionStore(f.dependencies);
     const decision = {
       definitionId: 'review', runId: waiting.runId, workItemId: parent.id, operationId: randomUUID(),
@@ -1904,7 +1921,7 @@ describe('ACB8-T4 主进程自动安装', () => {
     }
     const { definitionId, runId, workItemId, itemId } = reconcile(original);
     expect(await desktop.dispatch({ action: 'itemHistory', definitionId, runId, workItemId, itemId }))
-      .toMatchObject({ status: 'available', attempts: [{ status: 'unknown' }] });
+      .toMatchObject({ status: 'available', executorMismatch: true, attempts: [{ status: 'unknown' }] });
     expect(await desktop.dispatch(reconcile(original))).toEqual(denied);
     await grant.drain();
     await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });

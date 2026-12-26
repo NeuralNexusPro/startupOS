@@ -22,11 +22,11 @@ const sessionId = 'acb-12345678901234567890123456789012';
 const selection = { ...scope, ...agent, expectedSessionId: sessionId };
 const source = { sessionId, toolName: 'build_model', toolCallId: 'call-2' };
 const url = `/api/sandbox/apps/agents/artist/viewer?project=house&build=v2&artifact=model&session=${sessionId}`;
-const preview: WorkerSessionPreview = {
+const preview = {
   version: '1.0', target: 'originos-conversation-sidebar', actionId: 'model', action: 'open', source,
   view: { kind: 'artifact', viewId: 'viewer', title: '原模型', url,
     artifact: { mediaType: 'model/gltf-binary', projectId: 'house', buildId: 'v2', artifactId: 'model' } },
-};
+} satisfies WorkerSessionPreview;
 const message = (sequence: number, content: string): WorkerSessionEvent => ({
   type: 'message', role: 'assistant', timestamp: 1000, sequence, content,
 });
@@ -128,7 +128,69 @@ it('ACB.6-C2 reopens the original build twice through dedicated desktop reads wi
   expect(web).not.toHaveBeenCalled();
 });
 
-it('ACB.6-C2 uses the 400 × 300 host width, mounting the model only on demand and releasing it on return', async () => {
+it('opens an Agent page for the selected run without fetching any attachment', async () => {
+  const viewer = `/api/sandbox/apps/agents/artist/viewer?runId=${scope.runId}`;
+  const presentation = { ...preview, view: { kind: 'page', viewId: 'report', title: '执行报告', url: viewer } };
+  web.mockResolvedValueOnce(reply({ ...page, events: [page.events[0], { ...tool, presentation }] }));
+  render(view());
+  await tick();
+  expect(screen.getByText('工作台 · 执行报告')).toBeVisible();
+  expect(screen.getByTitle('执行报告')).toHaveAttribute('src', viewer);
+  expect(screen.getByText('已读取图纸')).toBeVisible();
+  expect(web).toHaveBeenCalledOnce();
+});
+
+it.each(['当前唯一文件', '多个同类型文件', '提交状态不符'] as const)('已提交图片只按当前授权读取和刷新 · %s', async scenario => {
+  vi.setSystemTime(1800000000000);
+  const itemId = `item-${'1'.repeat(64)}`;
+  const buildId = 'edition-2';
+  const artifact = { mediaType: 'image/png', artifactId: 'cover', projectId: 'catalog', buildId };
+  const viewer = `/api/sandbox/apps/agents/artist/viewer?project=${artifact.projectId}&build=${buildId}&artifact=${artifact.artifactId}&session=${sessionId}`;
+  const presentation = { ...preview, view: { ...preview.view, url: viewer, artifact } };
+  const read = vi.fn().mockResolvedValue({ ...page, scope: { ...scope, itemId },
+    executionSession: { ...page.executionSession, itemId }, events: [{ ...tool, presentation }] });
+  const expiresAt = Date.now() + 60000;
+  const file = { displayName: 'cover.png', ref: `delivery-${expiresAt}-${'a'.repeat(64)}`, expiresAt,
+    bytes: 4, digest: 'd'.repeat(64), state: 'candidate', revision: 2, artifactDisplay: 'default' };
+  const other = { ...file, displayName: 'other.png', ref: `delivery-${expiresAt}-${'b'.repeat(64)}` };
+  const inventory = {
+    当前唯一文件: [file, { ...other, displayName: 'note.txt' }],
+    多个同类型文件: [file, other],
+    提交状态不符: [{ ...file, state: 'accepted' }],
+  }[scenario];
+  const files = vi.fn(async ({ action }) => action === 'list' ? { status: 'available', files: inventory }
+    : { status: 'available', file, bytes: new Uint8Array([137, 80, 78, 71]) });
+  vi.stubGlobal('electron', { collaboration: { readStandaloneWorkerSession: read, readStandaloneDeliverables: files } });
+  const revoke = vi.fn();
+  vi.stubGlobal('URL', class extends URL {
+    static override createObjectURL = vi.fn().mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second');
+    static override revokeObjectURL = revoke;
+  });
+  render(<WorkerSessionView selection={{ ...selection, itemId }} title="历史图片" item={{ name: '原图', status: 'submitted' }} onBack={onBack} />);
+  await tick();
+  const query = { definitionId: scope.definitionId, runId: scope.runId, workItemId: scope.workItemId,
+    itemId, workerBuild: { attemptId: scope.attemptId, buildId } };
+  if (scenario !== '当前唯一文件') {
+    expect(files.mock.calls).toEqual([[{ action: 'list', query }]]);
+    expect(frame()).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent('无法核对工件');
+    return;
+  }
+  expect(files.mock.calls).toEqual([[{ action: 'list', query }], [{ action: 'file', query: { ...query, ref: file.ref, purpose: 'preview' } }]]);
+  expect(frame()).toHaveAttribute('src', viewer);
+  expect(frame()).toHaveAttribute('data-worker-artifact', 'blob:first');
+  fireEvent.click(button('刷新当前视图'));
+  await tick();
+  expect(revoke).toHaveBeenCalledWith('blob:first');
+  expect(frame()).toHaveAttribute('data-worker-artifact', 'blob:second');
+  files.mockRejectedValueOnce(new Error('revoked'));
+  await tick(3000);
+  expect(frame()).toBeNull();
+  expect(revoke).toHaveBeenCalledWith('blob:second');
+  expect(screen.getByRole('alert')).toHaveTextContent('无法核对工件');
+});
+
+it('ACB.6-C2 uses the 400 × 300 host width, opening the viewer first and releasing it on return', async () => {
   vi.useRealTimers();
   const user = userEvent.setup();
   const disconnect = vi.fn();
@@ -142,7 +204,9 @@ it('ACB.6-C2 uses the 400 × 300 host width, mounting the model only on demand a
   });
   web.mockResolvedValueOnce(reply(page));
   const root = render(view());
-  await screen.findByText('已读取图纸');
+  await screen.findByTitle('原模型');
+  expect(button('工作台')).toHaveAttribute('aria-pressed', 'true');
+  await user.click(button('会话'));
   expect(frame()).toBeNull();
   expect(button('会话')).toHaveAttribute('aria-pressed', 'true');
   button('工作台').focus();
@@ -225,14 +289,15 @@ it.each([
   ['another agent', { ...preview, view: { ...preview.view, url: url.replace('artist', 'other') } }],
   ['replaced build', { ...preview, view: { ...preview.view, url: url.replace('v2', 'other') } }],
   ['missing viewer URL', { ...preview, view: { ...preview.view, url: undefined } }],
-  ['missing build', { ...preview, view: { ...preview.view, url: url.replace('&build=v2', ''),
-    artifact: { ...preview.view.artifact, buildId: undefined } } }],
-  ['non-model file', { ...preview, view: { ...preview.view, artifact: { ...preview.view.artifact, mediaType: 'text/html' } } }],
+  ['unexpected parameter', { ...preview, view: { ...preview.view, url: url + '&other=secret' } }],
+  ['malformed media type', { ...preview, view: { ...preview.view, artifact: { ...preview.view.artifact, mediaType: 'invalid' } } }],
+  ['different run', { ...preview, view: { kind: 'page', title: '页面', viewId: 'page',
+    url: '/api/sandbox/apps/agents/artist/viewer?runId=other' } }],
 ] as const)('ACB.6-C5 keeps the authorized transcript without opening a %s', async (_scenario, presentation) => {
   web.mockResolvedValueOnce(reply({ ...page, events: [page.events[0], { ...tool, presentation }] }));
   render(view());
   await tick();
-  expect(screen.getByText(/无法打开本次模型/)).toBeVisible();
+  expect(screen.queryByRole('complementary', { name: '会话工作台' })).toBeNull();
   expect(screen.getByText('已读取图纸')).toBeVisible();
   expect(screen.getByText('已完成')).toBeVisible();
   expect(frame()).toBeNull();
@@ -257,11 +322,11 @@ it.each(['timeout', 'error', 'missing sandbox app', 'redirect'])('ACB.6-C2/C5 ha
     }
     fireEvent.load(original);
   }
-  expect(screen.getByRole('alert')).toHaveTextContent('无法打开本次模型');
+  expect(screen.getByRole('alert')).toHaveTextContent('视图暂时不可用');
   expect(screen.getByText('已读取图纸')).toBeVisible();
   expect(frame()).toBeNull();
   const count = web.mock.calls.length;
-  fireEvent.click(button('刷新模型预览'));
+  fireEvent.click(button('刷新当前视图'));
   expect(frame()).toHaveAttribute('src', url);
   expect(web).toHaveBeenCalledTimes(count);
   fireEvent.load(frame()!);
@@ -329,7 +394,7 @@ it('renders the Agent chat frame, task, public steps and outcome in order withou
     taskTitle="按图纸并发建模" item={{ name, status: 'failed', reason: '未取得完整模型和质量回执。' }} onBack={onBack} />);
   await tick();
   const list = screen.getByRole('region', { name: '公开执行记录' });
-  expect(list).toHaveTextContent(/按图纸并发建模.*核对 CAD 图纸.*已读取图纸.*核对 CAD 图纸.*调用结束.*本次执行失败.*未取得完整模型/);
+  expect(list).toHaveTextContent(/按图纸并发建模.*engine3d_review_cad.*已读取图纸.*engine3d_review_cad.*已完成.*本次执行失败.*未取得完整模型/);
   expect(list.querySelector('.animate-spin')).toBeNull();
   expect(screen.getByText('只读')).toHaveClass('text-secondary-foreground');
   expect(screen.getByRole('banner')).toHaveClass('bg-card', 'text-card-foreground');
@@ -345,7 +410,7 @@ it('keeps the task visible when a legacy item has only a single started event', 
     item={{ name: '示例.dwg', status: 'running' }} onBack={onBack} />);
   await tick();
   expect(screen.getByText('示例.dwg')).toBeVisible();
-  expect(screen.getByText('图纸三维建模')).toBeVisible();
+  expect(screen.getByText('build_model_item')).toBeVisible();
   expect(screen.getByText(/正在等待下一条进度/)).toBeVisible();
   expect(screen.queryByText(/已完成|已提交/)).toBeNull();
 });

@@ -80,7 +80,7 @@ export {
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
 export {
   launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun,
-  retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
+  retryStandaloneTask, type StandaloneTaskRetryRequest,
   isStandaloneItemHistoryQuery, readStandaloneItemHistory,
   type StandaloneItemHistoryQuery, type StandaloneItemHistoryEntry, type StandaloneItemHistoryResult,
   type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,

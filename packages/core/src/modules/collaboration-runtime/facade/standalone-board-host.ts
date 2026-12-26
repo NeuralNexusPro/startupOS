@@ -9,7 +9,7 @@ import { CollaborationExecutionStore, type CollaborationExecutionDependencies } 
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
 import {
   advanceStandaloneBoardRun, inspectBoardBatch, launchStandaloneBoardRun, notifyStandaloneItemIssues, reconcileStandaloneBoardItem,
-  recoveryCommands, recoveryTarget, retryStandaloneBatchSummary, type StandaloneSummaryRetryRequest,
+  recoveryCommands, recoveryTarget, retryStandaloneTask, type StandaloneTaskRetryRequest,
   type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
 } from './standalone-board';
 import {
@@ -248,9 +248,10 @@ export class StandaloneBoardHost {
   }
 
   /** Same trusted ports as initial execution, but only the requested failed delivery may run. */
-  async retrySummary(input: StandaloneSummaryRetryRequest): Promise<StandaloneRunLedger> {
+  async retryTask(input: StandaloneTaskRetryRequest): Promise<StandaloneRunLedger> {
     this.ensureOpen();
-    const work = retryStandaloneBatchSummary(this.store, input, this.root, this.options.ports);
+    this.assertDispatchReady?.();
+    const work = retryStandaloneTask(this.store, input, this.root, this.options.ports);
     this.tasks.add(work);
     try { return await work; }
     finally { this.tasks.delete(work); }

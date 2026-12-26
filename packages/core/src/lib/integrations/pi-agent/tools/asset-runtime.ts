@@ -2,6 +2,7 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 import type { TSchema } from '@sinclair/typebox';
+import { workerInputsFor } from './worker-inputs';
 import { ToolRegistry } from './registry';
 import { currentToolCall, runManagedOperation } from './execution-scope';
 import { fileTools } from './file-tools';
@@ -12,7 +13,10 @@ import { getAgentsDataDir, getDataRoot } from '../../../paths';
 import { parse } from 'yaml';
 
 interface AssetToolRuntime {
-  createTools(context: { agentBaseDir: string; dataRoot: string; hostRequire: NodeRequire }): Promise<ToolRegistration[]>;
+  createTools(context: {
+    agentBaseDir: string; dataRoot: string; hostRequire: NodeRequire;
+    getWorkerInputs?: () => ReturnType<typeof workerInputsFor>;
+  }): Promise<ToolRegistration[]>;
 }
 
 export interface ItemAgentWorkspace {
@@ -84,6 +88,7 @@ async function loadFromDefinition(
   const registry = new ToolRegistry();
   const tools = await runtime.createTools({
     agentBaseDir: item?.agentBaseDir ?? root, dataRoot: item?.dataRoot ?? getDataRoot(), hostRequire,
+    ...(!item ? { getWorkerInputs: () => workerInputsFor(root) } : {}),
   });
   const allowed = Array.isArray(config['allowedTools']) ? config['allowedTools'].filter((name): name is string => typeof name === 'string') : [];
   for (const tool of tools) {

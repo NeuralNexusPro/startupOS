@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto';
-import { link, mkdir, readFile, readdir, rename, symlink, truncate, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, readdir, rename, symlink, truncate, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -364,6 +364,35 @@ describe('原行查看，不要求下游观察权', () => {
       readStandaloneDeliverableFile(access, { ...query, ref: selected.files[i]!.ref, purpose });
     return { files: selected.files, read };
   }
+
+  it('下载已拆除硬链接的导出文件时仍绑定原提交并在读取后再验证一次', async () => {
+    const { access, query, store } = await submitFirstRow(await fixture(1));
+    const { request, file } = await select(access, query);
+    const ledger = await store.inspectStandaloneRun(query.definitionId, query.runId);
+    const receipt = ledger.workItems[1]!.batch!.items[0]!.workerAttempts![0]!.submission!.receipt;
+    const output = receipt.outputs[0]!;
+    const target = path.join(await itemOutputDirectory(root, receipt.source), output.ref);
+    const detach = async () => {
+      const copy = path.join(root, randomUUID());
+      await link(target, copy);
+      await unlink(copy);
+    };
+    await detach();
+    expect(await readStandaloneDeliverableFile(access, request)).toEqual(unavailable);
+    const st = await lstat(target, { bigint: true });
+    const version = sha(JSON.stringify([target, st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].map(String)));
+    const dir = path.join(root, '.collaboration-file-repairs');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(dir, output.version),
+      sha(JSON.stringify(['detached-export-v1', output.version, version, file.digest])), { mode: 0o600, flag: 'wx' });
+    const result = await readStandaloneDeliverableFile(access, { ...request, purpose: 'download' });
+    expect(result.status === 'available' && sha(Buffer.from(result.bytes))).toEqual(file.digest);
+    const authorize = vi.fn().mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+      await detach();
+      return true;
+    });
+    expect(await readStandaloneDeliverableFile({ ...access, authorize }, request)).toEqual(unavailable);
+  });
 
   it.each(['html', 'markdown', 'default', undefined] as const)('仅将原行的显式偏好 %s 用于匹配的文件', async display => {
     const outputs = { '页面.HTM': html, '说明.markdown': '# 原行说明', '模型.glb': 'glb', '附件.html ': html };

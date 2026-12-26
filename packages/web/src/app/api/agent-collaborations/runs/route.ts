@@ -114,13 +114,14 @@ function launchFailureStatus(error: unknown): number {
 async function postBatchCommand(request: Request, command: BoardBatchCommand): Promise<NextResponse> {
   if (new URL(request.url).search) { return NextResponse.json({ error: '批量操作参数无效' }, { status: 400 }); }
   const userId = localWorkerUser(request);
-  if (!userId || (command.action === 'retrySummary' && !request.headers.has('origin'))) {
+  const retry = command.action === 'retryTask';
+  if (!userId || (retry && !request.headers.has('origin'))) {
     return NextResponse.json({ error: '无权操作该批次' }, { status: 403 });
   }
   try {
     const result = await controlBoardBatch(command, userId);
     if (!result) { return NextResponse.json({ error: '批量协作宿主暂不可用' }, { status: 503 }); }
-    if (result === 'ordinary' || command.action === 'retrySummary') {
+    if (result === 'ordinary' || retry) {
       return NextResponse.json(result === 'ordinary' ? { status: 'ordinary' } : {
         status: 'accepted', definitionId: result.ledger.scope.definitionId, runId: result.ledger.runId,
         definitionVersion: result.ledger.definitionVersion,

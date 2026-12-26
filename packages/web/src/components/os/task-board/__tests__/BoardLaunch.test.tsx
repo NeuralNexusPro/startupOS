@@ -41,7 +41,7 @@ const task = {
   acceptance: { approverName: '用户', question: '提纲是否通过？' }, output: '**晨雾**', createdAt: '2026-12-03T00:00:00Z',
 };
 const retry = {
-  ...ref, action: 'retrySummary', workItemId: task.id, operationId: expect.any(String),
+  ...ref, action: 'retryTask', workItemId: task.id, operationId: expect.any(String),
   expectedRunRevision: task.standalone.runRevision, expectedWorkItemRevision: task.standalone.workItemRevision,
 };
 const run = { ...ref, taskTitle: '清晨短文', requestId: 'req', name: '写作', createdAt: task.createdAt, definitionVersion: 1,
@@ -57,7 +57,12 @@ function mockBoard(board: unknown = empty, custom?: (url: string, init?: Request
     if (init?.body) {requests.push(JSON.parse(String(init.body)) as Record<string, unknown>);}
     const override = custom?.(url, init);
     if (override) {return override;}
-    if (init?.method === 'POST' && requests.at(-1)?.['action'] === 'retrySummary') {return reply({ status: 'ordinary' });}
+    if (init?.method === 'POST' && requests.at(-1)?.['action'] === 'retryTask') {return reply({ status: 'ordinary' });}
+    if (init?.method === 'PATCH' && requests.at(-1)?.['action'] === 'execute') {
+      return reply({ data: { ...ledger.data, workItems: [
+        { id: task.id, status: 'completed', dependsOn: [] }, { id: 'draft', status: 'pending', dependsOn: [task.id] },
+      ] } });
+    }
     if (url.includes('view=launchable')) {return reply({ data: published });}
     if (url.includes('/runs')) {return reply(ledger);}
     if (url.includes('runId=')) {return reply(detail);}
@@ -326,6 +331,19 @@ describe('重新进入看板', () => {
     expect(requests).toHaveLength(3);
   });
 
+  it('任务超时但宿主未允许重试时只显示执行状态', async () => {
+    const overdue = { ...task, status: 'running', standalone: {
+      ...task.standalone, canRetry: false, leaseExpiresAt: '2000-01-01T00:00:00Z',
+    } };
+    mockBoard(empty, url => url.includes('runId=') ? reply({ ...detail, standaloneRuns: [{ ...run, tasks: [overdue] }] }) : undefined);
+    render(<SupervisorTaskBoardWindow initialRun={ref} />);
+    await screen.findByText('执行状态待确认');
+    fireEvent.click(screen.getByText('查看详情'));
+    expect(await screen.findByText(/尚未确认执行是否结束/)).toBeVisible();
+    expect(screen.queryByLabelText('任务重试')).toBeNull();
+    expect(requests).toEqual([]);
+  });
+
   it('requires explicit execution for an expired task instead of advancing or reclaiming it on read', async () => {
     const overdue = { ...task, status: 'running', standalone: { ...task.standalone, leaseExpiresAt: '2000-01-01T00:00:00Z' } };
     mockBoard(empty, url => url.includes('runId=') ? reply({ ...detail, standaloneRuns: [{ ...run, tasks: [overdue] }] }) : undefined);
@@ -515,7 +533,7 @@ describe('协作目录和主任务', () => {
 
 describe('ACB.9 后台批次', () => {
   const batch = { data: { ...ledger.data, scope: { ...ledger.data.scope, kind: 'agent-collaboration' },
-    workItems: [{ execution: { mode: 'forEach', maxConcurrency: 4 } }] } };
+    workItems: [{ id: 'run1:model', dependsOn: [], execution: { mode: 'forEach', maxConcurrency: 4 } }] } };
   const accepted = { status: 'accepted', ...ref, definitionVersion: 1 };
   const host = window as Window & { electron?: unknown };
   type Command = { action: string };
@@ -531,14 +549,15 @@ describe('ACB.9 后台批次', () => {
   afterEach(() => { delete host.electron; vi.useRealTimers(); });
 
   it.each(['Web', '桌面'])('ACB.10-C7 %s 重试只提交打开详情时的版本，受理后只读刷新', async mode => {
-    const failed = { ...task, id: 'run1:report', status: 'revision', acceptance: undefined, dependsOn: ['run1:model'] };
+    const failed = { ...task, id: 'run1:report', status: 'revision', acceptance: undefined, dependsOn: ['run1:model'],
+      standalone: { ...task.standalone, canRetry: true } };
     const dispatch = vi.fn(async () => accepted);
     if (mode === '桌面') {host.electron = bridge(dispatch);}
     let updated = false;
     const api = mockBoard(empty, (url, init) => {
       if (init?.method === 'POST') {return reply(accepted);}
       if (url.includes('/runs?')) {
-        return reply({ data: { ...batch.data, revision: 11, workItems: [...batch.data.workItems, { id: failed.id, revision: 9 }] } });
+        return reply({ data: { ...batch.data, revision: 11, workItems: [...batch.data.workItems, { id: failed.id, revision: 9, status: 'completed', dependsOn: failed.dependsOn }] } });
       }
       if (url.includes('runId=')) {
         const live = updated ? { ...failed, title: '新版汇总',
@@ -558,6 +577,29 @@ describe('ACB.9 后台批次', () => {
     expect(dispatch.mock.calls).toEqual(mode === '桌面' ? [[expected]] : []);
     expect(requests).toEqual(mode === 'Web' ? [expected] : []);
     expect(api).toHaveBeenCalledWith('/api/agent-collaborations/runs?definitionId=a&runId=run1', { cache: 'no-store' });
+  });
+
+  it.each(['Web', '桌面'])('%s 批量后的普通中间节点重试通过，继续调度后继节点', async mode => {
+    const failed = { ...task, id: 'run1:convert', status: 'revision', acceptance: undefined,
+      standalone: { ...task.standalone, canRetry: true } };
+    const dispatch = vi.fn(async (_command: Command) => accepted);
+    if (mode === '桌面') {host.electron = bridge(dispatch);}
+    const data = { ...batch.data, revision: 11, workItems: [
+      ...batch.data.workItems, { id: failed.id, revision: 9, status: 'completed', dependsOn: ['run1:model'] },
+      { id: 'run1:publish', status: 'pending', dependsOn: [failed.id] },
+    ] };
+    mockBoard(empty, (url, init) => {
+      if (init?.method === 'POST') {return reply(accepted);}
+      if (url.includes('/runs')) {return reply({ data });}
+      if (url.includes('runId=')) {return reply({ ...detail, standaloneRuns: [{ ...run, tasks: [failed] }] });}
+      return undefined;
+    });
+    render(<SupervisorTaskBoardWindow initialRun={ref} />);
+    fireEvent.click(await screen.findByText('查看详情'));
+    click('重试此任务');
+    const commands = [{ ...retry, workItemId: failed.id }, { action: 'advance', ...ref }];
+    await waitFor(() => expect(mode === '桌面' ? dispatch.mock.calls.map(call => call[0]) : requests).toEqual(commands));
+    if (mode === '桌面') {expect(requests).toEqual([]);}
   });
 
   it('Web 受理后不重复推进，手动继续仍可发送命令', async () => {

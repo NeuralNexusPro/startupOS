@@ -1,6 +1,5 @@
 import {
-  parseSessionPresentationAction, validateSessionPresentationNavigation,
-  type SessionPresentationAction, type SessionPresentationArtifactView,
+  parseWorkerPresentation, type WorkerPresentation,
 } from '@originos/core/lib/features/agent/presentation';
 import { isElectron } from '@originos/core/lib/integrations/electron/env';
 
@@ -12,7 +11,7 @@ type Page = Extract<StandaloneWorkerSessionResult, { status: 'available' }>;
 type ExecutionSession = Page['executionSession'];
 export type WorkerSessionScope = Page['scope'];
 export type WorkerSessionEvent = StandaloneWorkerSessionEvent;
-export type WorkerSessionPreview = SessionPresentationAction & { view: SessionPresentationArtifactView };
+export type WorkerSessionPreview = WorkerPresentation;
 
 /** Agent and session expectations are local checks only. Never forward them to either host. */
 export interface WorkerSessionSelection extends WorkerSessionScope {
@@ -96,36 +95,8 @@ function matches(page: Page, scope: WorkerSessionSelection, sessionId?: string):
     && (sessionId === undefined || session.sessionId === sessionId);
 }
 
-function previewFor(
-  event: Extract<WorkerSessionEvent, { type: 'tool' }>, session: ExecutionSession,
-): WorkerSessionPreview | undefined {
-  const { presentation, toolCallId, toolName } = event;
-  if (event.state !== 'completed' || presentation?.source?.sessionId !== session.sessionId) { return; }
-  const parsed = parseSessionPresentationAction({ presentationAction: presentation }, {
-    sessionId: session.sessionId, toolCallId, toolName,
-  });
-  if (parsed.status !== 'valid' || parsed.action.view.kind !== 'artifact') { return; }
-  const { view } = parsed.action;
-  const route = `/api/sandbox/apps/agents/${encodeURIComponent(session.agentId)}/viewer`;
-  if (view.url !== undefined) {
-    if (!view.url.startsWith(`${route}?`) || view.url.includes('#')) { return; }
-    const params = new URLSearchParams(view.url.slice(route.length + 1));
-    const allowed = new Map([
-      ['project', view.artifact.projectId], ['build', view.artifact.buildId],
-      ['artifact', view.artifact.artifactId], ['session', session.sessionId],
-    ]);
-    for (const [key, value] of params) {
-      if (params.getAll(key).length !== 1 || allowed.get(key) !== value) { return; }
-    }
-  }
-  const navigation = validateSessionPresentationNavigation(parsed.action, {
-    currentOrigin: window.location.origin, sameOriginRoutes: [route], loopbackServices: [], workspaceEntries: [],
-  });
-  return navigation.ok ? { ...parsed.action, view } : undefined;
-}
-
 /** Keep only public event fields. A bad optional receipt must not hide the authorized transcript. */
-function publicEvent(event: WorkerSessionEvent, session: ExecutionSession): WorkerSessionEvent | undefined {
+function publicEvent(event: WorkerSessionEvent, session: ExecutionSession, runId: string): WorkerSessionEvent | undefined {
   const { sequence, timestamp } = event;
   if (!Number.isFinite(timestamp)) { return; }
   if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') {
@@ -134,12 +105,14 @@ function publicEvent(event: WorkerSessionEvent, session: ExecutionSession): Work
   if (event.type !== 'tool' || typeof event.toolCallId !== 'string' || typeof event.toolName !== 'string'
     || !['started', 'working', 'completed', 'failed'].includes(event.state)) { return; }
   const { toolCallId, toolName, state } = event;
-  const presentation = previewFor(event, session);
+  const presentation = state === 'completed' ? parseWorkerPresentation(event.presentation, {
+    sessionId: session.sessionId, agentId: session.agentId, runId, toolCallId, toolName,
+  }, window.location.origin) : undefined;
   return { type: 'tool', sequence, timestamp, toolCallId, toolName, state, ...(presentation ? { presentation } : {}) };
 }
 
 function hasPreview(event: WorkerSessionEvent): event is WorkerSessionEvent & { presentation: WorkerSessionPreview } {
-  return event.type === 'tool' && event.presentation?.view.kind === 'artifact';
+  return event.type === 'tool' && !!event.presentation && event.presentation.view.kind !== 'workspace';
 }
 
 function newEvents(after: number, page: Page): WorkerSessionEvent[] | undefined {
@@ -150,7 +123,7 @@ function newEvents(after: number, page: Page): WorkerSessionEvent[] | undefined 
   for (const event of page.events) {
     if (!Number.isSafeInteger(event?.sequence) || event.sequence < 1 || event.sequence > nextCursor) { return; }
     if (event.sequence <= after || fresh.has(event.sequence)) { continue; }
-    const projected = publicEvent(event, executionSession);
+    const projected = publicEvent(event, executionSession, page.scope.runId);
     if (!projected) { return; }
     fresh.set(event.sequence, projected);
   }

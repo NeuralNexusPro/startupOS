@@ -121,6 +121,27 @@ function presentation(sessionId: string, toolCallId = 'build', agent = 'artist')
 }
 
 describe('standalone Worker public history', () => {
+  it('ACB.6-C2 keeps the run-bound page through a real Worker session save and read', async () => {
+    const f = await fixture();
+    const source = { sessionId: f.sessionId(), toolCallId: 'publish', toolName: 'show_report' };
+    const action = {
+      ...presentation(f.sessionId()), source,
+      view: { kind: 'page', viewId: 'report', title: '质量报告',
+        url: `/api/sandbox/apps/agents/artist/viewer?runId=${f.ledger.runId}` },
+    };
+    const { prompt } = model(async emit => {
+      emit({ type: 'tool_execution_end', ...source, isError: false, result: { presentationAction: action } });
+      return '已完成';
+    });
+    await f.run();
+    const before = await snapshot();
+    expect(await f.read()).toMatchObject({ status: 'available', events: [
+      { type: 'tool', state: 'completed', presentation: action }, { type: 'message', content: '已完成' },
+    ] });
+    expect(await snapshot()).toEqual(before);
+    expect(prompt).toHaveBeenCalledOnce();
+  });
+
   it('ACB.6-C1 reads two public events while prompt is blocked, and drains the final receipt exactly once', async () => {
     const f = await fixture();
     const started = Promise.withResolvers<void>();

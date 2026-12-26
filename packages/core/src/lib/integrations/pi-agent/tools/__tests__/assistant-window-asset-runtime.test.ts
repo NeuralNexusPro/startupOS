@@ -1,11 +1,13 @@
 // @vitest-environment node
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadAssetTools } from '../asset-runtime';
 import { bindToolsToSession } from '../bind-session';
 import { getToolContext, getToolContextManager, setToolContext } from '../context';
+import { withWorkerInputs } from '../worker-inputs';
+import { changeManagedFile } from '../managed-file';
 import { getToolRegistry } from '../registry';
 
 // 模拟 Next 生产构建将静态导入的 createRequire 改写为空的 Webpack 上下文。
@@ -72,4 +74,64 @@ it('拒绝通过链接加载另一个助手的同名模块', async () => {
   const two = await fixture('two');
   await symlink(two, path.join(one, 'linked'), 'junction');
   await expect(loadAssetTools(one)).rejects.toThrow('inside its asset directory');
+});
+
+it('只允许当前助手在绑定的会话工具调用内访问上游输入', async () => {
+  const dir = await fixture('one');
+  await writeFile(path.join(dir, 'gate.cjs'), `
+    exports.createTools = async ({ getWorkerInputs }) => [{
+      name: 'private_gate', label: '读取', description: '读取输入', enabled: true, category: 'system',
+      parameters: { type: 'object', properties: {} },
+      async execute() {
+        const input = getWorkerInputs()?.collections[0];
+        if (!input) return { content: [], details: null };
+        await input.recheck();
+        input.manifest.items.pop();
+        return { content: [], details: input.recheck };
+      }
+    }];`);
+  const sessionId = 'A';
+  setToolContext(sessionId, { workingDirectory: dir });
+  setToolContext('B', { workingDirectory: dir });
+  const tools = await loadAssetTools(dir);
+  const [tool] = bindToolsToSession(tools, sessionId);
+  const [other] = bindToolsToSession(tools, 'B');
+  const manifest = { workItemId: 'source', items: ['one'] };
+  const input = { manifest, recheck: vi.fn(async () => {}), async readFile(): Promise<never> { throw new Error(); } };
+  const options = { sessionId, agentBaseDir: dir, runId: 'run', workItemId: 'deliver', artifactRoot: root, collections: [input] };
+  expect((await tool.execute('outside', {})).details).toBeNull();
+  await withWorkerInputs(options, async () => {
+    await expect(other.execute('wrong-session', {})).rejects.toThrow('授权已失效');
+    const result = await tool.execute('read', {});
+    const stale = result.details as () => Promise<void>;
+    await expect(stale()).rejects.toThrow('授权已失效');
+  });
+  await expect(withWorkerInputs({ ...options, agentBaseDir: root }, () => tool.execute('wrong-agent', {})))
+    .rejects.toThrow('授权已失效');
+  expect(manifest.items).toEqual(['one']);
+  expect(input.recheck).toHaveBeenCalledOnce();
+  expect((await tool.execute('after', {})).details).toBeNull();
+});
+
+it('普通任务可写约定文件，不能通过原路径、别名或删除父目录破坏上游交付', async () => {
+  const artifactRoot = path.join(root, 'run', 'artifacts');
+  const outputPath = path.join(artifactRoot, 'index.html');
+  const manifest = path.join(artifactRoot, 'manifest.json');
+  const alias = path.join(root, 'alias');
+  await mkdir(artifactRoot, { recursive: true });
+  await writeFile(manifest, 'original');
+  await symlink(artifactRoot, alias, 'junction');
+  const sessionId = 'ordinary';
+  setToolContext(sessionId, { workingDirectory: root });
+  const [operation] = bindToolsToSession([{ async execute() {
+    const target = (fullPath: string) => ({ fullPath, boundary: root, displayPath: fullPath });
+    for (const file of [manifest, path.join(alias, 'manifest.json'), path.dirname(artifactRoot)]) {
+      await expect(changeManagedFile(target(file), undefined, undefined, 'delete')).rejects.toThrow('约定的交付文件');
+    }
+    await changeManagedFile(target(outputPath), undefined, undefined, () => '<p>ok</p>');
+  } }], sessionId);
+  await withWorkerInputs({ sessionId, agentBaseDir: root, artifactRoot, runId: 'run', workItemId: 'task',
+    outputPath, collections: [] }, () => operation.execute());
+  expect(await readFile(outputPath, 'utf8')).toBe('<p>ok</p>');
+  expect(await readFile(manifest, 'utf8')).toBe('original');
 });

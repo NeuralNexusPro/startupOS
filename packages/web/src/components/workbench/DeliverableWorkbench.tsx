@@ -15,22 +15,11 @@ export const ReadOnlyMarkdown = ({ text }: { text: string }): React.ReactElement
     {text}
   </ReactMarkdown>;
 
-export type Preview = { kind: 'html' | 'markdown' | 'text'; content: string };
+export type Preview = { kind: 'html' | 'markdown'; content: string };
 
 export function previewContent(file: StandaloneDeliverable, bytes: Uint8Array): Preview | undefined {
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  if (file.artifactDisplay === 'default') {
-    // An authorized row can contain arbitrary tool output. Never infer an active format from its name.
-    const sample = bytes.subarray(0, 64 * 1024);
-    try {
-      const text = decoder.decode(sample, { stream: sample.length < bytes.length });
-      if (text && !text.includes('\0')) {
-        return { kind: 'text', content: sample.length === bytes.length ? text : `${text  }\n…（仅显示前 64 KiB）` };
-      }
-    } catch { /* Show a bounded byte sample instead. */ }
-    const hex = Array.from(bytes.subarray(0, 256), byte => byte.toString(16).padStart(2, '0')).join(' ');
-    return { kind: 'text', content: `二进制文件 · ${bytes.length} 字节（最多显示前 256 字节）\n${hex}` };
-  }
+  if (file.artifactDisplay === 'default') { return; }
   const text = decoder.decode(bytes);
   if (file.artifactDisplay === 'markdown') { return { kind: 'markdown', content: text }; }
   const content = staticReport(text);
@@ -83,8 +72,7 @@ export const DeliverableWorkbench = ({ file, preview, onBack }: Props): React.Re
         ? <iframe ref={frame} sandbox="" referrerPolicy="no-referrer" title={file.displayName} srcDoc={preview.content}
           className="min-h-0 w-full flex-1 border-0 bg-white" />
         : <article tabIndex={0} className="prose min-h-0 max-w-none flex-1 overflow-auto break-words p-4 dark:prose-invert">
-          {preview.kind === 'markdown' ? <ReadOnlyMarkdown text={preview.content} />
-            : <pre className="whitespace-pre-wrap break-all">{preview.content}</pre>}
+          <ReadOnlyMarkdown text={preview.content} />
         </article>}
     </div>
   </dialog>;

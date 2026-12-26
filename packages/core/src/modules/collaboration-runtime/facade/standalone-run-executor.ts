@@ -44,7 +44,7 @@ interface StandaloneExecutionInput {
   operationId: string;
   /** An automatic advance may only claim the pending attempt it originally saw. */
   pendingRevision?: number;
-  retrySummary?: boolean;
+  retryTask?: boolean;
   expectedRunRevision?: number;
   expectedWorkItemRevision?: number;
 }
@@ -113,8 +113,8 @@ async function runStandaloneWorkItem(
   const worker = isBatchDispatcher(before, item.id) ? batchWorker : ports.worker;
   if (!worker) throw new Error('缺少分发工具宿主授权');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
-  if (input.retrySummary && (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision
-    || item.status !== 'revision')) throw new CollaborationMutationConflictError('汇总状态或版本已变更');
+  if (input.retryTask && (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision
+    || item.status !== 'revision')) throw new CollaborationMutationConflictError('任务状态或版本已变更');
   const priorClaim = before.operations.find((operation) => operation.operationId === input.operationId);
   if (priorClaim?.kind === 'claim' && priorClaim.workItemId === item.id && item.status !== 'running') {
     return before;
@@ -159,7 +159,7 @@ async function runStandaloneWorkItem(
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return {
         name: dependency.outputArtifactRef, path: relative ? path.join(artifactRoot, relative) : undefined,
-        evidence: batches.length ? undefined : evidence,
+        evidence,
       };
     }));
     if (claimed.workItems.some(task => task.execution?.mode === 'forEach')) {
@@ -418,6 +418,19 @@ async function captureBatchItem(
       item: { assignedAgentId: step.agentId, agentType: step.agentType },
       sessionTask: isSessionHost(host) && questions ? {
         questions, displayName: row.displayName, signal: cancellation, shutdown,
+        async notifyInterruption({ questionId, question }) {
+          const batchItem = { workItemId, itemId, attemptId: claim.attemptId };
+          try {
+            await new NotificationManager(root).createNotification(
+              NotificationType.SYSTEM_MESSAGE, `协作任务 · 第 ${row.ordinal} 项等待你继续`, question,
+              { source: 'agent-collaboration', kind: 'batch-item-issue', definitionId, runId, workItemId,
+                activationTarget: { entryType: 'agent-collaboration', entryId: definitionId, runId, batchItem } },
+              { sessionId: runId, idempotencyKey: JSON.stringify(['item-interrupted', definitionId, runId, batchItem, questionId]) },
+            );
+          } catch {
+            console.warn('[agent-collaboration] 中断提醒写入失败，仍可在任务看板继续本项');
+          }
+        },
         artifactPath: step.artifactPath,
         // Board messages may also carry a whole-directory grant or a short batch reference.
         text: [

@@ -37,7 +37,7 @@ const empty = (): Response => json({ status: 'unavailable' });
 const button = (name: string | RegExp): HTMLElement => screen.getByRole('button', { name });
 const tick = async (): Promise<void> => { await act(async () => { await vi.advanceTimersByTimeAsync(3000); }); };
 
-function mount(): {
+function mount(reminder?: number): {
   open: () => Promise<void>; advance: () => void; items: BoardItem[];
   state: { confirmed: boolean; stopped: boolean; newer: boolean; denied: boolean };
   read: Mock<[StandaloneItemLocator, (AbortSignal | null)?], Promise<Response>>;
@@ -102,7 +102,7 @@ function mount(): {
     if (state.denied) { return new Response(null, { status: 403 }); }
     return Response.json({ projects: [], standaloneRuns: [run], taskCount: 1 });
   });
-  render(<SupervisorTaskBoardWindow initialRun={ref} />);
+  render(<SupervisorTaskBoardWindow initialRun={ref} initialItem={reminder ? locator(reminder) : undefined} />);
   async function open(): Promise<void> {
     // The stop count moves the card to the column for pending verification.
     const name = state.stopped ? /逐项校对.*取消中/ : /逐项校对/;
@@ -121,6 +121,19 @@ afterEach(() => {
 });
 
 describe('ACB.8 C8 原行应答', () => {
+  it('中断通知跳转到仍占用原会话的指定项，点击继续才发送一次回答', async () => {
+    const { read, send } = mount(2);
+    read.mockResolvedValue(json({ ...question(2), question: '模型输出达到长度上限',
+      options: [{ label: '继续执行', description: '保留进度' }] }));
+    send.mockResolvedValueOnce(accepted(2));
+    const resume = await screen.findByRole('button', { name: /继续执行 保留进度/ });
+    expect(screen.getByLabelText('第 2 项自定义回答')).toBeVisible();
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(resume);
+    await screen.findByText(/已回答/);
+    expect(send.mock.calls).toEqual([[{ ...locator(2), action: 'answerItemQuestion', questionId, answer: '继续执行' }]]);
+  });
+
   it('账本未换版也自动读到提问，单选只发一次，原尝试继续接下一问', async () => {
     const { open, read, send } = mount();
     read.mockResolvedValueOnce(empty());

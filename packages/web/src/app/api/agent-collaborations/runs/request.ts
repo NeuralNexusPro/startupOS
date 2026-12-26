@@ -31,7 +31,7 @@ export const batchCommand = z.discriminatedUnion('action', [
     attemptId: identifier, operationId: identifier, expectedItemRevision: revision,
   }).strict(),
   z.object({
-    action: z.literal('retrySummary'), ...target, workItemId: workItem, operationId: identifier,
+    action: z.literal('retryTask'), ...target, workItemId: workItem, operationId: identifier,
     expectedRunRevision: revision, expectedWorkItemRevision: revision,
   }).strict(),
 ]).refine(command => command.action === 'cancel' || matchesRun(command));

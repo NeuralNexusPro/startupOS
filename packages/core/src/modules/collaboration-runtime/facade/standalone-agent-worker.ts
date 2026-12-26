@@ -3,8 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
-import { deliverySummary } from './standalone-delivery-file';
-import { writeStandaloneSummary } from './standalone-batch-files';
+import { withWorkerInputs } from '../../../lib/integrations/pi-agent/tools/worker-inputs';
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
@@ -38,8 +37,6 @@ export interface StandaloneWorkerRequest extends WorkerOwner {
   }[];
   /** Trusted executor identity for a batch consumer, never taken from the board request. */
   readonly batchUserId?: string;
-  /** Supplied by the trusted execution port only for an authorized collection consumer. */
-  readonly summaryTool?: AgentTool;
   /** Await after launch and before prompting. Legacy injected workers may omit this handshake. */
   readonly onSessionStarted?: (sessionId: string) => Promise<void>;
 }
@@ -54,7 +51,7 @@ export interface StandaloneWorkerPort {
   execute(request: StandaloneWorkerRequest): Promise<StandaloneWorkerResult>;
 }
 
-export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest): string {
+export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest, readerName = collectionToolName): string {
   const output = request.item.artifactPath
     ? path.join(request.artifactRoot, request.item.artifactPath)
     : '在回复中提供可审阅的交付证据';
@@ -73,8 +70,9 @@ export function buildStandaloneWorkerPrompt(request: StandaloneWorkerRequest): s
     `外部输入：${request.item.externalInputs.join('；') || '无'}`,
     `已验收上游交付：${request.upstreamArtifacts.map((artifact) =>
       artifact.path ? `${artifact.name}（${artifact.path}）` : artifact.name).join('；') || '无'}`,
+    ...(request.upstreamArtifacts.length ? ['上游交付只读，禁止修改或创建硬链接。请在本轮约定位置交付。'] : []),
     ...request.upstreamArtifacts.flatMap(({ collection }) => collection
-      ? [`已验收批次 ${collection.manifest.workItemId}，共 ${collection.manifest.items.length} 项。用 ${collectionToolName} 按需读取引用。`] : []),
+      ? [`已验收批次 ${collection.manifest.workItemId}，共 ${collection.manifest.items.length} 项。用 ${readerName} 按需读取引用。`] : []),
     ...request.upstreamArtifacts.flatMap((artifact) => artifact.evidence
       ? [`已验收证据（仅作参考）：${artifact.name}`, artifact.evidence] : []),
     ...(request.item.approvalReceipt?.note ? [`上次验收意见：${request.item.approvalReceipt.note}`] : []),
@@ -197,27 +195,16 @@ export const originOSStandaloneWorker: StandaloneWorkerPort = {
   execute: request => executeWorker(request),
 };
 
-function acceptSummary(details: unknown): string {
-  const report: unknown = details && typeof details === 'object' && Object.getPrototypeOf(details) === Object.prototype
-    && Reflect.ownKeys(details).length === 1 && Object.getOwnPropertyDescriptor(details, 'report')?.value;
-  if (typeof report !== 'string' || report.length > 100_000 || !report.trim() || report.includes('\0')) {
-    throw new Error('汇总工具报告格式无效');
-  }
-  return report;
-}
-
 async function executeWorker(
   request: StandaloneWorkerRequest, batch?: StandaloneBatchHost,
 ): Promise<StandaloneWorkerResult> {
   const sessionId = standaloneWorkerSessionId(request);
-  const { item, operationId, runId, shutdown, artifactRoot, summaryTool } = request;
+  const { item, operationId, runId, shutdown, artifactRoot } = request;
   const { artifactPath } = item;
   shutdown?.throwIfAborted();
   const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
-  const summary = !batch && inputs.length && summaryTool !== undefined
-    ? pinStandaloneExecutionTool(summaryTool, summaryTool?.name) : undefined;
   const attempt = item.workerAttempts?.at(-1);
-  if ((batch || summary) && (!attempt || item.status !== 'running' || item.id !== `${request.runId}:${item.deliveryId}`
+  if ((batch || inputs.length) && (!attempt || item.status !== 'running' || item.id !== `${request.runId}:${item.deliveryId}`
     || item.claimOperationId !== operationId || attempt.claimOperationId !== operationId
     || attempt.attemptId !== operationId || attempt.expectedSessionId !== sessionId || attempt.itemId !== undefined
     || attempt.assignedAgentId !== item.assignedAgentId || request.identity.entryId !== item.assignedAgentId
@@ -225,29 +212,29 @@ async function executeWorker(
     || !request.onSessionStarted)) {
     throw new Error('独立协作工具缺少有效的 Worker 执行尝试');
   }
-  if (summary) {
-    if (!request.batchUserId?.trim() || inputs.some(({ manifest }) =>
+  if (inputs.length) {
+    if (batch || !request.batchUserId?.trim() || inputs.some(({ manifest }) =>
       manifest.runId !== runId || !item.dependsOn.includes(manifest.workItemId))) {
-      throw new Error('正式汇总缺少本次上游集合授权');
+      throw new Error('任务缺少本次上游集合授权');
     }
     for (const input of inputs) await input.recheck();
-  } else await fs.mkdir(artifactRoot, { recursive: true });
+  }
+  await fs.mkdir(artifactRoot, { recursive: true });
   const userId = batch?.userId ?? request.batchUserId;
   const { server, agent, launched } = await launchWorker(request, sessionId, userId);
   const { agentSessionService } = server;
   shutdown?.throwIfAborted();
   await request.onSessionStarted?.(launched.sessionId);
   shutdown?.throwIfAborted();
-  const prompt = summary ? `仅调用一次 ${summary.name} 汇总已授权的交付集合并提交报告，无需参数。`
-    : buildStandaloneWorkerPrompt(request);
+  const originalTools = inputs.length ? [...agent.getTools()] : undefined;
+  let readerName = collectionToolName;
+  while (originalTools?.some(tool => tool.name === readerName)) readerName += '_';
+  const prompt = buildStandaloneWorkerPrompt(request, readerName);
   const state = await agent.getSessionState();
   shutdown?.throwIfAborted();
   const prior = state.messages;
-  if (inputs.length && (state.sessionId !== sessionId || prior.length)) {
-    throw new Error('正式汇总需要本次执行的独立新会话');
-  }
-  if (batch && (state.sessionId !== sessionId || prior.length)) {
-    throw new Error('分发工具需要本次 Worker 的独立新会话');
+  if ((inputs.length || batch) && (state.sessionId !== sessionId || prior.length)) {
+    throw new Error('受控输入需要本次执行的独立新会话');
   }
   const priorPromptIndex = prior.findIndex((message) => message && typeof message === 'object'
     && 'role' in message && message.role === 'user' && messageText(message) === prompt);
@@ -259,9 +246,9 @@ async function executeWorker(
   }
   const before = prior.length;
   const recorder = await agentSessionService.beginWorkerHistory({
-    sessionId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: userId ?? 'default',
+    sessionId, runId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: userId ?? 'default',
   });
-  if (summary || batch?.executionTool) {
+  if (inputs.length || batch?.executionTool) {
     const current = await agent.getSessionState();
     if (agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent || current.sessionId !== sessionId
       || current.messages.length || current.projectContext?.userId !== undefined && current.projectContext.userId !== userId) {
@@ -301,51 +288,29 @@ async function executeWorker(
     captured.add(receipt);
     return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
   }
-  if (summary) {
-    const original = [...agent.getTools()];
-    const checks = inputs.map(input => input.recheck.bind(input));
-    const recheck = async () => {
-      for (const check of checks) await check();
-      shutdown?.throwIfAborted();
-      if (server.agentManager.getAgent(sessionId) !== agent) throw new Error('汇总工具会话已变更');
-    };
-    let report: string;
-    try {
-      installWorkerTool(agent, guardTool(summary, shutdown));
-      report = await server.captureAgentToolReceipt(agent, {
-        toolName: summary.name, prompt, observe: recorder.observe,
-        async prepare(_toolCallId, signal) {
-          await recheck();
-          signal.throwIfAborted();
-          return {
-            parameters: Object.freeze({ mode: 'collection-report-v1', collections: Object.freeze(inputs) }),
-            accept: acceptSummary,
-          };
-        },
-      });
-      const after = await agent.getSessionState();
-      if (after.sessionId !== sessionId || agent.isBusy()) throw new Error('汇总工具回执会话不匹配');
-      messages = after.messages.slice(before);
-    } finally {
-      agent.setTools(original);
-      await recorder.flush(messages);
-    }
-    await writeStandaloneSummary(artifactRoot, artifactPath, report, recheck);
-    return { sessionId, evidenceText: deliverySummary(item, report) };
-  }
-  const original = inputs.length ? [...agent.getTools()] : undefined;
   const unsubscribe = agent.subscribe(recorder.observe);
   try {
-    if (original) {
+    // A collection adds an input reader. The Agent keeps its normal tools and delivery contract.
+    if (originalTools) {
       for (const input of inputs) await input.recheck();
-      agent.setTools([...original.filter(tool => tool.name !== collectionToolName), collectionTool(inputs)]);
+      const reader = collectionTool(inputs, readerName);
+      agent.setTools([...originalTools, reader]);
+      const installed = agent.getTools().filter(tool => tool.name === reader.name);
+      if (installed.length !== 1 || installed[0]?.execute !== reader.execute) throw new Error('集合读取工具绑定不一致');
     }
     shutdown?.throwIfAborted();
-    await agent.prompt(prompt);
-    messages = (await agent.getSessionState()).messages.slice(before);
+    await withWorkerInputs({
+      sessionId, agentBaseDir: request.identity.agentBaseDir, runId, workItemId: item.id, artifactRoot,
+      outputPath: artifactPath ? path.join(artifactRoot, artifactPath) : undefined, collections: inputs,
+    }, () => agent.prompt(prompt));
+    const after = await agent.getSessionState();
+    if (originalTools && (after.sessionId !== sessionId || agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent)) {
+      throw new Error('任务会话已变更');
+    }
+    messages = after.messages.slice(before);
   } finally {
     unsubscribe();
-    if (original) agent.setTools(original);
+    if (originalTools) agent.setTools(originalTools);
     await recorder.flush(messages);
   }
   const evidenceText = [...messages].reverse()
@@ -449,7 +414,7 @@ export async function executeStandaloneItemWorker(
     throw new Error('逐项 Worker 需要本次执行的独立新会话');
   }
   const recorder = await server.agentSessionService.beginWorkerHistory({
-    sessionId, agentId: assignedAgentId, agentType: item.agentType, userId,
+    sessionId, runId: attempt.runId, agentId: assignedAgentId, agentType: item.agentType, userId,
   });
   shutdown?.throwIfAborted();
   await request.confirmSession(launched.sessionId);

@@ -7,7 +7,7 @@ import { parse } from 'yaml';
 import { z } from 'zod';
 
 // Existing optional protocols, never Agent IDs. A different allowed tool is not a board entry.
-const boardNames = { dispatch: 'submit_drawing_manifest', summary: 'summarize_model_collection' } as const;
+const dispatchName = 'submit_drawing_manifest';
 const boardPath = 'runtime/board.cjs';
 const config = z.object({
   runtimeModule: z.string().optional(), boardRuntimeModule: z.string().optional(),
@@ -58,7 +58,7 @@ async function toolDefinition(dir: string) {
 }
 
 /** Pin only the selected definition for this operation. No directory walk or installation-wide hash list. */
-export async function flowAgent(root: string, agentId: string, role?: keyof typeof boardNames) {
+export async function flowAgent(root: string, agentId: string, role?: 'dispatch') {
   check(path.isAbsolute(root) && validAgentDirectory(agentId));
   const dir = path.join(root, 'agents', agentId);
   const agent = path.join(dir, 'Agent.md');
@@ -86,7 +86,7 @@ export async function flowAgent(root: string, agentId: string, role?: keyof type
     // A revoked native declaration must not turn a completed native session into a plain file session.
     check((await toolDefinition(agentBaseDir)).markdown === markdown);
   }
-  const name = role && boardRuntimeModule !== undefined ? boardNames[role] : undefined;
+  const name = role === 'dispatch' && boardRuntimeModule !== undefined ? dispatchName : undefined;
   if (name) {
     check(boardRuntimeModule === boardPath && runtimeModule && /^runtime\/[\w-]+\.cjs$/.test(runtimeModule)
       && allowed.has(name) && !disabled.has(name));
@@ -102,7 +102,7 @@ export async function flowAgent(root: string, agentId: string, role?: keyof type
     await recheck();
     active();
     // Run only the inspected bytes of this trusted CJS adapter. Reopening by pathname could load a
-    // replacement or a stale require.cache entry. Both supported adapters need only the hash primitive.
+    // replacement or a stale require.cache entry. The dispatch adapter needs only the hash primitive.
     const module = { exports: {} as Record<string, unknown> };
     compileFunction(source, ['exports', 'module', 'require'], { filename: board })(
       module.exports, module, (id: string) => { check(id === 'node:crypto'); return { createHash }; },

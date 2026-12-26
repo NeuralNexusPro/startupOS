@@ -16,7 +16,7 @@ import type {
 } from "./contract-execution-types";
 import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
 import type { StandaloneBatchItem } from './standalone-work-item-plan';
-import { hasStandaloneFileDelivery } from './standalone-batch-ledger';
+import { canRetryBatchTask, hasStandaloneFileDelivery } from './standalone-batch-ledger';
 import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
@@ -55,6 +55,8 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
     definitionId: string;
     requestId?: string;
     failureReason?: string;
+    /** Derived action availability for this snapshot. The execution host rechecks at claim time. */
+    canRetry?: boolean;
     leaseExpiresAt?: string;
     runRevision: number;
     workItemRevision: number;
@@ -180,6 +182,7 @@ async function standaloneGroup(
   const store = standaloneQueryStore(dataRoot);
   const { binding, ledger: run } = await store.inspectStandaloneRunWithBinding(definitionId, runId);
   const request = binding.boardRequest;
+  const batchRun = run.workItems.some(entry => entry.execution?.mode === 'forEach');
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
   if (!definition) throw new Error('已发布的协作版本不存在');
   const name = projectName ?? definition.name;
@@ -223,6 +226,7 @@ async function standaloneGroup(
           };
         }) } : {}),
         ...(request ? { requestId: request.requestId } : {}),
+        ...(batchRun ? { canRetry: !!request && canRetryBatchTask(run, item) } : {}),
         ...(item.leaseExpiresAt ? { leaseExpiresAt: item.leaseExpiresAt } : {}),
         ...(item.failureReason || item.machineReceipt?.reason ? { failureReason: item.failureReason ?? item.machineReceipt?.reason } : {}),
         artifactName: delivery?.artifactName ?? item.deliveryId,

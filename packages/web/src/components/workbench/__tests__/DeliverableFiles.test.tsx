@@ -38,6 +38,21 @@ afterEach(() => {
 });
 
 describe('ACB.10 受控文件工作台', () => {
+  it.each(['default', 'html', 'markdown'] as const)('普通交付与逐项交付按同一配置显示操作 %s', async display => {
+    const { file } = prepare('内容', display);
+    const row = { ...file, state: 'candidate' };
+    const read = vi.fn().mockResolvedValueOnce({ status: 'available', files: [file] })
+      .mockResolvedValueOnce({ status: 'available', files: [row] });
+    vi.stubGlobal('electron', { collaboration: { readStandaloneDeliverables: read } });
+    const actions = { default: ['下载'], html: ['查看页面', '下载'], markdown: ['查看文档', '下载'] }[display];
+    const labels = async (): Promise<(string | null)[]> => (await screen.findAllByRole('button')).map(node => node.textContent);
+    const root = render(<DeliverableFiles query={query} revision={2} state="accepted" display={display} />);
+    expect(await labels()).toEqual(actions);
+    root.rerender(<DeliverableFiles query={{ ...query, itemId: 'item' }} revision={2} state="candidate" display={display} />);
+    expect(await labels()).toEqual(actions);
+    expect(read.mock.calls.map(([request]) => request.action)).toEqual(['list', 'list']);
+  });
+
   it('C11 桌面只走专用桥，隔离 HTML 并清除脚本、表单、导航和资源引用', async () => {
     const { bytes, file, list, view } = prepare();
     const read = vi.fn().mockResolvedValueOnce(list).mockResolvedValueOnce({ status: 'available', bytes, file });

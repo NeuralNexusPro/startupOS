@@ -37,7 +37,7 @@ import { DeliverableFiles } from '@/components/workbench/DeliverableFiles';
 import { ReadOnlyMarkdown } from '@/components/workbench/DeliverableWorkbench';
 
 import { BatchItems, useBatchParent } from './BatchItems';
-import { boardTasks, deliveryCards, type MainTask } from './boardTasks';
+import { boardTasks, canRetryTask, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
 import { TaskConversation } from './TaskConversation';
 import { BatchCounts, TaskKanban, formatTime, runLabel, taskStatus } from './TaskKanban';
@@ -429,7 +429,8 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     const card = childCards.find(entry => entry.task.id === issue.workItemId && entry.task.source === 'standalone'
       && entry.task.runId === initialRun.runId && entry.task.standalone?.definitionId === initialRun.definitionId);
     const row = card?.task.standalone?.items?.find(item => item.itemId === issue.itemId);
-    if (!card || row?.attemptId !== issue.attemptId || (!row.resumeAction && row.status !== 'unknown')) {
+    if (!card || row?.attemptId !== issue.attemptId
+      || (!row.resumeAction && row.status !== 'unknown' && row.status !== 'running')) {
       setStaleIssue(true);
       return;
     }
@@ -827,7 +828,9 @@ const TaskDetail = ({ task, run, unconfirmed, readable, workerEntry, onClose, on
               <ReadOnlyMarkdown text={sanitizeAgentDisplayContent(taskValue(task.output, '等待 Agent 产出'))} />
             </div>
           </section>
-          {expiredTask(task) && <DetailBlock title="执行超时" value="上一次执行已超时。重试将重新执行这项交付。" />}
+          {expiredTask(task) && (!canRetryTask(task)
+            ? <DetailBlock title="执行状态待确认" value="任务长时间未更新，尚未确认执行是否结束。请刷新查看最新状态，避免重复执行。" />
+            : <DetailBlock title="执行超时" value="上一次执行已超时。重试将重新执行这项交付。" />)}
           {task.standalone.failureReason && <DetailBlock title="失败原因" value={task.standalone.failureReason} />}
           <TaskDeliverables task={task} readable={readable} />
           <DetailBlock title="完成标准" value={task.standalone.criteria.join('\n') || '未定义'} />
@@ -862,7 +865,7 @@ const TaskDetail = ({ task, run, unconfirmed, readable, workerEntry, onClose, on
             </div>
           </section>
         )}
-        {!task.standalone?.items && (task.status === 'needs_review' || task.source === 'standalone' && (task.status === 'revision' || task.status === 'failed' || expiredTask(task))) && task.runId && (
+        {canRetryTask(task) && task.runId && (
           <section aria-label="任务重试">
             <button
               type="button"
