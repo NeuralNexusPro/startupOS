@@ -5,6 +5,9 @@ import path from 'node:path';
 
 import { z } from 'zod';
 
+import {
+  boardAttachmentFileName, getAgentCollaborationRunDirectory, openBoardWorkerInputs, type BoardAttachment,
+} from '@originos/core/lib/features/agent-collaboration';
 import { canProtectCompletions, type DesktopProofStorage } from './collaboration-standalone-recovery';
 import {
   createFlowBatchReader, resolveFlowBatchSource, type FlowBatchDirectoryInfo, type FlowBatchInputOptions,
@@ -73,15 +76,21 @@ const frozen = z.object({
   binding: digest, attempt: digest, ref: z.string().uuid(),
   rows: z.array(frozenRow).min(1).max(maxInputs),
 });
+const flowRow = frozenRow.extend({
+  displayName: z.string().refine(publicPart), fileName: z.string().refine(flowFileName),
+});
 const flowFrozen = frozen.extend({
-  rows: z.array(frozenRow.extend({
-    displayName: z.string(), fileName: z.string().refine(flowFileName),
-  }).refine(row => row.displayName === path.posix.basename(row.fileName))).min(1).max(maxInputs),
+  rows: z.array(flowRow.refine(row => row.displayName === path.posix.basename(row.fileName))).min(1).max(maxInputs),
+});
+const boardFrozen = frozen.extend({
+  rows: z.array(flowRow).min(1).max(maxInputs),
 });
 type Frozen = z.infer<typeof frozen>;
 type Row = Frozen['rows'][number];
 
-function source(message: string): { directory?: string; batchId?: string } {
+function source(message: string, attachments?: readonly BoardAttachment[]): {
+  directory?: string; batchId?: string; attachments?: readonly BoardAttachment[];
+} {
   const inputs = [];
   for (const text of message.split(/\r?\n/)) {
     const line = text.trim();
@@ -97,6 +106,10 @@ function source(message: string): { directory?: string; batchId?: string } {
       && !value.split(/[\\/]/).includes('..'));
     inputs.push({ directory: path.resolve(value) });
   }
+  if (attachments) {
+    check(!inputs.length && attachments.length > 0 && attachments.length <= maxInputs);
+    return { attachments };
+  }
   check(inputs.length === 1);
   return inputs[0]!;
 }
@@ -111,6 +124,8 @@ async function directoryVersion(directory: string): Promise<string> {
 interface Context {
   root: string;
   inputRoot: string;
+  kind: 'attachment' | 'directory';
+  attachments?: readonly BoardAttachment[];
   batchId?: string;
   file: string;
   binding: string;
@@ -136,7 +151,7 @@ async function context(
   check(root === options.root);
   const { binding, message, itemAgentIds, dispatchScope, dispatchDeliveryId, multipleSources, receipt } =
     await resolveFlowBatchSource(root, options, scope, purpose);
-  const { directory, batchId } = source(message);
+  const { directory, batchId, attachments } = source(message, binding.boardRequest?.attachments);
   const { scope: { definitionId }, definitionVersion } = binding;
   const { assignedAgentId: dispatchAgentId, workItemId: dispatchId } = dispatchScope;
   const itemAgentId = itemAgentIds[0]!;
@@ -148,7 +163,10 @@ async function context(
     const relative = path.relative(directory, root);
     check(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative));
   }
-  const { inputRoot, identity } = await locate(root, directory, itemAgentId);
+  const inputRoot = attachments
+    ? path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'inputs')
+    : await locate(root, directory, itemAgentId);
+  const identity = await directoryVersion(inputRoot);
   const info: FlowBatchDirectoryInfo = {
     definitionId, definitionVersion, runId, dispatchAgentId, dispatchDeliveryId, itemAgentIds,
     extensions, maxDepth, maxEntries, maxInputs, maxFileBytes,
@@ -160,7 +178,8 @@ async function context(
   const file = multipleSources ? path.join(path.dirname(oldFile), hash([id, dispatchId])) : oldFile;
   signal.throwIfAborted();
   return {
-    root, inputRoot, batchId, dispatchAgentId, itemAgentId, dispatchId, file,
+    root, inputRoot, kind: directory ? 'directory' : 'attachment', attachments, batchId,
+    dispatchAgentId, itemAgentId, dispatchId, file,
     binding: hash(['desktop-flow-inputs-v1', id, binding, dispatchId, dispatchScope.toolName, options.sessionTool,
       inputRoot, identity, info]),
     info, attempt: attemptKey(dispatchScope), ref: receipt?.source.input.ref,
@@ -176,7 +195,7 @@ async function locate(root: string, directory: string | undefined, itemAgentId: 
     check(inputRoot !== path.parse(inputRoot).root && inputRoot !== homedir()
       && (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)));
   }
-  return { inputRoot, identity: await directoryVersion(inputRoot) };
+  return inputRoot;
 }
 
 function fileVersion(stat: BigIntStats): string {
@@ -239,6 +258,25 @@ async function verifyInput(ctx: Context, fileName: string, signal: AbortSignal):
     || (ext === '.pdf' && header.startsWith('%PDF-'))
     || (ext === '.dxf' && (header.startsWith('AutoCAD Binary DXF') || /(?:^|\r?\n)\s*SECTION\s*\r?\n/.test(header))));
   return verified;
+}
+
+async function boardRows(ctx: Context, attachments: readonly BoardAttachment[], signal: AbortSignal): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (const receipt of attachments) {
+    const fileName = boardAttachmentFileName(receipt);
+    const ext = path.extname(receipt.name).toLowerCase();
+    check(publicPart(receipt.name) && extensions.includes(ext) && publicPart(fileName)
+      && path.extname(fileName).toLowerCase() === ext);
+    const verified = await verifyInput(ctx, fileName, signal);
+    check(verified.bytes === receipt.size && verified.digest === receipt.sha256);
+    rows.push({ fileName, displayName: receipt.name, verified });
+  }
+  // Recheck Core's original file identities after inspection. Even an identical copy made while
+  // the dispatcher waited for its tool call must not become the new authorized version.
+  const { definitionId, runId, dispatchDeliveryId } = ctx.info;
+  signal.throwIfAborted();
+  await openBoardWorkerInputs(definitionId, runId, dispatchDeliveryId, ctx.root);
+  return rows;
 }
 
 async function preparedRows(ctx: Context, signal: AbortSignal): Promise<Row[]> {
@@ -316,11 +354,18 @@ async function load(ctx: Context, storage: DesktopProofStorage, signal: AbortSig
   }
   const { data } = await inspect(ctx.file, signal, true);
   const { result } = await storage.decryptStringAsync(data);
-  const schema = ctx.batchId ? frozen : flowFrozen;
+  const schema = ctx.attachments ? boardFrozen : ctx.batchId ? frozen : flowFrozen;
   const saved = schema.parse(JSON.parse(result));
   check(saved.binding === snapshotBinding(ctx, saved));
   check(saved.attempt === ctx.attempt && (!ctx.ref || saved.ref === ctx.ref));
   check(new Set(saved.rows.map(row => row.fileName)).size === saved.rows.length);
+  if (ctx.attachments) {
+    check(saved.rows.length === ctx.attachments.length && ctx.attachments.every((receipt, index) => {
+      const row = saved.rows[index]!;
+      return row.fileName === boardAttachmentFileName(receipt) && row.displayName === receipt.name
+        && row.verified.bytes === receipt.size && row.verified.digest === receipt.sha256;
+    }));
+  }
   signal.throwIfAborted();
   return saved;
 }
@@ -381,9 +426,10 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
         try {
           listSignal.throwIfAborted();
           check(!await load(await current(listSignal), storage, listSignal));
-          if (!ctx.batchId) check(await options.confirmDirectory(ctx.inputRoot, ctx.info) === true);
+          if (ctx.kind === 'directory') check(await options.confirmDirectory(ctx.inputRoot, ctx.info) === true);
           await current(listSignal);
-          const rows = ctx.batchId ? await preparedRows(ctx, listSignal) : await directoryRows(ctx, listSignal);
+          const rows = ctx.attachments ? await boardRows(ctx, ctx.attachments, listSignal)
+            : ctx.batchId ? await preparedRows(ctx, listSignal) : await directoryRows(ctx, listSignal);
           await current(listSignal);
           await save(ctx, storage, { attempt, ref, rows }, listSignal);
         } finally {
@@ -391,7 +437,7 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
         }
       }
       return {
-        scope, input: { kind: ctx.batchId ? 'attachment' : 'directory', ref }, batchId: ctx.batchId ?? `local-${ref}`,
+        scope, input: { kind: ctx.kind, ref }, batchId: ctx.batchId ?? `local-${ref}`,
         async listInputs(listSignal): Promise<StandaloneBatchCandidate[]> {
           const active = AbortSignal.any([signal, listSignal]);
           active.throwIfAborted();
@@ -399,6 +445,12 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
             if (!saved) await (first ??= freeze(active));
             const record = await load(await current(active), storage, active);
             check(record && record.ref === ref && record.attempt === attempt);
+            if (ctx.attachments) {
+              for (const row of record.rows) {
+                active.throwIfAborted();
+                check(await versionAt(path.join(ctx.inputRoot, row.fileName)) === row.verified.version);
+              }
+            }
             active.throwIfAborted();
             return record.rows.map(row => ({
               displayName: row.displayName, inputRef: inputRef(ref, row), digest: row.verified.digest,
@@ -416,7 +468,7 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
     const ctx = await context(options, scope, signal, purpose);
     const saved = await load(ctx, storage, signal);
     check(saved && scope.input.ref === saved.ref
-      && scope.input.kind === (ctx.batchId ? 'attachment' : 'directory') && scope.batchId === (ctx.batchId ?? `local-${saved.ref}`));
+      && scope.input.kind === ctx.kind && scope.batchId === (ctx.batchId ?? `local-${saved.ref}`));
     const row = saved.rows.find(item => inputRef(saved.ref, item) === scope.inputRef);
     check(row && row.verified.digest === scope.digest
       && scope.sourceKey === hash([scope.input.kind, saved.ref, scope.inputRef])

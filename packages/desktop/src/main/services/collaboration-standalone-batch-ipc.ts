@@ -1,7 +1,8 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import {
-  AgentCollaborationValidationError, BoardRequestConflictError, getPublishedAgentCollaboration,
+  AgentCollaborationValidationError, BoardRequestConflictError, boardAttachmentsSchema, boardRequestDigest,
+  getPublishedAgentCollaboration,
   getPublishedAgentCollaborationExecutionPlan,
   listLaunchableAgentCollaborations, normalizeBoardRequest, publishAgentCollaboration,
   readAgentCollaborationRunBinding, readBoardRequestIndex, type CollaborationExecutionCapabilities,
@@ -35,6 +36,7 @@ const definitionSchema = z.discriminatedUnion('action', [
 const commandSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('launch'), definitionId: identifier, version: z.number(), requestId: z.string(), message: z.string(),
+    attachments: boardAttachmentsSchema.optional(),
   }).strict(),
   targetSchema.extend({ action: z.literal('advance') }),
   targetSchema.extend({
@@ -483,12 +485,12 @@ export class StandaloneBatchIpc {
         // Replay must follow the original frozen binding, even if the Agent catalog has since changed.
         failure = uncertain;
         const index = await readBoardRequestIndex(command.requestId, root);
-        if (index && (index.definitionId !== definitionId || index.version !== command.version)) {
+        if (index && (index.definitionId !== definitionId || index.version !== command.version
+          || index.digest !== boardRequestDigest(command))) {
           throw new BoardRequestConflictError();
         }
         reserved = !!index;
         const binding = index && await readAgentCollaborationRunBinding(definitionId, index.runId, root);
-        if (binding && binding.boardRequest?.message !== command.message) throw new BoardRequestConflictError();
         if (!reserved) failure = { status: 'rejected', code: 400 };
         const plan = binding?.plan ?? await getPublishedAgentCollaborationExecutionPlan(definitionId, command.version, root);
         batch = plan.levels.some(level => level.some(step => step.execution?.mode === 'forEach'));
@@ -536,7 +538,13 @@ export class StandaloneBatchIpc {
         // A replay reports the verified receipt only. Never re-register a previously reserved run.
         if (replay) ledger = replay;
         else {
-          const result = await host.launch(command);
+          const result = await host.launch(command).catch(async (error: unknown) => {
+            // Core rejects invalid attachments before reserving. Never report a failed send after a possible write.
+            if (command.attachments && error instanceof TypeError
+              && !await readBoardRequestIndex(command.requestId, root) && valid()) return null;
+            throw error;
+          });
+          if (!result) return invalid;
           ledger = result.ledger;
           if (!result.replayed) registration.awaitingDispatcher.add(ledger.runId);
         }

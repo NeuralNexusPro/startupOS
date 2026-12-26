@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import {
-  getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
+  boardAttachmentFileName, getAgentCollaborationRunDirectory, publishAgentCollaboration,
+  readAgentCollaborationRunBinding, saveAgentCollaboration, stageBoardAttachment,
 } from '@originos/core/lib/features/agent-collaboration';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -67,7 +68,7 @@ afterEach(async () => {
 type Step = [id: string, agent: string, upstream?: string, forEach?: boolean];
 async function launch(id: string, message = directory, steps: Step[] = [
   ['list', 'writer'], ['edit', 'writer', 'list', true],
-]) {
+], files?: [name: string, text: string][]) {
   const agents = [...new Set(steps.map(step => step[1]))].map(id => ({ id, agentType: 'assistant' as const }));
   for (const agent of agents) {
     const dir = path.join(root, 'agents', agent.id);
@@ -85,9 +86,11 @@ async function launch(id: string, message = directory, steps: Step[] = [
     })),
   }, root);
   await publishAgentCollaboration(id, root, new Set(agents.map(a => a.id)), capabilities);
+  const attachments = files && await Promise.all(files.map(([name, text]) =>
+    stageBoardAttachment({ definitionId: id, version: 1, name, bytes: Buffer.from(text) }, root)));
   const { launchStandaloneBoardRun } = await import('@originos/core/modules/collaboration-runtime/facade');
   const { ledger } = await launchStandaloneBoardRun(store, {
-    definitionId: id, requestId: randomUUID(), version: 1, message,
+    definitionId: id, requestId: randomUUID(), version: 1, message, ...(attachments && { attachments }),
   }, root, agents, capabilities);
   return ledger;
 }
@@ -150,6 +153,96 @@ async function itemScopes(ledger: StandaloneRunLedger, delivery = 'edit') {
   }
   return { scopes, dispatch, batch };
 }
+
+describe('ACB5-T2 看板附件输入', () => {
+  const first = '%PDF-1.7\n第一份';
+  const second = '%PDF-1.7\n第二份';
+
+  async function attached(files: [string, string][]) {
+    const id = 'attached';
+    const ledger = await launch(id, '按选择顺序校对', undefined, files);
+    const binding = await readAgentCollaborationRunBinding(id, ledger.runId, root);
+    const inputRoot = path.join(getAgentCollaborationRunDirectory(id, ledger.runId, root), 'inputs');
+    const receipts = binding!.boardRequest!.attachments!;
+    const paths = receipts.map(receipt => path.join(inputRoot, boardAttachmentFileName(receipt)));
+    return { ledger, inputRoot, paths, receipts };
+  }
+
+  it('F4 只冻结绑定中的有序附件，同名原件逐项隔离，重启复核版本且不枚举目录', async () => {
+    const files: [string, string][] = [['图纸.PDF', first], ['图纸.PDF', second], ['01.txt', '说明']];
+    const { ledger, inputRoot, paths, receipts } = await attached(files);
+    expect(new Set(paths).size).toBe(3);
+    await fs.writeFile(path.join(inputRoot, 'unbound.txt'), '不属于本次选择');
+    const open = vi.spyOn(fs, 'opendir');
+    const { batch, scopes, dispatch } = await itemScopes(await materialize(ledger));
+    expect(batch.source.input.kind).toBe('attachment');
+    expect(batch.items.map(row => [row.displayName, row.digest])).toEqual(files.map(([name, text]) => [name, sha(text)]));
+    expect(new Set(batch.items.map(row => row.inputRef)).size).toBe(3);
+    const reopened = inputs();
+    const grant = (await reopened.authorizeBatch(dispatch, signal))!;
+    expect(grant.input).toEqual(batch.source.input);
+    const listed = await grant.listInputs(signal);
+    expect(listed).toEqual(batch.items.map(({ displayName, digest, inputRef }) => ({ displayName, digest, inputRef })));
+    expect(JSON.stringify(listed)).not.toContain(inputRoot);
+    for (const [index, receipt] of receipts.entries()) {
+      expect(JSON.stringify(listed)).not.toContain(receipt.id);
+      const item = await reopened.authorizeItem(scopes[index]!, 'execute', signal);
+      expect(item).toMatchObject({ inputRoot, relativePath: boardAttachmentFileName(receipt), inputBytes: receipt.size });
+      expect(await fs.readFile(path.join(item!.inputRoot, item!.relativePath), 'utf8')).toBe(files[index]![1]);
+    }
+    const a = scopes[0]!;
+    const b = scopes[1]!;
+    for (const patch of [
+      { inputRef: b.inputRef, digest: b.digest, sourceKey: b.sourceKey }, { sessionId: b.sessionId },
+      { itemId: b.itemId }, { input: { ...a.input, kind: 'directory' as const } }, { userId: 'other' },
+    ]) expect(await reopened.authorizeItem({ ...a, ...patch }, 'execute', signal)).toBeNull();
+    await fs.rename(paths[0]!, paths[0]! + '.old');
+    await fs.writeFile(paths[0]!, first);
+    for (const purpose of ['execute', 'read', 'submit'] as const) {
+      expect(await inputs().authorizeItem(a, purpose, signal)).toBeNull();
+    }
+    await expect(grant.listInputs(signal)).rejects.toThrow('未获准');
+    expect(await reopened.authorizeItem(b, 'execute', signal)).toBeTruthy();
+    await fs.rm(path.join(root, '.collaboration-batch-inputs'), { recursive: true });
+    expect(await inputs().authorizeBatch(dispatch, signal)).toBeNull();
+    expect(await inputs().authorizeItem(b, 'execute', signal)).toBeNull();
+    expect(open.mock.calls.some(([dir]) => dir === inputRoot)).toBe(false);
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+
+  it.each(['同长换件', '同内容换件', '错误文件头', '截断', '软链接', '硬链接', '丢失'])('F4 冻结前拒绝%s，不留下部分清单', async change => {
+    const { ledger, paths } = await attached([['a.pdf', first], ['b.pdf', second]]);
+    const grant = (await api.authorizeBatch(await claim(ledger), signal))!;
+    const file = paths[1]!;
+    if (change === '同长换件') await fs.writeFile(file, first);
+    if (change === '同内容换件') {
+      await fs.rename(file, file + '.old');
+      await fs.writeFile(file, second);
+    }
+    if (change === '错误文件头') await fs.writeFile(file, second.replace('%PDF-', 'plain'));
+    if (change === '截断') await fs.truncate(file, 8);
+    if (change === '硬链接') await fs.link(file, path.join(base, 'extra.pdf'));
+    if (change === '软链接') {
+      await fs.rename(file, path.join(base, 'other.pdf'));
+      await fs.symlink(path.join(base, 'other.pdf'), file);
+    }
+    if (change === '丢失') await fs.unlink(file);
+    await expect(grant.listInputs(signal)).rejects.toThrow('未获准');
+    expect(await fs.readdir(root)).not.toContain('.collaboration-batch-inputs');
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+
+  it('F4 伪造文件头或不支持的扩展名在暂存时拒绝', async () => {
+    await launch('check-type');
+    for (const name of ['伪造.pdf', '无效.exe']) {
+      await expect(stageBoardAttachment({
+        definitionId: 'check-type', version: 1, name, bytes: Buffer.from('普通文本'),
+      }, root)).rejects.toThrow(TypeError);
+    }
+    expect(await fs.readdir(root)).not.toContain('.collaboration-batch-inputs');
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+});
 
 describe('ACB8-T4 运行绑定的清单输入', () => {
   it('C10 同一宿主按工作项区分复用助手、无汇总、普通步骤和共享清单的多个逐项任务', async () => {

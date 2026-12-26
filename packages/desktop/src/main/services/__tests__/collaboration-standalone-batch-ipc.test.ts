@@ -1798,6 +1798,93 @@ describe('ACB8-T4 主进程自动安装', () => {
 
   const editCalls = ['read_file', 'write_file', 'edit_file'];
 
+  it('F3 专用发起命令拒绝非法、跨目标和混合来源，不预留请求或派发', async () => {
+    const confirmDirectory = vi.fn(async () => false);
+    const grant = await restart(await localOptions(confirmDirectory));
+    const { calls } = await noteModel();
+    const stage = (definitionId: string) => feature.stageBoardAttachment({
+      definitionId, version: 1, name: 'memo.txt', bytes: Buffer.from('原文'),
+    }, root);
+    const file = await stage('flow');
+    const other = await stage('ordinary');
+    const request = { ...launch(), attachments: [file] };
+    expect(await desktop.dispatch(request, new TestWindow())).toEqual(denied);
+    expect(await desktop.dispatch({ ...launch('ordinary'), attachments: [other] })).toEqual({ status: 'ordinary' });
+    for (const patch of [
+      { attachments: [] }, { attachments: [{ ...file, path: root }] }, { attachments: [{ ...file, name: '../memo.txt' }] },
+      { attachments: [{ ...file, size: 32 * 1024 * 1024 + 1 }] }, { attachments: [{ ...file, sha256: 'bad' }] },
+      { attachments: Array.from({ length: 101 }, () => ({ ...file, id: randomUUID() })) },
+      { message: '请处理\n输入目录：“' + root + '”' }, { message: '批次号：bm-0123456789abcdef01234567' },
+    ]) {
+      expect(await desktop.dispatch({ ...request, ...patch })).toEqual({ status: 'rejected', code: 400 });
+    }
+    for (const invalid of [other, { ...file, id: randomUUID() }, { ...file, sha256: 'f'.repeat(64) }]) {
+      const reply = await desktop.dispatch({ ...request, attachments: [invalid] });
+      expect([{ status: 'rejected', code: 400 }, conflict]).toContainEqual(reply);
+      expect(await feature.readBoardRequestIndex(request.requestId, root)).toBeNull();
+    }
+    await grant.drain();
+    expect(calls).toEqual([]);
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  }, 30000);
+
+  it('F3 预留后中断保留未决状态，缺失绑定时也先按完整摘要拒绝换件', async () => {
+    const { grant, launches } = await install(1, 0);
+    const file = await feature.stageBoardAttachment({
+      definitionId: 'flow', version: 1, name: 'memo.txt', bytes: Buffer.from('原文'),
+    }, root);
+    const request = { ...launch(), attachments: [file] };
+    const create = vi.spyOn(facade.CollaborationExecutionStore.prototype, 'createStandaloneRunLedger')
+      .mockRejectedValueOnce(new TypeError('模拟请求已预留但账本尚未建立'));
+    expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
+    const index = await feature.readBoardRequestIndex(request.requestId, root);
+    expect(index?.digest).toBe(feature.boardRequestDigest(request));
+    await rm(path.join(feature.getAgentCollaborationRunDirectory('flow', index!.runId, root), 'binding.json'));
+    expect(await desktop.dispatch({ ...request, attachments: [{ ...file, id: randomUUID() }] })).toEqual(conflict);
+    expect(await desktop.dispatch(request)).toEqual({ status: 'uncertain' });
+    await grant.drain();
+    expect(create).toHaveBeenCalledOnce();
+    expect(launches).not.toHaveBeenCalled();
+    expect(await feature.readBoardRequestIndex(request.requestId, root)).toEqual(index);
+  });
+
+  it('F3/F4 看板发起后同名附件按序进入独立会话，重启重放核对完整摘要且不重复执行', async () => {
+    const definitionId = 'attached-notes';
+    const confirmDirectory = vi.fn(async () => false);
+    const grant = await restart(await localOptions(confirmDirectory));
+    const { calls, results } = await noteModel();
+    await publishNotes(definitionId, false);
+    const stage = (text: string) => feature.stageBoardAttachment({
+      definitionId, version: 1, name: 'memo.txt', bytes: Buffer.from(text),
+    }, root);
+    const attachments = [await stage('原文B'), await stage('原文A')];
+    const request = { ...launch(definitionId), message: '校对 2 份附件', attachments } satisfies StandaloneBatchCommand;
+    const runId = 'run-board-' + request.requestId;
+    const accepted = await desktop.dispatch(request);
+    expect(accepted).toEqual({ status: 'accepted', definitionId, runId, definitionVersion: 1 });
+    await grant.drain();
+    const { ledger, binding } = await reader.inspectStandaloneRunWithBinding(definitionId, runId);
+    expect(binding.boardRequest?.attachments).toEqual(attachments);
+    expect(ledger.status).toBe('completed');
+    expect(rows(ledger).map(row => row.digest)).toEqual(attachments.map(file => file.sha256));
+    expect(calls).toEqual(['submit_flow_manifest_v1', ...editCalls, ...editCalls]);
+    for (const [index, letter] of ['B', 'A'].entries()) {
+      expect(results[index * editCalls.length]).toMatchObject({ success: true, content: expect.stringContaining('原文' + letter) });
+      expect(rows(ledger)[index]!.workerAttempts![0]!.submission!.receipt.outputs[0]!.digest)
+        .toBe(createHash('sha256').update(letter + ' 终稿').digest('hex'));
+    }
+    const fresh = await restart(await localOptions(confirmDirectory));
+    expect(await desktop.dispatch(request)).toEqual(accepted);
+    const replacement = await stage('原文B');
+    for (const changed of [undefined, [...attachments].reverse(), [replacement, attachments[1]!], [attachments[0]!]]) {
+      expect(await desktop.dispatch({ ...request, attachments: changed })).toEqual(conflict);
+    }
+    await fresh.drain();
+    expect(calls).toEqual(['submit_flow_manifest_v1', ...editCalls, ...editCalls]);
+    expect(await reader.inspectStandaloneRun(definitionId, runId)).toEqual(ledger);
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  }, 30000);
+
   it('C10/C12 首项只读后正常结束可重试，自动补位，重启后仅重试首项', async () => {
     const { calls, results } = await noteModel({ stopAfterFirstRead: true });
     const { ledger, capacity, read } = await runNotes('notes-retry', await documents());
