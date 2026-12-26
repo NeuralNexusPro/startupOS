@@ -153,3 +153,44 @@ NODE_PATH="$board_tools/node_modules" node scripts/test-task-board-e2e.cjs
 定向 Core 10 文件 56/56，Web 15 文件 118/118。lint 0 错误、3567 警告；边界扫描 1064 个生产文件 0 诊断，架构自测、Core exports 及 `launch-collaboration-from-task-board` OpenSpec 严格校验均通过。Web 类型检查仍有两条原有诊断：`structure-memory-markdown.ts:47` 和 `chat-input-bar.test.tsx:179`。
 
 边界：本轮没有调用外部模型、验证项目 Supervisor 真实规划和派发、外部通知投递或读屏软件播报。项目事件回放验证的是已有任务归属；历史输入与创建事件之间缺乏明确因果标识时，交错派发的归属仍受事件顺序限制。未复跑全仓所有测试。
+
+## ACB5-T2 验收矩阵
+
+使用临时数据根、两个发布目标、同名不同内容的两份 PDF、普通文本、错误文件头和越界载荷。不得使用用户实际图纸。
+
+| 条目 | 验收步骤和预期 | 自动化 |
+|---|---|---|
+| F1 / AC9 | 多选、移除、纯附件和图文说明，各仅发送所选文件一次，空输入禁止发送 | Web 看板及共享输入框 |
+| F2 / AC10 | 迟到上传、失败修正、切换、收起、选词、4000/4001 字和核对重发 | Web 看板 |
+| F3 / AC11 | 本机同源、专用 IPC、伪造引用、错目标、越界、重放和换件冲突，旧摘要查询 | Web 路由、Core、Desktop |
+| F4 / AC12 | 读取普通首步文件、批量顺序与隔离、替换拒绝、恢复和旧目录/批次回归 | Core、Desktop 临时目录集成 |
+
+命令为 pnpm --dir packages/web exec vitest run task-board chat-input-bar agent-collaborations，pnpm --dir packages/core exec vitest run agent-collaboration standalone，pnpm --dir packages/desktop exec vitest run local-batch-inputs collaboration-standalone。人工补验在桌面窄窗口选两份图纸，移除再追加，发送后核对清单、各项会话与重启显示。模拟工具无法证明真实 CAD 建模质量和系统文件对话框表现。
+
+### 2026-12-26 实施前基线
+
+Node 24.22.2，Web 上述范围和 agent-composer.multimodal 通过 290 例，Core 通过 498 例，Desktop 通过 59 例。架构扫描 1192 个生产文件无诊断，自测及 Core 导出验证通过。Web lint 0 错误。类型检查中 Desktop 通过，Web 的 agent-session-sidebar 测试和 structure-memory-markdown 各有 1 条原有诊断，Core 的 legacy-migration 有 9 条。以上仅用于比较，未覆盖新增附件功能。
+
+F4 补充用例：输入三份同名图纸，第二份与第一份内容一致，第三份内容不同。受信分发工具明确排除重复项时，应仅生成两个子项并保持原先相对顺序。擅自省略、改序或跨任务读取必须失败。验证旧任务和没有附件的其他会话无法通过通用文件工具取得本批输入。
+
+### ACB5-T2 集成检查
+
+- Web 以真实 ChatInputBar、模拟文件选择事件和临时数据根串联组件、HTTP 路由、Core 与文件系统。选三份、移除一份、不输入文字，核对只保存剩余两份的原始内容。纯文字发送仍无附件字段。
+- 本机回环地址启动 Next 生产构建并使用临时数据根，发布测试协作后通过 multipart 上传两份同名中文 PDF。跨源上传返回 403，首次发起 201，重放 200，交换顺序复用请求号 409。运行绑定与两份文件均已核对。
+- 边界验证覆盖 100 份按序受理、101 份拒绝且无请求预留、32 MiB PDF 上传、再多一个字节拒绝，以及移除暂存后重放和读取原件。
+- 桌面串联上传路由、受信清单授权和逐项读取，模拟模型流和系统安全存储。通过重建输入服务验证文件内容、顺序与隔离。初测发现受信工具明确排除重复图纸时误拒整批。修复后再用本机安装的 submit_drawing_manifest 处理 3 份同名 PDF 样例，2 份有效、1 份重复，核对两项顺序、文件内容及跨项读取拒绝。
+
+### 2026-12-26 本地验收结果
+
+ACB5-T2 自动化验证目标为“通过该 Story 中定义的测试 case”。F1–F4 通过。按已批准的 feature/agent-collaboration-batch 基线，在隔离目录完成下列回归。
+
+| 范围 | 复现命令 | 结果 |
+|---|---|---|
+| Web 输入框、看板、发起协议与聊天回归 | `pnpm --dir packages/web exec vitest run task-board agent-collaboration chat- agent-dialog sent-attachments` | 48 个文件，694 例通过 |
+| Core 协作、恢复、文件隔离和工具授权 | `pnpm --dir packages/core exec vitest run agent-collaboration standalone assistant-window asset-runtime` | 38 个文件，686 例通过 |
+| 桌面输入服务、分发和会话 IPC | `pnpm --dir packages/desktop exec vitest run local-batch-inputs collaboration-standalone flow-batch-tools local-batch-host collaboration-worker-session` | 5 个文件，132 例通过 |
+
+- 另用临时脚本执行上述 9 个跨模块用例，补验本机图纸分发工具和生产构建 HTTP 接口。脚本及业务工具不纳入宿主构建。未读取用户图纸或运行真实建模。
+- Web 生产构建与 Desktop 编译通过。单独执行类型检查，Desktop 无诊断，Web 2 条与 Core 9 条的文件、位置、错误码和原因均与实施前相同。
+- Web lint 无错误，保留 3509 条警告。架构检查扫描 1200 个生产文件，无诊断。检查器自测、Core 导出白名单和 OpenSpec 严格校验通过。
+- 系统文件选择器、原生窗口布局、真实模型与 CAD 输出仍需实机验证。使用测试协作在窄窗口选取两张不同图纸，再添加其中一张的副本，移除副本后发送。确认两份文件分别进入对应会话，重启后核对各项交付与原图。另保留副本再发一次，检查分发工具只生成两项且保留排除原因。自动化使用模拟选取事件、模型流和安全存储，无法覆盖原生交互与建模质量。

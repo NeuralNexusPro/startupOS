@@ -1,3 +1,48 @@
+import type {
+  AgentCollaborationDefinition, BoardLaunchRequest, CollaborationValidationIssue, listLaunchableAgentCollaborations,
+} from '@originos/core/lib/features/agent-collaboration';
+import type {
+  StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneTaskRetryRequest,
+  StandaloneBoardHost, StandaloneItemAnswer, StandaloneItemLocator,
+  StandaloneDeliverableFileQuery, StandaloneDeliverableFileResult, StandaloneDeliverablesQuery, StandaloneDeliverablesResult,
+  StandaloneItemHistoryQuery, StandaloneItemHistoryResult, StandaloneItemResumeReceipt, StandaloneItemResumeRequest,
+} from '@originos/core/modules/collaboration-runtime/facade';
+
+export type StandaloneDeliverablesCommand =
+  | { action: 'list'; query: StandaloneDeliverablesQuery }
+  | { action: 'file'; query: StandaloneDeliverableFileQuery };
+export type StandaloneDeliverablesReply = StandaloneDeliverablesResult | StandaloneDeliverableFileResult;
+
+export type StandaloneBatchCommand =
+  | { action: 'capabilities' }
+  | { action: 'launchable' }
+  | { action: 'publish'; id: string }
+  | { action: 'decide'; definitionId: string; runId: string; workItemId: string; operationId: string;
+      decision: 'approve' | 'reject' | 'revise'; note?: string; expectedRunRevision: number; expectedWorkItemRevision: number }
+  | ({ action: 'launch' } & BoardLaunchRequest)
+  | { action: 'advance'; definitionId: string; runId: string }
+  | StandaloneItemResumeRequest
+  | ({ action: 'itemQuestion' } & StandaloneItemLocator)
+  | ({ action: 'answerItemQuestion' } & StandaloneItemAnswer)
+  | ({ action: 'itemHistory' } & StandaloneItemHistoryQuery)
+  | ({ action: 'retryTask' } & StandaloneTaskRetryRequest)
+  | ({ action: 'cancel' } & StandaloneBoardCancellationRequest)
+  | ({ action: 'reconcile' } & StandaloneBoardReconciliationRequest);
+
+export type StandaloneBatchResult =
+  | { status: 'capabilities'; supportsForEach: boolean }
+  | { status: 'launchable'; data: Awaited<ReturnType<typeof listLaunchableAgentCollaborations>> }
+  | { status: 'published'; data: AgentCollaborationDefinition }
+  | { status: 'invalid'; issues: readonly CollaborationValidationIssue[] }
+  | StandaloneItemResumeReceipt
+  | Awaited<ReturnType<StandaloneBoardHost['readItemQuestion']>>
+  | Awaited<ReturnType<StandaloneBoardHost['answerItemQuestion']>>
+  | StandaloneItemHistoryResult
+  | { status: 'accepted'; definitionId: string; runId: string; definitionVersion: number }
+  | { status: 'ordinary' }
+  | { status: 'rejected'; code: 400 | 403 | 409 | 503 }
+  | { status: 'uncertain' };
+
 export const IPC_CHANNELS = {
   WINDOW_CREATE: 'window:create',
   WINDOW_CLOSE: 'window:close',
@@ -155,6 +200,9 @@ export const IPC_CHANNELS = {
   COLLAB_SESSION_MESSAGE_POST: 'collaboration:session:message:post',
   COLLAB_BLACKBOARD_GET: 'collaboration:blackboard:get',
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
+  COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
+  COLLAB_DELIVERABLES_READ: 'collaboration:deliverables:read',
+  COLLAB_STANDALONE_BATCH_DISPATCH: 'collaboration:standalone-batch:dispatch',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',
   TASTE_DETECTION_START: 'taste:detection:start',

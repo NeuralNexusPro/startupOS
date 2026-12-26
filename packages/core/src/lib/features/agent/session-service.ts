@@ -14,6 +14,10 @@ import { getDataRoot } from '../../paths';
 import { jsonStore } from '../../storage/json-store';
 import { readUserConfigWithProductDefaults, userLLMConfigToRuntimeLLMConfig } from '../user-config';
 import { createPresentationToolReceipt } from './presentation';
+import {
+  assertWorkerOwner, createWorkerHistoryRecorder, isWorkerSessionId, projectWorkerHistory, readWorkerChat, validWorkerOwner, workerChatMessage,
+  type WorkerHistory, type WorkerHistoryOwner,
+} from './worker-history';
 
 import type {
   AgentSession,
@@ -66,7 +70,14 @@ interface SessionIndexFile {
 
 // 同 ID 在同一毫秒删除又重建时，createdAt 和 updatedAt 都可能相同。
 // 仅显式创建时分配，旧记录不回填，也不进入列表或恢复投影。
-type StoredSession = AgentSession & { storageGeneration?: string };
+type StoredSession = AgentSession & {
+  storageGeneration?: string;
+  /** A denial marker only. No workspace or capability survives a process restart. */
+  itemWorker?: true;
+  workerCursor?: number;
+  /** Compatibility for execution sessions saved before chat transcript storage. */
+  workerHistory?: WorkerHistory;
+};
 
 function sameSnapshot(current: StoredSession, previous: StoredSession): boolean {
   return current.sessionId === previous.sessionId
@@ -275,7 +286,7 @@ export class AgentSessionService {
   /**
    * Create a new session
    */
-  async createSession(request: CreateSessionRequest): Promise<AgentSession> {
+  async createSession(request: CreateSessionRequest, origin?: 'item-worker'): Promise<AgentSession> {
     // Use provided sessionId or generate a new UUID
     const sessionId = request.sessionId || uuidv4();
     const now = Date.now();
@@ -283,6 +294,7 @@ export class AgentSessionService {
     const session: StoredSession = {
       sessionId,
       storageGeneration: uuidv4(),
+      ...(origin === 'item-worker' && { itemWorker: true }),
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -339,6 +351,8 @@ export class AgentSessionService {
       if (session.sessionId !== sessionId || (projectId && session.projectContext?.projectId !== projectId)) {
         sessionError('REQUEST_CONFLICT');
       }
+      // Board transcripts are read-only to ordinary chat updates and message appends.
+      if ('itemWorker' in session || 'workerCursor' in session || 'workerHistory' in session) sessionError('REQUEST_CONFLICT');
       const changed = apply(session);
       const result = withRuntimeModel(session);
       if (changed) {
@@ -376,7 +390,7 @@ export class AgentSessionService {
     const snapshot = { ...session, updatedAt };
     await this.replaceFile(sessionPath, snapshot, rename => serialize(indexPath, async () => {
       await rename();
-      await this.upsertIndexEntry(snapshot, sessionPath, indexPath);
+      if (!isWorkerSessionId(session.sessionId)) await this.upsertIndexEntry(snapshot, sessionPath, indexPath);
     }));
     session.updatedAt = updatedAt;
   }
@@ -398,6 +412,38 @@ export class AgentSessionService {
     const sessionData = await this.store.read<AgentSession>(sessionPath);
     const session = sessionData?.data ?? null;
     return session && !options?.skipLlmConfigBackfill ? withRuntimeModel(session) : session;
+  }
+
+  private async workerSession(owner: WorkerHistoryOwner): Promise<StoredSession> {
+    if (!validWorkerOwner(owner)) sessionError('INVALID_REQUEST');
+    const root = await fs.realpath(getDataRoot());
+    const file = path.join(root, this.getSessionPath(owner.sessionId, owner.agentId));
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== file) sessionError('INVALID_REQUEST');
+    const session = await this.getSession(owner.sessionId, owner.agentId, { skipLlmConfigBackfill: true });
+    if (!session) sessionError('NOT_FOUND');
+    assertWorkerOwner(session, owner);
+    return session;
+  }
+
+  /** Only the executing Worker opens a recorder. Snapshot saves fence deletion/recreation via sameSnapshot. */
+  async beginWorkerHistory(owner: WorkerHistoryOwner) {
+    const session = await this.workerSession(owner);
+    if (session.workerHistory || session.workerCursor !== undefined || session.messages.length) sessionError('REQUEST_CONFLICT');
+    const save = async (history: WorkerHistory): Promise<void> => {
+      session.workerCursor = history.events.at(-1)?.sequence ?? 0;
+      session.messages = history.events.map(workerChatMessage);
+      await this.saveSession(session);
+    };
+    await save({ sessionId: owner.sessionId, events: [], truncated: false });
+    return createWorkerHistoryRecorder(owner, save);
+  }
+
+  /** No history enumeration, runtime lookup, hydration, model backfill or index repair. */
+  async readWorkerHistory(owner: WorkerHistoryOwner, legacy: boolean): Promise<WorkerHistory | null> {
+    const session = await this.workerSession(owner);
+    if (session.workerCursor !== undefined) return readWorkerChat(owner, session.messages, session.workerCursor);
+    return projectWorkerHistory(owner, session.workerHistory, legacy ? session.messages : undefined);
   }
 
   /**
@@ -503,7 +549,7 @@ export class AgentSessionService {
     const files = await this.store.listFiles(sessionsDir);
     const validSessionIds = files
       .map((file) => file.replace('.json', ''))
-      .filter(isValidSessionId);
+      .filter(id => isValidSessionId(id) && !isWorkerSessionId(id));
 
     const indexed = await this.tryReadIndex(sessionsDir, validSessionIds, projectId ?? null);
     if (indexed) {
@@ -559,7 +605,7 @@ export class AgentSessionService {
     const records: AgentTaskRuntimeSessionRecord[] = [];
     for (const file of files) {
       const sessionId = file.replace('.json', '');
-      if (!isValidSessionId(sessionId)) continue;
+      if (!isValidSessionId(sessionId) || isWorkerSessionId(sessionId)) continue;
       const session = await this.getSession(sessionId, projectId, { skipLlmConfigBackfill: true });
       if (
         session?.projectContext?.projectId !== projectId

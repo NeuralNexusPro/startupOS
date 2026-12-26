@@ -13,6 +13,8 @@ export interface ToolExecution {
   result?: unknown;
   timestamp: number;
   canOpenInWorkbench?: boolean;
+  /** A recorded transition is a snapshot, not necessarily an active operation. */
+  history?: { label: string; active: boolean };
 }
 
 interface ToolExecutionFrameProps {
@@ -53,19 +55,25 @@ export default function ToolExecutionFrame({ executions, onOpenInWorkbench }: To
         const isRunning = tool.status === 'running';
         const isCompleted = tool.status === 'completed';
         const isError = tool.status === 'error';
-        const cnName = TOOL_NAME_CN[tool.name] || tool.name;
+        const cnName = Object.hasOwn(TOOL_NAME_CN, tool.name) ? TOOL_NAME_CN[tool.name] : tool.name;
+        const active = isRunning && (!tool.history || tool.history.active);
 
         return (
           <div
             key={tool.id}
-            className="relative rounded-lg border border-white/30 bg-white/40 px-3 py-2 text-xs"
+            className={tool.history ? "relative rounded-lg border border-border bg-muted px-3 py-2 text-sm text-foreground"
+              : "relative rounded-lg border border-white/30 bg-white/40 px-3 py-2 text-xs"}
           >
-            <div className="flex items-center gap-2">
-              {isRunning && <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />}
+            <div className="flex flex-wrap items-center gap-2">
+              {isRunning && <Loader2 aria-hidden="true" className={active ? "size-4 shrink-0 animate-spin motion-reduce:animate-none" : "size-4 shrink-0"} />}
               {isCompleted && <CheckCircle className="w-3.5 h-3.5 text-teal-500 shrink-0" />}
               {isError && <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />}
-              <span className="text-gray-700 font-medium truncate">{cnName}</span>
-              {isRunning && <span className="text-gray-400 ml-auto shrink-0">执行中...</span>}
+              <span className={tool.history ? "min-w-0 break-all font-medium" : "text-gray-700 font-medium truncate"} title={tool.name}>{cnName}</span>
+              {tool.history && <>
+                <span className="text-sm">{tool.history.label}</span>
+                <span className="ml-auto text-xs tabular-nums text-foreground">{new Date(tool.timestamp).toLocaleTimeString('zh-CN')}</span>
+              </>}
+              {isRunning && !tool.history && <span className="text-gray-400 ml-auto shrink-0">执行中...</span>}
               {tool.canOpenInWorkbench && onOpenInWorkbench && (
                 <button type="button" className="ml-auto shrink-0 rounded-md border border-primary/20 px-2 py-1 text-primary hover:bg-primary/10" onClick={() => onOpenInWorkbench(tool)}>
                   在工作台重新打开
@@ -73,7 +81,7 @@ export default function ToolExecutionFrame({ executions, onOpenInWorkbench }: To
               )}
             </div>
             {/* 进度条（运行时） */}
-            {isRunning && (
+            {active && (
               <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-primary/30 to-transparent rounded-full" />
             )}
           </div>

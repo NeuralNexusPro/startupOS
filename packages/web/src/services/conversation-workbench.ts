@@ -51,6 +51,16 @@ export function createConversationWorkbenchPolicy(input: {
   };
 }
 
+// Browsers can dispatch load for HTTP errors. Our sandbox even serves the
+// missing-app page as HTML with status 200.
+export function loadedAgentViewer(frame: HTMLIFrameElement, url: string): boolean {
+  const doc = frame.contentDocument;
+  if (!doc || doc.URL !== new URL(url, window.location.origin).href
+    || doc.contentType !== 'text/html' || doc.title === '暂无应用') { return false; }
+  const navigation = doc.defaultView?.performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+  return !navigation?.responseStatus || navigation.responseStatus < 400;
+}
+
 export function consumePresentationToolEvent(
   input: ConsumePresentationToolEventInput,
 ): ConsumePresentationToolEventResult {

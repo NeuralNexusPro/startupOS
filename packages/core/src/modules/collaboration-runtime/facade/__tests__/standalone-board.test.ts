@@ -6,10 +6,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   BoardRequestConflictError, getAgentCollaborationRunDirectory, listLaunchableAgentCollaborations,
   prepareAgentCollaborationRun, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration,
+  boardAttachmentFileName, stageBoardAttachment, type BoardLaunchRequest,
 } from '../../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { CollaborationExecutionStore } from '../contract-execution';
-import { buildStandaloneWorkerPrompt, type StandaloneWorkerRequest } from '../standalone-agent-worker';
+import { buildStandaloneWorkerPrompt, standaloneWorkerSessionId, type StandaloneWorkerRequest } from '../standalone-agent-worker';
 import { advanceStandaloneBoardRun, findStandaloneBoardRun, launchStandaloneBoardRun } from '../standalone-board';
 import { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from '../standalone-run-executor';
 import type { StandaloneRunLedger } from '../standalone-work-item-plan';
@@ -38,7 +39,7 @@ async function fixture(parallel = false) {
   const restart = () => new CollaborationExecutionStore(new SolutionExecutionContractStore(root), root);
   const store = restart();
   const request = { requestId: randomUUID(), definitionId, version: 1, message };
-  const launch = (input = request) => launchStandaloneBoardRun(store, input, root, agents);
+  const launch = (input: BoardLaunchRequest = request) => launchStandaloneBoardRun(store, input, root, agents);
   const calls: StandaloneWorkerRequest[] = [];
   const ports: StandaloneRunExecutionPorts = {
     resolveIdentity: async (item) => ({ entryType: item.agentType === 'assistant' ? 'agent' : 'role-agent',
@@ -59,6 +60,55 @@ async function fixture(parallel = false) {
 }
 
 describe('board launch and recovery', () => {
+  it('F4 grants one verified attachment set only to live, confirmed root attempts, including after restart', async () => {
+    const { root, request, launch, restart, ports, decide, advance, calls } = await fixture();
+    const receipt = await stageBoardAttachment({ definitionId, version: 1, name: '资料.txt', bytes: Buffer.from('原文') }, root);
+    const input = { ...request, attachments: [receipt] };
+    const launches = await Promise.all([launch(input), launch(input)]);
+    expect(launches.map(result => result.replayed).sort()).toEqual([false, true]);
+    const { runId } = launches[0]!.ledger;
+    expect(JSON.stringify(launches)).not.toContain(receipt.id);
+    await rm(path.join(root, 'agent-collaborations', '.board-uploads'), { recursive: true });
+    const restartStore = restart();
+    const seen: string[] = [];
+    const first = await advanceStandaloneBoardRun(restartStore, { definitionId, runId }, root, {
+      ...ports, worker: { async execute(worker) {
+        calls.push(worker);
+        const sessionId = standaloneWorkerSessionId(worker);
+        const reader = worker.boardInputs!;
+        await expect(reader.read(receipt.id)).rejects.toThrow(TypeError);
+        await worker.onSessionStarted!(sessionId);
+        await expect(reader.read(randomUUID())).rejects.toThrow(TypeError);
+        seen.push((await reader.read(receipt.id)).toString());
+        return { sessionId, evidenceText: '已整理' };
+      } },
+    });
+    expect(seen).toEqual(['原文']);
+    const prompt = buildStandaloneWorkerPrompt(calls[0]!);
+    expect(prompt).toContain('read_board_attachment');
+    expect(prompt).toContain('资料.txt');
+    expect(prompt).not.toContain(receipt.id);
+    await expect(calls[0]!.boardInputs!.read(receipt.id)).rejects.toThrow(TypeError);
+    await decide(first, 0);
+    await advance(runId);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.boardInputs).toBeUndefined();
+    expect(calls[1]!.boardRequest).toEqual({ requestId: request.requestId, message });
+    expect(JSON.stringify(calls[1])).not.toContain(receipt.id);
+    expect(buildStandaloneWorkerPrompt(calls[1]!)).not.toContain('资料.txt');
+  });
+
+  it('F4 never dispatches a partial set after a run input changes', async () => {
+    const { root, request, launch, calls, advance } = await fixture();
+    const attachments = await Promise.all(['甲', '乙'].map(content =>
+      stageBoardAttachment({ definitionId, version: 1, name: '资料.txt', bytes: Buffer.from(content) }, root)));
+    const { ledger: { runId } } = await launch({ ...request, attachments });
+    const folder = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'inputs');
+    await writeFile(path.join(folder, boardAttachmentFileName(attachments[1]!)), '丙');
+    expect((await advance(runId)).workItems[0]?.status).toBe('revision');
+    expect(calls).toHaveLength(0);
+  });
+
   it('uses the published snapshot below a draft and rejects unavailable or invalid targets before reservation', async () => {
     const { root, draft, store, request, launch } = await fixture();
     await reviseAgentCollaboration(definitionId, root);

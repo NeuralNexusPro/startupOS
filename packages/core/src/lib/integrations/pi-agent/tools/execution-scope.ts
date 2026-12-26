@@ -17,6 +17,8 @@ export interface ToolExecutionContext {
 	 * 由 agent-manager 在创建会话时根据 agentType/agentBaseDir 统一解析
 	 */
 	workingDirectory?: string;
+	/** Restrict generic tools to the host-created item workspace. */
+	isolated?: boolean;
 }
 
 export interface ToolCallScope {

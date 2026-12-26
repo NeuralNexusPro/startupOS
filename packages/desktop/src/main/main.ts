@@ -1,5 +1,5 @@
 import './setup-data-root';
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
@@ -19,6 +19,9 @@ import { UserRegistryService } from './services/user-registry-service';
 import { MiscService } from './services/misc-service';
 import { OntologyDataService } from './services/ontology-data-service';
 import { CollaborationService } from './services/collaboration-service';
+import { createLocalBatchHost } from './services/local-batch-host';
+import { getDataRoot } from '@originos/core/lib/paths';
+import { registerStandaloneWorkerSessionIpc } from './services/collaboration-worker-session-ipc';
 import { AgentSessionService } from './services/agent-session-service';
 import { AgentProjectService } from './services/agent-project-service';
 import { WorkspaceService } from './services/workspace-service';
@@ -65,6 +68,7 @@ let trayManager: TrayManager | null = null;
 let shortcutManager: ShortcutManager | null = null;
 let autoUpdaterManager: AutoUpdaterManager | null = null;
 let desktopSchedulerService: DesktopSchedulerService | null = null;
+let collaborationService: CollaborationService | null = null;
 let perceptionPluginHost: PerceptionPluginHostService | null = null;
 let rendererServerProcess: ChildProcess | null = null;
 let packagedRendererUrlPromise: Promise<string> | null = null;
@@ -447,7 +451,35 @@ app.whenReady().then(() => {
   const jevProviderService = new JevProviderService();
   ipcServices.push(jevProviderService);
   ipcServices.push(new OntologyDataService());
-  ipcServices.push(new CollaborationService());
+  const isTaskBoardSender = (event: IpcMainInvokeEvent) => windowManager?.isTaskBoardSender(event) === true;
+  const grant = await createLocalBatchHost({
+    root: getDataRoot(), storage: safeStorage,
+    async confirmDirectory(directory, info) {
+      const answer = await dialog.showMessageBox({
+        type: 'question', buttons: ['取消', '允许本批读取'], defaultId: 0, cancelId: 0,
+        message: '允许本批次读取这个目录中的文件？',
+        detail: [
+          directory,
+          `流程 ${info.definitionId}（第 ${info.definitionVersion} 版），清单步骤 ${info.dispatchDeliveryId}，助手 ${info.dispatchAgentId}`,
+          `逐项接收助手 ${info.itemAgentIds.join('、')}`,
+          `仅本目录及向下 ${info.maxDepth} 层子目录，文件类型为 ${info.extensions.join('、')}。`,
+          `最多检查 ${info.maxEntries} 个条目，读取 ${info.maxInputs} 个文件，每个不超过 ${info.maxFileBytes / 1024 / 1024} MiB。`,
+        ].join('\n'),
+      });
+      return answer.response === 1;
+    },
+  }).catch(() => {
+    console.warn('[CollaborationService] 本机批量服务初始化失败，未开放批量执行');
+    return undefined;
+  });
+  collaborationService = new CollaborationService(isTaskBoardSender, { storage: safeStorage, grant });
+  if (collaborationService.batchStartup) {
+    await collaborationService.batchStartup.then(
+      () => console.info('[CollaborationService] 桌面批量工具已就绪'),
+      () => undefined,
+    );
+  }
+  registerStandaloneWorkerSessionIpc(isTaskBoardSender);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();
   const ontologyCrossPackageIpc = new OntologyCrossPackageIpcController({
     ipc: ipcMain,
@@ -556,6 +588,7 @@ function stopRendererServer(): Promise<void> {
 
 function prepareForExit(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
+  collaborationService?.dispose();
   processHealthMonitor.stop();
   windowManager?.closeAllWindows();
   localFileSystem?.dispose();

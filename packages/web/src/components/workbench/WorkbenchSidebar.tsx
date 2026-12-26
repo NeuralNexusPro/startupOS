@@ -1,11 +1,19 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+
+import { parseWorkerPresentation, type SessionPresentationArtifactView, type SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
 import { ExternalLink, Loader2, PanelRight, PanelRightClose, RefreshCw, X } from 'lucide-react';
-import type { SessionPresentationArtifactView, SessionPresentationView } from '@originos/core/lib/features/agent/presentation';
-import { WorkspaceWindow } from '@/components/os/workspace';
+
+import { readWorkerArtifact } from '@/services/agent-collaboration/deliverables';
+import { loadedAgentViewer } from '@/services/conversation-workbench';
 import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStore';
+
+import { WorkspaceWindow } from '@/components/os/workspace';
+
 import { getWorkbenchArtifactRenderer, type WorkbenchRendererResource } from './renderer-registry';
+
+import type { WorkerSessionPreview, WorkerSessionScope } from '@/services/agent-collaboration/board';
 
 interface WorkbenchSidebarProps {
   sessionId: string;
@@ -42,12 +50,17 @@ function isAllowedWorkbenchUrl(value: string): boolean {
   }
 }
 
-function SameOriginFrame({ view, reloadToken }: { view: { title: string; url: string }; reloadToken: number }) {
+const SameOriginFrame = ({ view, reloadToken, readOnly, artifactBlob }: {
+  view: { title: string; url: string };
+  reloadToken: number;
+  readOnly?: boolean;
+  artifactBlob?: string;
+}): JSX.Element => {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const loadTimeoutRef = useRef<number | null>(null);
   const clearLoadTimeout = useCallback(() => {
-    if (loadTimeoutRef.current === null) return;
+    if (loadTimeoutRef.current === null) { return; }
     window.clearTimeout(loadTimeoutRef.current);
     loadTimeoutRef.current = null;
   }, []);
@@ -62,30 +75,35 @@ function SameOriginFrame({ view, reloadToken }: { view: { title: string; url: st
     return clearLoadTimeout;
   }, [clearLoadTimeout, reloadToken, view.url]);
   if (failed) {
-    return <div role="alert" className="p-4 text-sm text-red-600">视图暂时不可用，请使用刷新重试。</div>;
+    return <div role="alert" className="p-4 text-sm text-foreground">视图暂时不可用，请使用刷新重试。</div>;
   }
   return (
     <div className="relative h-full w-full">
-      {!loaded && <div role="status" className="absolute inset-0 z-10 flex items-center justify-center bg-white/90 text-sm text-gray-500"><Loader2 className="mr-2 h-4 w-4 animate-spin" />加载视图…</div>}
+      {!loaded && <div role="status" className="absolute inset-0 z-10 flex items-center justify-center bg-card text-sm text-card-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />加载视图…</div>}
       <iframe
         key={reloadToken}
         title={view.title}
+        data-worker-artifact={artifactBlob}
         src={view.url}
         sandbox="allow-scripts allow-same-origin"
         className="h-full w-full border-0"
-        onLoad={() => {
+        onLoad={({ currentTarget }) => {
           clearLoadTimeout();
+          if (readOnly && !loadedAgentViewer(currentTarget, view.url)) {
+            setFailed(true);
+            return;
+          }
           setLoaded(true);
           setFailed(false);
         }}
-        onError={() => {
+        onErrorCapture={() => {
           clearLoadTimeout();
           setFailed(true);
         }}
       />
     </div>
   );
-}
+};
 
 function ArtifactView({ view, reloadToken }: { view: SessionPresentationArtifactView; reloadToken: number }) {
   const outcome = useMemo<{ resource?: WorkbenchRendererResource; failed: boolean }>(() => {
@@ -132,9 +150,15 @@ function calculateWorkbenchMaxWidth(hostWidth: number): number {
   );
 }
 
-function WorkbenchView({ view, reloadToken }: { view: SessionPresentationView; reloadToken: number }) {
-  if (view.kind === 'page') return <SameOriginFrame reloadToken={reloadToken} view={view} />;
-  if (view.kind === 'artifact') return <ArtifactView reloadToken={reloadToken} view={view} />;
+const WorkbenchView = ({ view, reloadToken, readOnly, artifactBlob }: {
+  view: SessionPresentationView; reloadToken: number; readOnly?: boolean; artifactBlob?: string;
+}): JSX.Element | null => {
+  if (readOnly) {
+    if (view.kind === 'workspace' || !view.url) { return null; }
+    return <SameOriginFrame readOnly artifactBlob={artifactBlob} reloadToken={reloadToken} view={{ title: view.title, url: view.url }} />;
+  }
+  if (view.kind === 'page') { return <SameOriginFrame reloadToken={reloadToken} view={view} />; }
+  if (view.kind === 'artifact') { return <ArtifactView reloadToken={reloadToken} view={view} />; }
   return (
     <WorkspaceWindow
       projectId={`${view.workspace.entryType}-${view.workspace.entryId}`}
@@ -144,9 +168,83 @@ function WorkbenchView({ view, reloadToken }: { view: SessionPresentationView; r
       initialFilePath={view.workspace.relativePath}
     />
   );
+};
+
+interface WorkerWorkbenchProps {
+  sessionId: string;
+  agentId: string;
+  runId: string;
+  readOnlyPreview: WorkerSessionPreview;
+  submittedItem?: WorkerSessionScope;
 }
 
-export function WorkbenchSidebar({ sessionId, keepOpenWhenEmpty, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
+const SubmittedArtifact = ({ scope, preview }: { scope: WorkerSessionScope; preview: WorkerSessionPreview }): JSX.Element => {
+  const [source, setSource] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let url: string | undefined;
+    let timer: number | undefined;
+    function clear(): void {
+      controller.abort();
+      window.clearTimeout(timer);
+      if (url) { URL.revokeObjectURL(url); }
+      url = undefined;
+    }
+    function fail(): void {
+      if (!signal.aborted) { clear(); setSource(''); }
+    }
+    void readWorkerArtifact(scope, preview, signal).then(result => {
+      if (signal.aborted) { return; }
+      if (!result) { fail(); return; }
+      url = URL.createObjectURL(result.blob);
+      setSource(url);
+      // Recheck the grant without disrupting the active viewer.
+      const recheck = async (): Promise<void> => {
+        if (!await result.current().catch(() => false)) { fail(); return; }
+        if (!signal.aborted) { timer = window.setTimeout(recheck, 3000); }
+      };
+      timer = window.setTimeout(recheck, 3000);
+    }).catch(fail);
+    return clear;
+  }, [scope, preview]);
+  if (source === undefined) { return <p role="status" className="p-4 text-sm">正在核对工件…</p>; }
+  if (!source) { return <p role="alert" className="p-4 text-sm">无法核对工件的版本或读取权限，请刷新重试。</p>; }
+  return <WorkbenchView readOnly artifactBlob={source} reloadToken={0} view={preview.view} />;
+};
+
+export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps): JSX.Element => {
+  return 'readOnlyPreview' in props ? <WorkerWorkbench {...props} /> : <ConversationWorkbench {...props} />;
+};
+
+/** No shared session store, workspace actions or renderer-supplied URL overrides. */
+const WorkerWorkbench = ({ sessionId, agentId, runId, readOnlyPreview, submittedItem }: WorkerWorkbenchProps): JSX.Element => {
+  const [reloadToken, setReloadToken] = useState(0);
+  const { source, view } = readOnlyPreview;
+  const canPreview = !!parseWorkerPresentation(readOnlyPreview, {
+    sessionId, agentId, runId, toolName: source.toolName, toolCallId: source.toolCallId,
+  }, window.location.origin);
+  const content = !canPreview
+    ? <p role="status" className="p-4 text-sm text-foreground">无法打开视图。预览地址或授权不可用。</p>
+    : submittedItem?.itemId && view.kind === 'artifact' && view.artifact.buildId
+      ? <SubmittedArtifact key={JSON.stringify([submittedItem, view, reloadToken])} scope={submittedItem} preview={readOnlyPreview} />
+      : <WorkbenchView key={view.url} readOnly reloadToken={reloadToken} view={view} />;
+  return (
+    <aside aria-label="会话工作台" className="flex min-h-0 min-w-0 flex-1 flex-col border-l border-border bg-card text-card-foreground">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-2 text-sm">
+        <h3 className="min-w-0 flex-1 truncate font-bold">工作台 · {view.title}</h3>
+        {canPreview && (
+          <button type="button" aria-label="刷新当前视图" className="rounded p-1 hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setReloadToken(token => token + 1)}>
+            <RefreshCw aria-hidden="true" className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+      <div className="min-h-0 flex-1 overflow-hidden">{content}</div>
+    </aside>
+  );
+};
+
+function ConversationWorkbench({ sessionId, keepOpenWhenEmpty, onOpenLegacyWorkspace, onOpenWorkspaceView, triggerRef }: WorkbenchSidebarProps) {
   const state = useConversationWorkbenchStore((store) => store.sessions[sessionId]);
   const close = useConversationWorkbenchStore((store) => store.close);
   const setActiveView = useConversationWorkbenchStore((store) => store.setActiveView);
@@ -276,10 +374,7 @@ export function WorkbenchSidebar({ sessionId, keepOpenWhenEmpty, onOpenLegacyWor
       )}
       <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium">{active?.kind === 'artifact' && active.artifact.mediaType === 'model/gltf-binary' ? '未确认方案候选' : active?.title ?? '工作台'}</div>
-          {active?.kind === 'artifact' && active.artifact.mediaType === 'model/gltf-binary' && (
-            <div className="truncate text-[10px] text-gray-500">工件证据：session/project/build/artifact 绑定已校验</div>
-          )}
+          <div className="truncate text-sm font-medium">{active?.title ?? '工作台'}</div>
         </div>
         {active?.kind === 'workspace' && onOpenLegacyWorkspace && (
           <button type="button" aria-label="在独立窗口打开" title="在独立窗口打开" onClick={onOpenLegacyWorkspace} className={toolbarButton}>

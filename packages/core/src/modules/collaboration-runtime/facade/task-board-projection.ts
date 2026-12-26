@@ -3,9 +3,8 @@ import path from "node:path";
 
 import { getDataRoot } from "../../../lib/paths";
 import { getPublishedAgentCollaboration } from '../../../lib/features/agent-collaboration';
-import { SolutionExecutionContractStore } from '../../../lib/features/solution';
 import { resolveCollaborationRunLedgerPath } from './contract-execution-ledger';
-import { CollaborationExecutionStore } from './contract-execution';
+import { currentExecutionSession, standaloneQueryStore, type StandaloneExecutionSession } from './standalone-worker-session';
 
 import { Blackboard } from "../session/blackboard";
 import type { BlackboardArtifact, CollaborationSession, RuntimeEvent, TaskItem } from "../session/types";
@@ -15,6 +14,11 @@ import type {
   WorkItemHitlRequest,
   WorkItemStatus,
 } from "./contract-execution-types";
+import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
+import type { StandaloneBatchItem, StandaloneWorkItemState } from './standalone-work-item-plan';
+import { canRetryBatchTask, hasStandaloneFileDelivery } from './standalone-batch-ledger';
+import { standaloneStopProgress } from './standalone-batch-stage';
+import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
 export type SupervisorTaskBoardStatus = WorkItemStatus | "planned";
@@ -47,14 +51,22 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
   agentName?: string;
   source: "supervisor" | "contract" | "standalone";
   runId?: string;
+  executionSession?: StandaloneExecutionSession;
   standalone?: {
     definitionId: string;
     requestId?: string;
     failureReason?: string;
+    /** Derived action availability for this snapshot. The execution host rechecks at claim time. */
+    canRetry?: boolean;
     leaseExpiresAt?: string;
     runRevision: number;
     workItemRevision: number;
+    agentType?: StandaloneWorkItemState['agentType'];
+    /** Lookup keys only. Resolve sessions and revalidate file availability through the scoped readers. */
+    items?: readonly StandaloneBoardItem[];
     artifactName: string;
+    hasFileDelivery?: true;
+    artifactDisplay?: import('../../../lib/features/agent-collaboration').ArtifactDisplay;
     criteria: readonly string[];
     upstream: readonly string[];
     downstream: readonly string[];
@@ -91,6 +103,19 @@ export interface SupervisorTaskDataChange {
   details?: Record<string, unknown>;
 }
 
+export interface StandaloneBoardItem {
+  status?: StandaloneBatchItem['status'];
+  resumeAction?: StandaloneItemResumeRequest['action'];
+  itemId: string;
+  ordinal: number;
+  displayName: string;
+  digest: string;
+  revision: number;
+  attemptId?: string;
+  previousAttemptIds?: readonly string[];
+  artifactRefs: readonly string[];
+}
+
 export interface StandaloneTaskBoardRun {
   definitionId: string;
   definitionVersion: number;
@@ -100,6 +125,8 @@ export interface StandaloneTaskBoardRun {
   createdAt: string;
   status: 'prepared' | 'running' | 'completed';
   revision: number;
+  /** Detail only. Counts unconfirmed exits across all parents after a stop request. */
+  unconfirmedItems?: number;
   requestId?: string;
   message?: string;
   taskTitle?: string;
@@ -156,18 +183,17 @@ interface ProjectMetadata {
 async function standaloneGroup(
   dataRoot: string, definitionId: string, runId: string, detail: boolean, projectName?: string,
 ): Promise<StandaloneTaskBoardRun> {
-  const contracts = new SolutionExecutionContractStore(dataRoot);
-  const store = new CollaborationExecutionStore({
-    load: (input) => contracts.load(input),
-    verifyIntegrity: async (contract) => contracts.verifyIntegrity(contract),
-  }, dataRoot);
+  const store = standaloneQueryStore(dataRoot);
   const { binding, ledger: run } = await store.inspectStandaloneRunWithBinding(definitionId, runId);
   const request = binding.boardRequest;
+  const stop = detail && standaloneStopProgress(run);
+  const batchRun = run.workItems.some(entry => entry.execution?.mode === 'forEach');
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
   if (!definition) throw new Error('已发布的协作版本不存在');
   const name = projectName ?? definition.name;
   const completedIds = new Set(run.workItems.filter((item) => item.status === 'completed').map((item) => item.id));
   const tasks: StandaloneTaskBoardRun['tasks'] = await Promise.all(run.workItems.map(async (item) => {
+    const executionSession = detail ? await currentExecutionSession(run, item, dataRoot) : undefined;
     const delivery = definition.deliveries.find((entry) => entry.id === item.deliveryId);
     const upstream = item.dependsOn.map((id) => {
       const source = run.workItems.find((entry) => entry.id === id);
@@ -179,7 +205,7 @@ async function standaloneGroup(
     let evidenceFailure: string | undefined;
     if (detail && item.workerReceipt) {
       try { evidence = await store.readStandaloneEvidence(definitionId, runId, item.id); }
-      catch (error) { evidenceFailure = error instanceof Error ? error.message : '交付证据无法读取'; }
+      catch { evidenceFailure = '交付证据无法读取'; }
     }
     return {
       id: item.id, title: delivery?.title ?? item.deliveryId,
@@ -191,11 +217,27 @@ async function standaloneGroup(
       ...(item.approvalReceipt?.decidedAt ? { completedAt: item.approvalReceipt.decidedAt } : {}),
       projectName: name, sessionId: runId, sessionGoal: definition.goal,
       agentName: item.assignedAgentId, source: 'standalone' as const, runId,
+      ...(executionSession ? { executionSession } : {}),
       standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
+        ...(detail && item.execution?.mode === 'forEach' ? { agentType: item.agentType } : {}),
+        ...(detail && item.batch ? { items: item.batch.items.map(row => {
+          const latest = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1);
+          const resumeAction = availableItemAction(run, row);
+          const previous = row.workerAttempts?.filter(entry => entry !== latest && entry.confirmedAt);
+          return {
+            ...currentBatchRow(row), digest: row.digest,
+            ...(row.workerAttempts ? { status: row.status } : {}),
+            ...(resumeAction ? { resumeAction } : {}),
+            ...(previous?.length ? { previousAttemptIds: previous.map(entry => entry.attemptId) } : {}),
+          };
+        }) } : {}),
         ...(request ? { requestId: request.requestId } : {}),
+        ...(batchRun ? { canRetry: !!request && canRetryBatchTask(run, item) } : {}),
         ...(item.leaseExpiresAt ? { leaseExpiresAt: item.leaseExpiresAt } : {}),
         ...(item.failureReason || item.machineReceipt?.reason ? { failureReason: item.failureReason ?? item.machineReceipt?.reason } : {}),
         artifactName: delivery?.artifactName ?? item.deliveryId,
+        ...(hasStandaloneFileDelivery(run, item) ? { hasFileDelivery: true as const } : {}),
+        ...(item.artifactDisplay ? { artifactDisplay: item.artifactDisplay } : {}),
         criteria: item.criteria.map((criterion) => criterion.description), upstream, downstream,
         ...(item.workerReceipt ? { evidenceHash: item.workerReceipt.evidenceHash } : {}),
         ...(item.machineReceipt ? { machineCheck: item.machineReceipt.status } : {}),
@@ -214,6 +256,7 @@ async function standaloneGroup(
   return {
     definitionId, runId, definitionVersion: run.definitionVersion, name, goal: definition.goal,
     createdAt: run.createdAt, status: run.status, revision: run.revision, tasks,
+    ...(stop ? { unconfirmedItems: stop.unconfirmedItems } : {}),
     taskTitle: deriveTaskTitle(request?.message ?? definition.goal),
     ...(request ? { requestId: request.requestId } : {}),
     ...(request && detail ? { message: request.message } : {}),

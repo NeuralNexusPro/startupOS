@@ -27,7 +27,8 @@ import {
   type AgentTaskReviewRequestV1,
 } from './task-runtime';
 import { loadFrozenSessionContext } from './session-prompt-context';
-import { loadAssetTools } from './tools/asset-runtime';
+import { loadAssetTools, loadItemTools, type ItemAgentWorkspace } from './tools/asset-runtime';
+import { isToolDisabled, loadToolConfig } from './tool-config-loader';
 
 type CognitiveSessionEndManager = Pick<CognitiveManager, 'on_session_end' | 'bindAssistantWindow' | 'takeAssistantMaintenance'>;
 
@@ -100,10 +101,15 @@ interface AssistantCognition {
   observationContext: ObservationContext;
 }
 
-export interface AssistantRuntimeReservation {
-  readonly cognition: AssistantCognition;
+interface RuntimeReservation {
+  readonly cognition?: AssistantCognition;
+  readonly item?: ItemAgentWorkspace;
   initialize<T>(operation: () => Promise<T>): Promise<T>;
   release(): void;
+}
+
+export interface AssistantRuntimeReservation extends RuntimeReservation {
+  readonly cognition: AssistantCognition;
 }
 
 function runtimeKey(id: string): string {
@@ -145,8 +151,8 @@ export class AgentManager {
   private taskRuntimes = new Map<string, AgentTaskRuntimeCoordinator>();
   // These belong to the process-wide manager, including when Next loads separate route bundles.
   private readonly maintenance = new AssistantMaintenanceQueue();
-  private readonly reservations = new Map<string, AssistantRuntimeReservation>();
-  private readonly initializing = new AsyncLocalStorage<{ id: string; owner: AssistantRuntimeReservation; active: boolean }>();
+  private readonly reservations = new Map<string, RuntimeReservation>();
+  private readonly initializing = new AsyncLocalStorage<{ id: string; owner: RuntimeReservation; active: boolean }>();
   private readonly pendingInitializations = new Map<string, number>();
   private config: Required<AgentManagerConfig>;
 
@@ -166,12 +172,35 @@ export class AgentManager {
 
   /** Claim before any file read. A legacy caller already creating or restoring an agent wins the race. */
   reserveAssistantRuntime(id: string, cognition: AssistantCognition): AssistantRuntimeReservation | null {
+    return this.reserveRuntime(id, { cognition });
+  }
+
+  /** Only a live host reservation supplies an item workspace. Never accept it in agent options or saved sessions. */
+  reserveItemRuntime(id: string, item: ItemAgentWorkspace) {
+    return this.reserveRuntime(id, { item });
+  }
+
+  hasItemReservation(id: string): boolean {
+    return !!this.reservations.get(runtimeKey(id))?.item;
+  }
+
+  initializingItemWorkspace(id?: string): ItemAgentWorkspace | undefined {
+    const scope = this.initializing.getStore();
+    if (scope?.active && scope.id === id && scope.owner === this.reservations.get(runtimeKey(scope.id))) {
+      return scope.owner.item;
+    }
+    return undefined;
+  }
+
+  private reserveRuntime<T extends { cognition: AssistantCognition } | { item: ItemAgentWorkspace }>(
+    id: string, binding: T,
+  ): (T & RuntimeReservation) | null {
     const key = runtimeKey(id);
     if (this.reservations.has(key) || this.pendingInitializations.has(key)
       || [...this.agents.keys(), ...this.taskRuntimes.keys()].some(other => runtimeKey(other) === key)) return null;
 
-    const reservation: AssistantRuntimeReservation = {
-      cognition,
+    const reservation: T & RuntimeReservation = {
+      ...binding,
       initialize: async operation => {
         if (this.reservations.get(key) !== reservation) throw new Error('WINDOW_CONFLICT');
         const scope = { id, owner: reservation, active: true };
@@ -276,6 +305,8 @@ export class AgentManager {
     this.dependencies.initializeTools();
     console.log(`[AgentManager] Built-in tools ready in ${Date.now() - toolsInitAt}ms`);
 
+    const item = this.initializingItemWorkspace(sessionId);
+    if (item && item.agentBaseDir !== options?.agentBaseDir) throw new Error('ITEM_WORKSPACE_MISMATCH');
     // Set tool execution context so file tools resolve to the correct directory
     const context: ToolExecutionContext = {
       sessionId,
@@ -283,9 +314,10 @@ export class AgentManager {
       entryId: projectId,
       agentType: options?.agentType,
       workingDirectory: options?.agentBaseDir,
+      ...(item && { isolated: true }),
     };
     setToolContext(sessionId, context);
-    getToolContextManager().setDefaultContext(context);
+    if (!item) getToolContextManager().setDefaultContext(context);
 
     let agent: OriginOSAgent;
 
@@ -318,6 +350,7 @@ export class AgentManager {
    * 调用完成后，下一条 prompt 会看到完整历史，但不会包含尚未提交的新用户消息。
    */
   async restoreAgentRuntime(session: AgentSession): Promise<RestoredAgentRuntime> {
+    if ('itemWorker' in session) throw new Error('Worker history is read-only');
     return this.withRuntimeInitialization(session.sessionId, () => this.restoreSharedRuntime(session));
   }
 
@@ -380,6 +413,7 @@ export class AgentManager {
    * 获取已有运行时；进程重启或缓存回收后则先从持久化 Session 恢复。
    */
   async getOrRestoreAgentRuntime(session: AgentSession): Promise<OriginOSAgent> {
+    if ('itemWorker' in session) throw new Error('Worker history is read-only');
     return this.withRuntimeInitialization(session.sessionId, () => this.acquireRuntime(session));
   }
 
@@ -516,6 +550,7 @@ export class AgentManager {
     options?: InProcessAgentOptions
   ): Promise<OriginOSAgent> {
     const t0 = Date.now();
+    const item = this.initializingItemWorkspace(sessionId);
     const agent = createOriginOSAgent({
       sessionId,
       systemPrompt: options?.systemPrompt,
@@ -523,6 +558,7 @@ export class AgentManager {
       variables: {
         projectId,
         projectName: options?.agentType || 'Agent Session',
+        ...(item && { projectPath: item.agentBaseDir, userId: item.userId }),
       },
       llmConfig: options?.llmConfig,
       agentType: options?.agentType,
@@ -531,8 +567,23 @@ export class AgentManager {
     agent.setChatImageRoot(options?.agentBaseDir);
 
     // Register built-in tools on the agent, filtered by agent type scopes
+    if (item) {
+      // The ordinary memory integration installs writable tools and background jobs on the shared owner.
+      // An item uses the frozen prompt only and retains the Agent's native private tools.
+      try {
+        const tools = await loadItemTools(item, options?.agentType);
+        agent.setTools(bindToolsToSession(tools, sessionId));
+        return agent;
+      } catch (error) {
+        agent.destroy();
+        throw error;
+      }
+    }
     const privateTools = await loadAssetTools(options?.agentBaseDir);
-    const scopeTools = [...getAgentToolsForScope(options?.agentType, options?.toolScopes), ...privateTools];
+    const config = options?.agentBaseDir ? loadToolConfig(options.agentBaseDir) : null;
+    const builtins = getAgentToolsForScope(options?.agentType, options?.toolScopes)
+      .filter(tool => !isToolDisabled(tool.name, config));
+    const scopeTools = [...builtins, ...privateTools];
     const tools = bindToolsToSession(
       filterDisallowedToolsForAgentType(scopeTools, options?.agentType),
       sessionId

@@ -26,6 +26,7 @@ export interface NativeWindowConfig {
 export class ElectronWindowManager {
   private readonly assistants = new AssistantWindowIpc();
   private readonly windows = new Map<string, BrowserWindow>();
+  private readonly taskBoardUrls = new WeakMap<BrowserWindow, string>();
   private mainWindow: BrowserWindow | null = null;
   private dockWindow: BrowserWindow | null = null;
   private dockVisible = false;
@@ -44,6 +45,19 @@ export class ElectronWindowManager {
     this.mainWindow = window;
   }
 
+  /** The standalone board runs in Home or in a native board opened by Home. */
+  isTaskBoardSender(event: IpcMainInvokeEvent): boolean {
+    const home = new URL(this.rendererUrl);
+    const frame = event.senderFrame;
+    if (!frame || frame.detached || frame.origin !== home.origin || home.pathname !== '/' || home.username || home.password
+      || !['http:', 'https:'].includes(home.protocol)
+      || !['localhost', '127.0.0.1', '[::1]'].includes(home.hostname)) return false;
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) return false;
+    const url = window === this.mainWindow ? home.href : this.taskBoardUrls.get(window);
+    return !!url && isWindowSender(event, window, url);
+  }
+
   private registerIpcHandlers(): void {
     const fromHome = (event: IpcMainInvokeEvent) => isWindowSender(event, this.mainWindow, new URL(this.rendererUrl).href);
     const mayControl = (event: IpcMainInvokeEvent, id: string) => {
@@ -54,7 +68,7 @@ export class ElectronWindowManager {
       if (!mayControl(event, config.id) || (config.query?.['windowType'] === 'agent' && !fromHome(event))) {
         throw new Error('Untrusted assistant opener');
       }
-      return this.createWindow(config);
+      return this.createWindow(config, event);
     });
 
     ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, (event, windowId: string) => {
@@ -214,7 +228,7 @@ export class ElectronWindowManager {
     };
   }
 
-  createWindow(config: NativeWindowConfig): string {
+  createWindow(config: NativeWindowConfig, opener?: IpcMainInvokeEvent): string {
     if (this.assistants.quitting) throw new Error('Application is closing');
     const existing = this.windows.get(config.id);
     if (existing && !existing.isDestroyed()) {
@@ -260,6 +274,11 @@ export class ElectronWindowManager {
 
     attachDevToolsContextMenu(window);
     if (scope) this.assistants.attach(window, windowUrl, scope);
+    if (config.route === '/window' && config.query?.['windowType'] === 'supervisor-task-board'
+      && config.query['entryType'] === 'supervisor-task-board' && opener
+      && opener.sender === this.mainWindow?.webContents && this.isTaskBoardSender(opener)) {
+      this.taskBoardUrls.set(window, windowUrl);
+    }
 
     // Keep native window titles owned by the window manager. Next.js may update
     // document.title after hydration, which would otherwise overwrite config.title.

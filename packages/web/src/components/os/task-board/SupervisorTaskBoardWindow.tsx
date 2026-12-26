@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openLocalFile } from '@originos/core/lib/integrations/electron/local-fs';
 import { getCollaborationTopology, createCollaborationSession, executeCollaborationSession } from '@originos/core/lib/integrations/electron/services/collaboration';
 import { normalizeRuntimeLLMConfig } from '@originos/core/lib/integrations/pi-agent/client';
+import { sanitizeAgentDisplayContent } from '@originos/core/lib/integrations/pi-agent/display-content';
 import { MultiAgentLauncher, type FormalHitlReplyRequest } from '@originos/core/modules/collaboration-runtime/ui/MultiAgentLauncher';
 import { useCollaborationUi } from '@originos/core/modules/collaboration-runtime/ui/store';
 import { TopologyGraph } from '@originos/core/modules/collaboration-runtime/ui/TopologyGraph';
@@ -32,15 +33,20 @@ import { Button } from '@/components/ui/button';
 import { ChatComposerLayout, ChatComposerSpacer } from '@/components/ui/chat-composer-layout';
 import { ChatInputBar } from '@/components/ui/chat-input-bar';
 import { MarkdownContent, AskUserQuestionComponent, parseAskUserQuestion, removeYamlBlock } from '@/components/ui/chat-message';
+import { DeliverableFiles } from '@/components/workbench/DeliverableFiles';
+import { ReadOnlyMarkdown } from '@/components/workbench/DeliverableWorkbench';
 
-import { boardTasks, deliveryCards, type MainTask } from './boardTasks';
+import { BatchItems } from './BatchItems';
+import { boardTasks, canRetryTask, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
 import { TaskConversation } from './TaskConversation';
-import { TaskKanban, formatTime, runLabel, taskStatus } from './TaskKanban';
-import { useBoardRuns, runKey, problem } from './useBoardRuns';
+import { BatchCounts, TaskKanban, formatTime, runLabel, taskStatus } from './TaskKanban';
+import { useBoardRuns, runKey, problem, lostRunAccess } from './useBoardRuns';
 import { collaborationKey, useCollaborationCatalog, useCollaborationHistory } from './useCollaborationCatalog';
 import { useTaskDrawer } from './useTaskDrawer';
+import { WorkerSessionEntry, WorkerSessionPanel } from './WorkerSession';
 
+import type { BatchIssueTarget } from '@/services/agent-collaboration/batch-notification';
 import type { SupervisorTaskBoardProject, SupervisorTaskBoardTask } from '@originos/core/modules/collaboration-runtime/facade';
 import type { CollaborationTopology, RuntimeEvent } from '@originos/core/modules/collaboration-runtime/session/types';
 
@@ -136,6 +142,7 @@ interface SupervisorTaskBoardWindowProps {
   initialProjectId?: string;
   initialProjectName?: string;
   initialRun?: RunRef;
+  initialItem?: BatchIssueTarget;
   onBuild?: () => void;
 }
 
@@ -182,8 +189,9 @@ export function restoredConversationEvents(project: SupervisorTaskBoardProject |
   return { sessionId, events };
 }
 
-export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName, initialRun, onBuild }: SupervisorTaskBoardWindowProps): React.ReactElement => {
+export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName, initialRun, initialItem, onBuild }: SupervisorTaskBoardWindowProps): React.ReactElement => {
   const [projection, setProjection] = useState<BoardProjection>();
+  const [accessLost, setAccessLost] = useState(false);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -250,16 +258,22 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
         extra.push(...older.standaloneRuns ?? []);
         next = older.nextCursor;
       }
-      setProjection(page); setHistory(extra); setCursor(next); setError(undefined);
+      setProjection(page); setHistory(extra); setCursor(next); setError(undefined); setAccessLost(false);
     } catch (reason) {
-      if (id === sequence.current) {setError(problem(reason));}
+      if (id === sequence.current) {
+        setError(problem(reason));
+        if (lostRunAccess(reason)) {setAccessLost(true);}
+      }
     } finally {
       if (id === sequence.current) {setLoading(false);}
     }
   }, [initialProjectId]);
   const runs = useBoardRuns(initialRun, load);
-  const drawer = useTaskDrawer(Boolean(runs.detail || initialProjectId));
+  const selectedRun = runs.detail ?? (!runs.selected && currentProject?.standaloneRun ? { ...currentProject.standaloneRun, tasks: currentProject.tasks } : undefined);
+  const denied = runs.selected ? runs.accessLost : accessLost;
+  const drawer = useTaskDrawer(selectedRun, projection, denied);
   const selectedTask = drawer.task;
+  const unconfirmed = denied ? undefined : selectedRun?.unconfirmedItems;
   const catalog = useMemo(() => {
     const converted = new Set(projection?.projects.flatMap(project => project.standaloneRun ? [runKey(project.standaloneRun)] : []));
     return [...(projection?.standaloneRuns ?? []), ...history].filter(run => {
@@ -284,6 +298,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   function navigate(id: string, ref?: RunRef, definitionId?: string): void {
     ++generation.current;
     if (supervisorId && supervisorId !== id) {useCollaborationUi.getState().reset();}
+    pendingIssue.current = undefined; setStaleIssue(false);
     setNotice(undefined); setTopologyLoading(false);
     if (drawer.selection) {drawer.close();}
     setParentKey(undefined); setDefinitionFilter(definitionId); setProjectFilter(id); setQuery(''); setCompose(false); setReceipt('');
@@ -296,7 +311,6 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     } else {setNotice(ref);}
     void runs.advance(ref); void load();
   }
-  const selectedRun = runs.detail ?? (!runs.selected && currentProject?.standaloneRun ? { ...currentProject.standaloneRun, tasks: currentProject.tasks } : undefined);
   const preferred = selectedRun?.definitionId ?? runs.selected?.definitionId ?? definitionFilter ?? currentProject?.tasks[0]?.standalone?.definitionId;
   const closeConversation = (): void => {
     setCompose(false); setConversationCollapsed(true); trigger.current?.focus();
@@ -403,6 +417,23 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   const mainTasks = !collaborationId && projectFilter === 'all' ? allTasks : boardTasks(visibleProjects, visibleRuns);
   const parent = mainTasks.find((item): item is MainTask => 'children' in item && item.key === parentKey);
   const childCards = selectedRun ? deliveryCards(selectedRun.tasks, selectedRun.name, selectedRun) : [];
+  // Read the current projection before opening a reminder. Never follow it into a replacement attempt.
+  const pendingIssue = useRef(initialItem);
+  const [staleIssue, setStaleIssue] = useState(false);
+  useEffect(() => {
+    const issue = pendingIssue.current;
+    if (!issue || !initialRun || !selectedRun || drawer.selection || runKey(selectedRun) !== runKey(initialRun)) { return; }
+    pendingIssue.current = undefined;
+    const card = childCards.find(entry => entry.task.id === issue.workItemId && entry.task.source === 'standalone'
+      && entry.task.runId === initialRun.runId && entry.task.standalone?.definitionId === initialRun.definitionId);
+    const row = card?.task.standalone?.items?.find(item => item.itemId === issue.itemId);
+    if (!card || row?.attemptId !== issue.attemptId
+      || (!row.resumeAction && row.status !== 'unknown' && row.status !== 'running')) {
+      setStaleIssue(true);
+      return;
+    }
+    drawer.open(card, row.itemId);
+  }, [childCards, drawer, initialRun, selectedRun]);
   const items = scoped ? childCards : parent?.children ?? mainTasks;
   function openParent(item: MainTask): void {
     if (item.run) {navigate('all', item.run, collaborationId); return;}
@@ -431,8 +462,11 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
     {directory.failed && <p role="alert" className="px-3 py-2 text-sm text-muted-foreground">协作目录加载失败，刷新后重试。</p>}
     {historyScope.error && <p role="alert" className="px-3 py-2 text-sm text-destructive">{historyScope.error}</p>}
     {historyScope.loading && !scoped && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">正在读取协作任务…</p>}
+    {staleIssue && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">
+      这条提醒对应的执行状态已变化，请查看最新进度。
+    </p>}
     {runs.error && <p role="alert" className="px-3 py-2 text-sm text-destructive">{runs.error}</p>}
-    {selectedRun && <RunReceipt run={selectedRun} advancing={runs.advancing} error={runs.actionError}
+    {selectedRun && <RunReceipt unconfirmed={unconfirmed} run={selectedRun} advancing={runs.advancing} error={runs.actionError}
       onAdvance={() => void runs.advance(selectedRun)} />}
     {runs.selected && !selectedRun && !runs.error && <p role="status" className="max-h-16 overflow-auto break-words px-3 py-2 text-sm">
       {receipt ? `${receipt} · 任务已受理，正在获取进度…` : '正在读取运行记录…'}
@@ -442,12 +476,12 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
       <h2 className="truncate font-medium">{parent.title}</h2>
       <span className="shrink-0 text-xs text-muted-foreground">子任务 {parent.children.filter(child => child.task.status === 'completed').length}/{parent.children.length}</span>
     </div>}
-    <TaskKanban items={items} onOpen={openParent} query={query}
-      selected={drawer.selection?.key} onSelect={drawer.open} />
+    <TaskKanban unconfirmed={unconfirmed} items={items} onOpen={openParent} query={query}
+      selected={drawer.selection?.key} selectedRef={drawer.origin} onSelect={drawer.open} />
   </>;
 
-  return (
-    <main ref={root} className="task-board-surface relative flex h-full min-h-0 overflow-hidden bg-background text-foreground" aria-label="任务看板">
+  const board = (
+    <div hidden={Boolean(drawer.viewer)} className={drawer.viewer ? undefined : 'contents'}>
       <div className={!compose ? 'hidden' : compact ? 'absolute inset-0 z-20' : 'w-80 shrink-0'}>
         <TaskConversation open={compose} scope={initialProjectId} preferred={preferred} onClose={closeConversation} onBuild={onBuild}
           onAccepted={accepted} generation={generation.current} />
@@ -569,6 +603,17 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           key={drawer.selection?.key}
           task={selectedTask}
           run={drawer.selection?.run}
+          unconfirmed={drawer.batchDetail?.unconfirmedItems}
+          readable={Boolean(drawer.sessionTask && !drawer.reviewChanged)}
+          workerEntry={selectedTask.source === 'standalone' && <div className="space-y-3">
+            {drawer.batchDetail
+              ? <BatchItems batch={drawer.batchDetail} viewing={Boolean(drawer.viewer)} onView={drawer.showSession}
+                initialItemId={drawer.initialItemId}
+                onRefresh={runs.selected ? runs.refresh : load} />
+              : !selectedTask.standalone?.items && selectedTask.status !== 'planned' &&
+                <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
+            {drawer.reviewChanged && <p role="status" className="text-xs text-yellow-600">结果已更新，请关闭详情并重新打开核对。</p>}
+          </div>}
           onClose={drawer.close}
           onResolveHitl={async (answer, isNote) => {
             if (!selectedTask.runId) {return false;}
@@ -598,6 +643,12 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           }}
         />
       )}
+    </div>
+  );
+  return (
+    <main ref={root} className="task-board-surface relative flex h-full min-h-0 overflow-hidden bg-background text-foreground" aria-label="任务看板">
+      {board}
+      {drawer.viewer && <WorkerSessionPanel view={drawer.viewer} onBack={drawer.back} />}
     </main>
   );
 }
@@ -699,9 +750,32 @@ const CollaborationConversationPanel = ({ compact, projectId, projectName, colla
   );
 };
 
-const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
+const TaskDeliverables = ({ task, readable }: { task: BoardTask; readable: boolean }): React.ReactElement => {
+  const delivery: (BoardTask['standalone'] & { hasFileDelivery?: true }) | undefined = task.standalone;
+  const name = delivery?.artifactName ?? '';
+  if (delivery?.hasFileDelivery !== true || !task.runId || delivery.items) {
+    return <DetailBlock title="交付物" value={name} />;
+  }
+  const submitted = task.status === 'waiting_hitl' || task.status === 'completed';
+  return <section aria-label="交付物" className="space-y-2 text-xs">
+    <h3 className="font-semibold">交付物</h3>
+    <div className="space-y-2 rounded-xl border bg-muted/30 p-3">
+      <p className="break-words">{name}</p>
+      {!submitted && <p className="text-muted-foreground">等待交付</p>}
+      {submitted && !readable && <p role="status">文件不可用，请重新核对任务。</p>}
+      {submitted && readable && <DeliverableFiles query={{ definitionId: delivery.definitionId, runId: task.runId, workItemId: task.id }}
+        state={task.status === 'waiting_hitl' ? 'pending_hitl' : 'accepted'}
+        revision={delivery.workItemRevision} display={delivery.artifactDisplay ?? 'default'} />}
+    </div>
+  </section>;
+};
+
+const TaskDetail = ({ task, run, unconfirmed, readable, workerEntry, onClose, onResolveHitl, onRetry }: {
   task: BoardTask;
   run?: Omit<BoardRun, 'tasks'>;
+  unconfirmed?: number;
+  readable: boolean;
+  workerEntry: React.ReactNode;
   onClose: () => void;
   onResolveHitl: (answer: string, isNote: boolean) => Promise<boolean>;
   onRetry: () => Promise<boolean>;
@@ -726,28 +800,37 @@ const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
     <aside className="absolute inset-y-0 right-0 z-30 flex w-full max-w-md flex-col border-l border-border bg-card shadow-xl" aria-label="任务详情" onKeyDown={event => {if (event.key === 'Escape') {onClose();}}}>
       <header className="flex items-start gap-3 border-b border-slate-200 p-4">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-medium text-indigo-600">{task.projectName}</p>
-          <h2 className="mt-1 text-sm font-semibold leading-6">{task.title}</h2>
+          <p className="truncate text-xs font-medium text-indigo-600">{task.projectName}</p>
+          <h2 className="mt-1 line-clamp-2 break-words text-sm font-semibold leading-6" title={task.title}>{task.title}</h2>
         </div>
         <button type="button" autoFocus onClick={onClose} aria-label="关闭任务详情" className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
       </header>
       <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4">
+        <BatchCounts task={task} />
+        {workerEntry}
         <dl className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2 text-xs">
           {(run?.taskTitle || task.parentTask) && <><dt className="text-muted-foreground">主任务</dt><dd className="break-words">{run?.taskTitle ?? task.parentTask?.title}</dd></>}
           {run && <><dt className="text-muted-foreground">协作版本</dt><dd>v{run.definitionVersion}</dd></>}
           <dt className="text-slate-400">执行 Agent</dt><dd className="font-medium text-slate-700">{task.agentName ?? task.assignedTo ?? '待分配'}</dd>
-          <dt className="text-slate-400">任务状态</dt><dd className="text-slate-700">{taskStatus(task)}</dd>
+          <dt className="text-slate-400">任务状态</dt><dd className="text-slate-700">{taskStatus(task, unconfirmed)}</dd>
           {task.acceptance && <><dt className="text-slate-400">确认主体</dt><dd className="text-slate-700">{task.acceptance.approverName}</dd></>}
           <dt className="text-slate-400">协同目标</dt><dd className="text-slate-700">{task.sessionGoal ?? '未记录'}</dd>
           <dt className="text-slate-400">派发时间</dt><dd className="text-slate-700">{formatTime(task.createdAt)}</dd>
-          <dt className="text-slate-400">会话</dt><dd className="break-all font-mono text-[11px] text-slate-500">{task.sessionId}</dd>
+          <dt className="text-slate-400">{task.source === 'standalone' ? '运行编号' : '会话'}</dt><dd className="break-all font-mono text-[11px] text-slate-500">{task.sessionId}</dd>
         </dl>
         <DetailBlock title="任务说明" value={task.description} />
         {task.standalone && <>
-          <MarkdownDetailBlock title="Agent 输出" value={taskValue(task.output, '等待 Agent 产出')} />
-          {expiredTask(task) && <DetailBlock title="执行超时" value="上一次执行已超时。重试将重新执行这项交付。" />}
+          <section>
+            <h3 className="mb-2 text-xs font-semibold">Agent 输出</h3>
+            <div className="prose prose-sm max-w-none overflow-auto break-words rounded-xl border bg-muted/30 p-3 text-xs dark:prose-invert">
+              <ReadOnlyMarkdown text={sanitizeAgentDisplayContent(taskValue(task.output, '等待 Agent 产出'))} />
+            </div>
+          </section>
+          {expiredTask(task) && (!canRetryTask(task)
+            ? <DetailBlock title="执行状态待确认" value="任务长时间未更新，尚未确认执行是否结束。请刷新查看最新状态，避免重复执行。" />
+            : <DetailBlock title="执行超时" value="上一次执行已超时。重试将重新执行这项交付。" />)}
           {task.standalone.failureReason && <DetailBlock title="失败原因" value={task.standalone.failureReason} />}
-          <DetailBlock title="交付物" value={task.standalone.artifactName} />
+          <TaskDeliverables task={task} readable={readable} />
           <DetailBlock title="完成标准" value={task.standalone.criteria.join('\n') || '未定义'} />
           <DetailBlock title="交接关系" value={`上游：${task.standalone.upstream.join('、') || '无'}\n下游：${task.standalone.downstream.join('、') || '无'}`} />
           {task.standalone.machineCheck && <DetailBlock title="机器检查" value={task.standalone.machineCheck === 'rework' ? '未通过，需返工' : '已通过'} />}
@@ -780,7 +863,7 @@ const TaskDetail = ({ task, run, onClose, onResolveHitl, onRetry }: {
             </div>
           </section>
         )}
-        {(task.status === 'needs_review' || task.source === 'standalone' && (task.status === 'revision' || task.status === 'failed' || expiredTask(task))) && task.runId && (
+        {canRetryTask(task) && task.runId && (
           <section aria-label="任务重试">
             <button
               type="button"

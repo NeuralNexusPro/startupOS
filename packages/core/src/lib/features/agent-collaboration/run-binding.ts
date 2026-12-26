@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
 import {
   BoardRequestConflictError, boardRequestDigest, createOnce, normalizeBoardRequest,
-  readBoardRequestIndex, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
+  readBoardRequestIndex, requestFile, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
 } from './board-request';
-import { getPublishedAgentCollaboration } from './definition';
+import { checkBoardInputPaths, openBoardInputs, prepareBoardInputs } from './board-inputs';
+import { AgentCollaborationValidationError, getPublishedAgentCollaboration } from './definition';
+import { validateDeliveryExecution } from './editor';
 import { buildAgentCollaborationExecutionPlan, type AgentCollaborationExecutionPlan } from './execution-plan';
+
+import type { AgentCollaborationDefinition, CollaborationExecutionCapabilities, CollaborationValidationPurpose } from './types';
 
 export interface AgentCollaborationRunBinding {
   readonly runId: string;
@@ -17,7 +22,7 @@ export interface AgentCollaborationRunBinding {
   readonly definitionVersion: number;
   readonly preparedAt: string;
   readonly plan: AgentCollaborationExecutionPlan;
-  readonly boardRequest?: { readonly requestId: string; readonly message: string };
+  readonly boardRequest?: Readonly<Pick<BoardLaunchRequest, 'requestId' | 'message' | 'attachments'>>;
 }
 
 const IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
@@ -31,16 +36,26 @@ export function getAgentCollaborationRunDirectory(
   return path.join(root, 'agent-collaborations', definitionId, 'runs', runId);
 }
 
+async function buildRunPlan(
+  definitionId: string, version: number, root: string, agents: readonly Pick<UserAgent, 'id' | 'agentType'>[],
+  capabilities?: CollaborationExecutionCapabilities,
+): Promise<AgentCollaborationExecutionPlan> {
+  const snapshot = await getPublishedAgentCollaboration(definitionId, version, root);
+  if (!snapshot || snapshot.id !== definitionId || snapshot.version !== version) {
+    throw new Error('已发布的协作版本不存在');
+  }
+  return buildAgentCollaborationExecutionPlan(snapshot, agents, capabilities);
+}
+
 /** Freeze a published definition and its resolved Agent identities for a future run. */
 export async function prepareAgentCollaborationRun(
   definitionId: string,
   definitionVersion: number,
   root = getDataRoot(),
   availableAgents: readonly Pick<UserAgent, 'id' | 'agentType'>[] = listUserAgents(),
+  capabilities?: CollaborationExecutionCapabilities,
 ): Promise<AgentCollaborationRunBinding> {
-  const definition = await getPublishedAgentCollaboration(definitionId, definitionVersion, root);
-  if (!definition) throw new Error('已发布的协作版本不存在');
-  const plan = buildAgentCollaborationExecutionPlan(definition, availableAgents);
+  const plan = await buildRunPlan(definitionId, definitionVersion, root, availableAgents, capabilities);
   const runId = `run-${randomUUID()}`;
   const binding: AgentCollaborationRunBinding = {
     runId,
@@ -58,41 +73,60 @@ export async function prepareAgentCollaborationRun(
 /** Caller serializes this reservation and ledger initialization by request ID. */
 export async function prepareBoardRunBinding(
   request: BoardLaunchRequest, root = getDataRoot(), agents: BoardAgents = listUserAgents(),
+  capabilities?: CollaborationExecutionCapabilities,
 ): Promise<{ binding: AgentCollaborationRunBinding; replayed: boolean }> {
   const input = normalizeBoardRequest(request);
-  const { definitionId, version, requestId, message } = input;
+  const { definitionId, version, requestId, message, attachments } = input;
+  const runId = `run-board-${requestId}`;
   const index = await readBoardRequestIndex(requestId, root);
   if (index) {
     if (index.digest !== boardRequestDigest(input) || index.definitionId !== definitionId || index.version !== version) {
       throw new BoardRequestConflictError();
     }
-    const binding = await readAgentCollaborationRunBinding(definitionId, index.runId, root);
+    const binding = await loadRunBinding(definitionId, index.runId, root, { capabilities });
     if (binding) return { binding, replayed: true };
   }
-  const snapshot = await getPublishedAgentCollaboration(definitionId, version, root);
-  if (!snapshot || snapshot.id !== definitionId || snapshot.version !== version) throw new Error('已发布的协作版本不存在');
-  const plan = buildAgentCollaborationExecutionPlan(snapshot, agents);
+  if (attachments) await checkBoardInputPaths(input, root, runId);
+  const plan = await buildRunPlan(definitionId, version, root, agents, capabilities);
+  // The entire ordered set must be recoverable from the run before publishing a locator.
+  if (attachments) {
+    await prepareBoardInputs(input, root, runId, plan.levels.flat().some(step => step.execution?.mode === 'forEach'));
+  }
   const replayed = Boolean(index) || !await reserveBoardRequest(input, root);
   if (replayed && !index) {
     const concurrent = await readBoardRequestIndex(requestId, root);
     if (concurrent?.digest !== boardRequestDigest(input)) throw new BoardRequestConflictError();
   }
-  const runId = `run-board-${requestId}`;
   const directory = getAgentCollaborationRunDirectory(definitionId, runId, root);
   const binding: AgentCollaborationRunBinding = {
     runId, scope: { kind: 'agent-collaboration', definitionId }, definitionVersion: version,
-    preparedAt: new Date().toISOString(), plan, boardRequest: { requestId, message },
+    preparedAt: new Date().toISOString(), plan, boardRequest: { requestId, message, ...(attachments ? { attachments } : {}) },
   };
-  if (await createOnce(path.join(directory, 'binding.json'), binding)) return { binding, replayed };
-  const existing = await readAgentCollaborationRunBinding(definitionId, runId, root);
-  if (!existing) throw new Error('无法恢复协作请求');
-  return { binding: existing, replayed: true };
+  try {
+    if (await createOnce(path.join(directory, 'binding.json'), binding)) return { binding, replayed };
+    const existing = await loadRunBinding(definitionId, runId, root, { capabilities });
+    if (!existing) throw new Error('无法恢复协作请求');
+    return { binding: existing, replayed: true };
+  } catch (error) {
+    if (!attachments || replayed) throw error;
+    // Under the launch lock only the creator may undo its own failed reservation.
+    await fs.unlink(requestFile(root, requestId));
+    throw new TypeError('无法绑定本次任务附件');
+  }
 }
 
-export async function readAgentCollaborationRunBinding(
+export function readAgentCollaborationRunBinding(
   definitionId: string,
   runId: string,
   root = getDataRoot(),
+  purpose: CollaborationValidationPurpose = 'inspect-frozen',
+): Promise<AgentCollaborationRunBinding | null> {
+  return loadRunBinding(definitionId, runId, root, purpose);
+}
+
+async function loadRunBinding(
+  definitionId: string, runId: string, root: string,
+  launch: CollaborationValidationPurpose | { capabilities?: CollaborationExecutionCapabilities },
 ): Promise<AgentCollaborationRunBinding | null> {
   const file = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'binding.json');
   let raw: string;
@@ -107,21 +141,72 @@ export async function readAgentCollaborationRunBinding(
     throw new Error('协作运行绑定与作用域不匹配');
   }
   if (runId.startsWith('run-board-') || binding.boardRequest) {
-    const request = binding.boardRequest;
-    if (!request || !request.message || typeof request.message !== 'string') throw new Error('看板请求已损坏');
-    const index = await readBoardRequestIndex(request.requestId, root);
-    const digest = boardRequestDigest({ definitionId, version: binding.definitionVersion, requestId: request.requestId, message: request.message });
-    if (!index || index.runId !== runId || index.definitionId !== definitionId
-      || index.version !== binding.definitionVersion || index.digest !== digest) throw new Error('看板请求与运行绑定不一致');
+    await verifyBoardRequest(binding, root);
   }
   const published = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion, root);
-  if (!published) throw new Error('协作运行绑定引用的已发布版本不存在');
-  const agents = binding.plan.levels.flat().map((step) => ({ id: step.agentId, agentType: step.agentType }));
-  let expected: AgentCollaborationExecutionPlan;
-  try { expected = buildAgentCollaborationExecutionPlan(published, agents); }
-  catch { throw new Error('协作运行绑定与已发布契约不一致'); }
-  if (JSON.stringify(binding.plan) !== JSON.stringify(expected)) {
-    throw new Error('协作运行绑定与已发布契约不一致');
+  if (!published) { throw new Error('协作运行绑定引用的已发布版本不存在'); }
+  verifyFrozenPlan(binding.plan, published, typeof launch === 'string' ? launch : 'current');
+  // A board replay can still initialize a ledger, so check the current host before returning it.
+  if (typeof launch === 'object') {
+    const issues = published.deliveries.flatMap((delivery, index) =>
+      validateDeliveryExecution(delivery.execution, index, launch.capabilities));
+    if (published.deliveries.some(row => row.execution?.mode === 'forEach')
+      && launch.capabilities?.permitsBatch && !launch.capabilities.permitsBatch(published)) {
+      issues.push({ path: 'deliveries', message: '当前宿主未授权此批量流程' });
+    }
+    if (issues.length) { throw new AgentCollaborationValidationError(issues); }
   }
   return binding;
+}
+
+async function verifyBoardRequest(binding: AgentCollaborationRunBinding, root: string): Promise<void> {
+  const { boardRequest: request, definitionVersion: version, scope: { definitionId }, runId } = binding;
+  if (!request || !request.message || typeof request.message !== 'string') { throw new Error('看板请求已损坏'); }
+  const input = { ...request, definitionId, version };
+  if (request.attachments !== undefined) {
+    normalizeBoardRequest(input);
+    await checkBoardInputPaths(input, root, runId);
+  }
+  const index = await readBoardRequestIndex(request.requestId, root);
+  const digest = boardRequestDigest(input);
+  if (!index || index.runId !== runId || index.definitionId !== definitionId
+    || index.version !== version || index.digest !== digest) {
+    if (request.attachments !== undefined) throw new TypeError('看板请求与运行绑定不一致');
+    throw new Error('看板请求与运行绑定不一致');
+  }
+}
+
+/** Only a frozen ordinary root can obtain a reader. Dispatchers use the dedicated manifest host. */
+export async function openBoardWorkerInputs(
+  definitionId: string, runId: string, deliveryId: string, root = getDataRoot(),
+) {
+  const binding = await readAgentCollaborationRunBinding(definitionId, runId, root, 'current');
+  if (!binding?.boardRequest?.attachments) throw new TypeError('运行没有已绑定的附件');
+  const attachments = binding.boardRequest.attachments;
+  const { boardRequest, definitionVersion: version, plan } = binding;
+  const steps = plan.levels.flat();
+  const target = steps.find(step => step.deliveryId === deliveryId);
+  const dispatcher = steps.some(step => step.execution?.mode === 'forEach' && step.dependsOn.includes(deliveryId));
+  if (!target || target.execution?.mode === 'forEach' || (!dispatcher && target.dependsOn.length)) return;
+  const read = await openBoardInputs({ ...boardRequest, definitionId, version }, root, runId);
+  if (dispatcher) return;
+  return { attachments, read };
+}
+
+function verifyFrozenPlan(
+  plan: AgentCollaborationExecutionPlan, published: AgentCollaborationDefinition, purpose: CollaborationValidationPurpose,
+): void {
+  const steps = plan.levels.flat();
+  const agents = steps.map((step) => ({ id: step.agentId, agentType: step.agentType }));
+  let expected: AgentCollaborationExecutionPlan;
+  // Verify all recognized modes using frozen identities, even after a host downgrade.
+  try { expected = buildAgentCollaborationExecutionPlan(published, agents, { supportsForEach: true }, purpose); }
+  catch { throw new Error('协作运行绑定与已发布契约不一致'); }
+  // Compare the persisted shape (undefined fields omitted), ignoring object key order only.
+  if (!isDeepStrictEqual(plan, JSON.parse(JSON.stringify(expected)))) {
+    const frozen = new Map(steps.map(step => [step.deliveryId, step.execution]));
+    const index = published.deliveries.findIndex(({ id, execution }) => !isDeepStrictEqual(frozen.get(id), execution));
+    const field = index < 0 ? '' : `：deliveries[${index}].execution`;
+    throw new Error(`协作运行绑定与已发布契约不一致${field}`);
+  }
 }

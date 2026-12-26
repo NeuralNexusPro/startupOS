@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { StandaloneWorkerRequest } from '../standalone-agent-worker';
+import { reserveWorkerAttempt } from '../standalone-worker-attempt';
+import { installAgent } from './standalone-batch-fixture';
 
 const runtime = vi.hoisted(() => ({
   launch: vi.fn(),
@@ -11,7 +13,10 @@ const runtime = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../../lib/features/services/launcher', () => ({ launch: runtime.launch }));
-vi.mock('../../../../lib/features/agent/server', () => ({ agentManager: { getAgent: runtime.getAgent } }));
+vi.mock('../../../../lib/features/agent/server', () => ({
+  agentSessionService: { beginWorkerHistory: async () => ({ observe: () => undefined, flush: async () => undefined }) },
+  agentManager: { getAgent: runtime.getAgent, getOrCreateAgent: vi.fn() },
+}));
 
 import { buildStandaloneWorkerPrompt, originOSStandaloneWorker, standaloneWorkerSessionId } from '../standalone-agent-worker';
 
@@ -22,6 +27,51 @@ afterEach(() => {
 });
 
 describe('standalone Agent Worker adapter', () => {
+  it('F4 installs a temporary ordinal reader that supplies the selected bytes to the Pi loop', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'acb-read-')); roots.push(root);
+    const base = fixtureRequest();
+    const item = { ...base.item, dependsOn: [], claimOperationId: base.operationId };
+    const read = vi.fn(async () => Buffer.from('第二份资料'));
+    const request: StandaloneWorkerRequest = {
+      ...base, artifactRoot: root, upstreamArtifacts: [], boardRequest: { requestId: 'req', message: '整理' },
+      item: { ...item, workerAttempts: [reserveWorkerAttempt(base.runId, item, base.operationId)] },
+      onSessionStarted: vi.fn(async () => {}),
+      boardInputs: {
+        attachments: ['private-id-1', 'private-id-2'].map(id => ({ id, name: '说明.txt', size: 15, sha256: 'a'.repeat(64) })),
+        read,
+      },
+    };
+    const sessionId = standaloneWorkerSessionId(request);
+    runtime.launch.mockResolvedValue({ success: true, sessionId });
+    const { pi, seen, session, tools } = await installAgent(sessionId, 'normal', {
+      name: 'read_board_attachment', arguments: { number: 2 },
+    });
+    await originOSStandaloneWorker.execute(request);
+    expect(request.onSessionStarted).toHaveBeenCalledWith(sessionId);
+    expect(seen[0]).toEqual([...tools.map(tool => tool.name), 'read_board_attachment']);
+    expect(read).toHaveBeenCalledWith('private-id-2');
+    expect(JSON.stringify(pi.state.messages)).toContain('第二份资料');
+    expect(JSON.stringify(pi.state.messages)).not.toContain('private-id');
+    expect(session.getTools()).toEqual(tools);
+    await expect(originOSStandaloneWorker.execute({ ...request, item: base.item })).rejects.toThrow('普通首步');
+  });
+
+  it('preserves the ordinary tool set and prompt for a single delivery', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'acb-agent-worker-')); roots.push(root);
+    const request = { ...fixtureRequest(), artifactRoot: root };
+    const sessionId = standaloneWorkerSessionId(request);
+    const messages: { role: string; content: string }[] = [];
+    const prompt = vi.fn(async () => { messages.push({ role: 'assistant', content: '普通交付' }); });
+    const setTools = vi.fn();
+    runtime.launch.mockResolvedValue({ success: true, sessionId });
+    runtime.getAgent.mockReturnValue({
+      getSessionState: async () => ({ sessionId, messages }), subscribe: () => () => undefined, prompt, setTools,
+    });
+    expect(await originOSStandaloneWorker.execute(request)).toEqual({ sessionId, evidenceText: '普通交付' });
+    expect(prompt).toHaveBeenCalledWith(buildStandaloneWorkerPrompt(request));
+    expect(setTools).not.toHaveBeenCalled();
+  });
+
   it('launches the assigned Agent, captures its answer, and reuses the same session on duplicate execution', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'acb-agent-worker-')); roots.push(root);
     const request: StandaloneWorkerRequest = {
@@ -41,7 +91,7 @@ describe('standalone Agent Worker adapter', () => {
       messages.push({ role: 'user', content }, { role: 'assistant', content: '提纲：清晨的薄雾。' });
     });
     runtime.launch.mockResolvedValue({ success: true, sessionId });
-    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), prompt });
+    runtime.getAgent.mockReturnValue({ getSessionState: async () => ({ messages }), subscribe: () => () => undefined, prompt });
 
     const first = await originOSStandaloneWorker.execute(request);
     expect(first).toEqual({ sessionId, evidenceText: '提纲：清晨的薄雾。' });
