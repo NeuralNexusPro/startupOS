@@ -57,6 +57,7 @@ import {
 import { FileCollaborationMutationLock } from './contract-execution-lock';
 import * as ops from './contract-execution-ops';
 import {
+  replaceRunLedgerFile,
   runClaimAttempt,
   runMutate,
   runPath,
@@ -370,10 +371,11 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const temporary = `${filePath}.${randomUUID()}.tmp`;
     await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), { flag: 'wx' });
     try {
-      // Once rename starts the claim may be durable. Never report cancellation after that point.
-      shutdown?.throwIfAborted();
-      beforeRename?.();
-      await fs.rename(temporary, filePath);
+      // Never report cancellation after a successful rename has made the claim durable.
+      await replaceRunLedgerFile(temporary, filePath, () => {
+        shutdown?.throwIfAborted();
+        beforeRename?.();
+      });
     } finally {
       await fs.rm(temporary, { force: true });
     }

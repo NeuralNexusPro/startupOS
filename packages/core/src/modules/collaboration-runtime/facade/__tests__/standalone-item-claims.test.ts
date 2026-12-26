@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FileCollaborationMutationLock, type CollaborationMutationLockPort } from '../contract-execution';
 import { standaloneItemSessionId } from '../standalone-item-receipt';
@@ -98,6 +98,62 @@ describe('ACB.9-C2 只按真实余量认领', () => {
     const last = await f.store.claimStandaloneItems(request(await f.inspect()));
     expect(last.claims.map(c => c.itemId)).toEqual([rows(f.materialized)[4]!.itemId]);
     expect(f.listInputs).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Windows 并发读取运行账本', () => {
+  const blocked = (code: string) => Object.assign(new Error(code), { code });
+  function platform(value: NodeJS.Platform) {
+    vi.stubGlobal('process', Object.create(process, { platform: { value } }));
+    return vi.spyOn(fs, 'rename');
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('共享冲突只重试同一份临时文件，整组只认领一次', async () => {
+    const f = await setup(5);
+    const rename = platform('win32')
+      .mockRejectedValueOnce(blocked('EPERM'))
+      .mockRejectedValueOnce(blocked('EBUSY'))
+      .mockRejectedValueOnce(blocked('EACCES'));
+    const { claims, ledger } = await f.store.claimStandaloneItems(f.input);
+    expect(rename).toHaveBeenCalledTimes(4);
+    expect(new Set(rename.mock.calls.map(([from]) => from)).size).toBe(1);
+    expect(claims).toHaveLength(4);
+    expect(ledger.revision).toBe(f.input.expectedRunRevision + claims.length);
+    expect(await f.inspect()).toEqual(ledger);
+  });
+
+  it('等待重试时租约失效，拒绝写入会话确认', async () => {
+    const f = await setup(1);
+    let now = new Date();
+    const store = f.restart({ clock: () => now });
+    const { claims, ports, ledger } = await store.claimStandaloneItems(f.input);
+    const before = await f.disk();
+    const rename = platform('win32').mockImplementationOnce(async () => {
+      now = new Date(rows(ledger)[0]!.workerAttempts![0]!.leaseExpiresAt);
+      throw blocked('EPERM');
+    });
+    const claim = claims[0]!;
+    await expect(ports.confirmSession(claim, standaloneItemSessionId(claim))).rejects.toThrow('失去当前执行权');
+    expect(rename).toHaveBeenCalledOnce();
+    expect(await f.disk()).toBe(before);
+  });
+
+  it.each([
+    ['win32', 'EPERM', 6], ['win32', 'ENOSPC', 1], ['linux', 'EPERM', 1],
+  ] as const)('%s 遇到 %s 时保留旧账本并清理临时文件', async (os, code, attempts) => {
+    const f = await setup(1);
+    const before = await f.disk();
+    const error = blocked(code);
+    const rename = platform(os).mockRejectedValue(error);
+    await expect(f.store.claimStandaloneItems(f.input)).rejects.toBe(error);
+    expect(rename).toHaveBeenCalledTimes(attempts);
+    expect(await f.disk()).toBe(before);
+    await expect(fs.stat(rename.mock.calls[0]![0])).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 
