@@ -31,8 +31,8 @@ export interface StandaloneWorkerRequest extends WorkerOwner {
   readonly artifactName?: string;
   readonly boardRequest?: { readonly requestId: string; readonly message: string };
   readonly boardInputs?: StandaloneBoardInputs;
-  /** Downstream steps must also keep the run's private files outside ordinary file tools. */
-  readonly hasBoardAttachments?: boolean;
+  /** Host-only check of the dispatcher's authorized list. Never copied to the prompt or tool arguments. */
+  readonly boardSelectionDigest?: string;
   readonly finalDeliverable: string;
   readonly item: StandaloneWorkItemState;
   readonly artifactRoot: string;
@@ -182,10 +182,11 @@ function installWorkerTool(agent: Awaited<ReturnType<typeof launchWorker>>['agen
 }
 
 // A deserialized Worker return, even with correct hashes, cannot establish live tool provenance.
-const captured = new WeakSet<StandaloneBatchReceipt>();
+const captured = new WeakMap<StandaloneBatchReceipt, string | undefined>();
 
-export function isCapturedStandaloneBatchReceipt(value: unknown): value is StandaloneBatchReceipt {
-  return captured.has(value as StandaloneBatchReceipt);
+export function isCapturedStandaloneBatchReceipt(value: unknown, selectionDigest?: string): value is StandaloneBatchReceipt {
+  const receipt = value as StandaloneBatchReceipt;
+  return captured.has(receipt) && (selectionDigest === undefined || captured.get(receipt) === selectionDigest);
 }
 
 /** Select only for the dispatch node identified by the frozen plan. No request selects a host. */
@@ -209,7 +210,7 @@ async function executeWorker(
   request: StandaloneWorkerRequest, batch?: StandaloneBatchHost,
 ): Promise<StandaloneWorkerResult> {
   const sessionId = standaloneWorkerSessionId(request);
-  const { item, operationId, runId, shutdown, artifactRoot, boardInputs } = request;
+  const { item, operationId, runId, shutdown, artifactRoot, boardInputs, boardSelectionDigest } = request;
   const { artifactPath } = item;
   shutdown?.throwIfAborted();
   const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
@@ -288,7 +289,7 @@ async function executeWorker(
           userId: batch.userId, runId, workItemId: item.id,
           assignedAgentId: item.assignedAgentId, attemptId: operationId, claimOperationId: operationId,
           sessionId, toolName: batch.toolName, toolCallId,
-        }, shutdown ? AbortSignal.any([signal, shutdown]) : signal),
+        }, shutdown ? AbortSignal.any([signal, shutdown]) : signal, boardSelectionDigest),
       });
       const after = await agent.getSessionState();
       if (after.sessionId !== sessionId) throw new Error('分发工具回执会话不匹配');
@@ -300,7 +301,7 @@ async function executeWorker(
       if (original) agent.setTools(original);
       await recorder.flush(messages);
     }
-    captured.add(receipt);
+    captured.set(receipt, boardSelectionDigest);
     return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
   }
   const unsubscribe = agent.subscribe(recorder.observe);
@@ -317,7 +318,7 @@ async function executeWorker(
     await withWorkerInputs({
       sessionId, agentBaseDir: request.identity.agentBaseDir, runId, workItemId: item.id, artifactRoot,
       outputPath: artifactPath ? path.join(artifactRoot, artifactPath) : undefined, collections: inputs,
-      boardInputs, hasBoardAttachments: request.hasBoardAttachments,
+      boardInputs,
     }, () => agent.prompt(prompt));
     const after = await agent.getSessionState();
     if (originalTools && (after.sessionId !== sessionId || agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent)) {

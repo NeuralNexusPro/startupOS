@@ -23,6 +23,7 @@ import {
 import { openBatchUpstream } from './standalone-batch-upstream';
 import { batchDependencies } from './standalone-batch-handoff';
 import { isBatchDispatcher } from './standalone-batch-ledger';
+import { boardSelectionDigest } from './standalone-batch-manifest';
 import { resolveStandaloneWorkerIdentity, type StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type {
   StandaloneBatchItemAttempt, StandaloneItemIssue, StandaloneWorkItemState, StandaloneRunLedger,
@@ -200,7 +201,7 @@ async function runStandaloneWorkItem(
         boardRequest: { requestId: request.requestId, message: request.message },
         title: step.title, artifactName: step.artifactName,
       } : {}),
-      ...(request?.attachments ? { hasBoardAttachments: true } : {}),
+      ...(dispatcher && request?.attachments ? { boardSelectionDigest: boardSelectionDigest(request.attachments) } : {}),
       ...(boardInputs ? { boardInputs } : {}),
       artifactRoot, upstreamArtifacts, identity, shutdown,
       ...(batches.length ? { batchUserId: batches[0]!.batch!.source.userId } : {}),

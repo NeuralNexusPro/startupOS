@@ -7,7 +7,7 @@ import { hashJson } from './standalone-item-receipt';
 import { verifyBatchStop } from './standalone-item-recovery';
 import { verifyStandaloneItemHistory } from './standalone-item-ledger';
 import {
-  batchWorkerReceipt, standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
+  batchWorkerReceipt, boardSelectionDigest, standaloneBatchEvidence, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt,
 } from './standalone-batch-manifest';
 
 import type {
@@ -25,15 +25,31 @@ export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: strin
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
 }
 
-/** Direct uploads are already filtered at admission. Neither a partial set nor a reordered
- * manifest may replace the user's exact selection, even during ledger recovery. */
+/** Live capture checks source keys. On replay the signed-off manifest and its evidence are
+ * checked separately. Each skipped upload must consume one explicit exclusion of that name. */
 export function verifyBoardManifest(receipt: StandaloneBatchReceipt, attachments?: readonly BoardAttachment[]) {
   if (!attachments) return;
   const { entries, exclusions } = receipt.manifest;
-  if (receipt.source.input.kind !== 'attachment' || exclusions.length || entries.length !== attachments.length
-    || attachments.some(({ name, sha256 }, i) => entries[i]?.displayName !== name || entries[i]?.digest !== sha256)) {
-    throw new TypeError('分发清单与本次所选附件或顺序不一致');
+  if (receipt.source.input.kind !== 'attachment' || !entries.length || entries.length + exclusions.length !== attachments.length) {
+    throw new TypeError('分发清单未完整核对本次所选附件');
   }
+  const excluded = new Map<string, number>();
+  for (const { displayName, reason } of exclusions) {
+    if (!reason.trim()) throw new TypeError('清单缺少排除原因');
+    excluded.set(displayName, (excluded.get(displayName) ?? 0) + 1);
+  }
+  let index = 0;
+  for (const { name, sha256 } of attachments) {
+    const next = entries[index];
+    if (next?.displayName === name && next.digest === sha256) {
+      index++;
+      continue;
+    }
+    const count = excluded.get(name);
+    if (!count) throw new TypeError('分发清单与本次所选附件或顺序不一致');
+    excluded.set(name, count - 1);
+  }
+  if (index !== entries.length) throw new TypeError('分发清单缺少有效附件');
 }
 
 /** A retry targets a failed delivery. Per-item parents have separate, attempt-scoped commands. */
@@ -67,9 +83,11 @@ export function acceptBatchSubmission(
   ledger: StandaloneRunLedger, item: StandaloneWorkItemState, input: {
     batchReceipt?: StandaloneBatchReceipt; claimOperationId: string; operationId: string;
     evidenceText?: string; payloadHash: string; workerSessionId?: string;
-  }, now: Date,
+  }, now: Date, attachments?: readonly BoardAttachment[],
 ): StandaloneBatchReceipt {
-  if (!isCapturedStandaloneBatchReceipt(input.batchReceipt)) throw new Error('缺少可信分发工具回执');
+  if (!isCapturedStandaloneBatchReceipt(input.batchReceipt, attachments && boardSelectionDigest(attachments))) {
+    throw new Error('缺少可信分发工具回执');
+  }
   const claim = ledger.operations.find(op => op.operationId === input.claimOperationId);
   check(claim?.workItemId === item.id && claim.kind === 'claim' && item.claimOperationId === input.claimOperationId
     && item.status === 'running' && item.leaseExpiresAt && Date.parse(item.leaseExpiresAt) > now.getTime());

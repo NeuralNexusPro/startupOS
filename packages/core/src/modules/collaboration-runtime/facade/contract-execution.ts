@@ -1069,7 +1069,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       if (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision) {
         throw new CollaborationMutationConflictError('独立协作账本版本已变更');
       }
-      const receipt = acceptBatchSubmission(before, item, input, this.clock());
+      const receipt = acceptBatchSubmission(before, item, input, this.clock(), binding.boardRequest?.attachments);
       verifyBoardManifest(receipt, binding.boardRequest?.attachments);
       files.set(item.id, await checkBatchFiles(this.dataRoot, input.definitionId, { item, receipt }, true));
     }, 'submit');

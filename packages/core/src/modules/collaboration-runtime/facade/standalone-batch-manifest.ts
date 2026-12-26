@@ -4,6 +4,7 @@ import type { AgentTool } from '@originos/pi-agent-adapter';
 import { z } from 'zod';
 
 import { collaborationIdPattern } from '../../../lib/features/agent-collaboration/editor';
+import type { BoardAttachment } from '../../../lib/features/agent-collaboration';
 import { IDENTIFIER } from './contract-execution-shared';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -74,6 +75,11 @@ function hash(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** Bind the ordered candidate list without passing upload IDs or paths to the dispatcher. */
+export function boardSelectionDigest(attachments: readonly Pick<BoardAttachment, 'name' | 'sha256'>[]): string {
+  return hash(JSON.stringify(attachments.map(({ name, sha256 }) => [name, sha256])));
+}
+
 function sourceKey(input: StandaloneBatchInput, inputRef: string): string {
   return hash(JSON.stringify([input.kind, input.ref, inputRef]));
 }
@@ -98,7 +104,9 @@ export function standaloneBatchEvidence(receipt: Pick<StandaloneBatchReceipt, 's
   return `分发清单已提交，有效输入 ${entries.length} 项，排除 ${exclusions.length} 项。\n回执摘要 ${binding}`;
 }
 
-function acceptToolResult(parameters: StandaloneBatchToolParameters, details: unknown): StandaloneBatchReceipt {
+function acceptToolResult(
+  parameters: StandaloneBatchToolParameters, details: unknown, preserveOrder: boolean,
+): StandaloneBatchReceipt {
   const parsed = toolResultSchema.safeParse(details);
   if (!parsed.success) throw new Error('分发工具清单格式无效');
   const { source, manifest } = parsed.data;
@@ -106,11 +114,15 @@ function acceptToolResult(parameters: StandaloneBatchToolParameters, details: un
     throw new Error('分发工具清单来源不匹配');
   }
   const normalized = { source, manifest, manifestDigest: manifestDigest(manifest, source.input) };
-  const remaining = new Map(parameters.inputs.map(row => [row.sourceKey, row]));
+  const remaining = new Map(parameters.inputs.map((row, index) => [row.sourceKey, { ...row, index }]));
+  let previous = -1;
   for (const entry of manifest.entries) {
     const authorized = remaining.get(entry.sourceKey);
     if (!authorized || authorized.displayName !== entry.displayName || authorized.inputRef !== entry.inputRef
       || authorized.digest !== entry.digest) throw new Error('清单输入越权或版本不匹配');
+    // Even identical files have distinct source keys. Exclusions may create gaps, never inversions.
+    if (preserveOrder && authorized.index <= previous) throw new TypeError('分发清单与本次所选附件顺序不一致');
+    previous = authorized.index;
     remaining.delete(entry.sourceKey);
   }
   for (const row of manifest.exclusions) {
@@ -122,7 +134,7 @@ function acceptToolResult(parameters: StandaloneBatchToolParameters, details: un
 }
 
 export async function prepareStandaloneBatchTool(
-  host: StandaloneBatchHost, scope: StandaloneBatchScope, signal: AbortSignal,
+  host: StandaloneBatchHost, scope: StandaloneBatchScope, signal: AbortSignal, selectionDigest?: string,
 ) {
   const expected = scopeSchema.readonly().safeParse(scope);
   if (!expected.success || scope.userId !== host.userId || scope.toolName !== host.toolName) {
@@ -145,13 +157,18 @@ export async function prepareStandaloneBatchTool(
     throw new Error('未获准读取本批次，请重新提供有效批次');
   }
   signal.throwIfAborted();
+  if (selectionDigest !== undefined && (input.kind !== 'attachment' || !rows.length
+    || rows.some(row => !row.digest)
+    || boardSelectionDigest(rows.map(row => ({ name: row.displayName, sha256: row.digest! }))) !== selectionDigest)) {
+    throw new TypeError('分发候选与本次所选附件或顺序不一致');
+  }
   const source = Object.freeze({ ...expected.data, input });
   const inputs = rows.map(row => Object.freeze({ sourceKey: sourceKey(input, row.inputRef), ...row }));
   if (new Set(inputs.map(row => row.sourceKey)).size !== inputs.length) throw new Error('清单来源键重复');
   const parameters: StandaloneBatchToolParameters = Object.freeze({
     mode: 'manifest-only', source, batchId, inputs: Object.freeze(inputs),
   });
-  return { parameters, accept: (details: unknown) => acceptToolResult(parameters, details) };
+  return { parameters, accept: (details: unknown) => acceptToolResult(parameters, details, selectionDigest !== undefined) };
 }
 
 /**
