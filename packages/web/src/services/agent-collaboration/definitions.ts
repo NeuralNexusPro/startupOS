@@ -5,7 +5,7 @@ import { desktopHost, dispatchDesktop } from './batch-bridge';
 
 import type { AgentCollaborationExecutionPlan, listLaunchableAgentCollaborations } from '@originos/core/lib/features/agent-collaboration';
 import type {
-  AgentCollaborationDefinition as Definition, CollaborationExecutionCapabilities, CollaborationValidationIssue,
+  AgentCollaborationDefinition as Definition, CollaborationExecutionCapabilities, CollaborationFlowData, CollaborationValidationIssue,
 } from '@originos/core/lib/features/agent-collaboration/types';
 
 export class DefinitionError extends Error {
@@ -68,6 +68,9 @@ export const definitions = {
   },
   save: ({ id, name, goal, finalDeliverable, deliveries, editorLayout }: Definition): Promise<Definition> =>
     send('POST', { id, name, goal, finalDeliverable, deliveries, editorLayout }),
+  // Omit the source ID even for a full snapshot. The server allocates a new draft.
+  create: ({ name, goal, finalDeliverable, deliveries, editorLayout }: CollaborationFlowData): Promise<Definition> =>
+    send('POST', { name, goal, finalDeliverable, deliveries, editorLayout }),
   version: (id: string, action: 'publish' | 'revise'): Promise<Definition> =>
     action === 'publish' && desktopHost() ? publishOnDesktop(id) : send('PATCH', { id, action }),
   plan: ({ id, version }: Definition, signal: AbortSignal): Promise<AgentCollaborationExecutionPlan> => request(

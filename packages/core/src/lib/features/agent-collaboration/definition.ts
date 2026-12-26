@@ -5,63 +5,17 @@ import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents } from '../user-registry';
-import { collaborationIdPattern, parseDeliveryExecution, validateAgentCollaboration, validateDeliveryGraph } from './editor';
+import { inputSchema, normalizeLayout } from './definition-schema';
+import { collaborationIdPattern, validateAgentCollaboration, validateDeliveryGraph } from './editor';
 import type {
-  AgentCollaborationDefinition, CollaborationEditorLayout, CollaborationExecutionCapabilities, CollaborationValidationIssue,
+  AgentCollaborationDefinition, CollaborationExecutionCapabilities, CollaborationValidationIssue,
 } from './types';
 
 export { validateAgentCollaboration } from './editor';
 
-const criterionSchema = z.object({ id: z.string(), description: z.string(), check: z.enum(['artifact_exists', 'human']) });
-const executionSchema = z.unknown().transform((value, context) => {
-  const parsed = parseDeliveryExecution(value);
-  if (!('path' in parsed)) return parsed;
-  context.addIssue({ code: 'custom', path: [parsed.path], message: parsed.message });
-  return z.NEVER;
-});
-const deliverySchema = z.object({
-  id: z.string(), agentId: z.string(), title: z.string(), artifactName: z.string(),
-  artifactPath: z.string().optional(), externalInputs: z.array(z.string()).optional(),
-  artifactDisplay: z.enum(['default', 'markdown', 'html']).optional(),
-  criteria: z.array(criterionSchema), dependsOn: z.array(z.string()),
-  execution: executionSchema.optional(),
-  requiresHitl: z.boolean(), approverName: z.string().optional(),
-  notificationConnectorIds: z.array(z.string()),
-});
-const inputSchema = z.object({
-  id: z.string().optional(), name: z.string(), goal: z.string(), finalDeliverable: z.string(),
-  editorLayout: z.unknown().optional(),
-  deliveries: z.array(deliverySchema), status: z.enum(['draft', 'published']),
-});
 const storedSchema = inputSchema.extend({
   id: z.string(), version: z.number().int().safe().positive(), createdAt: z.string(), updatedAt: z.string(),
 });
-
-const coordinate = z.number().finite().min(-1e7).max(1e7);
-const pointSchema = z.object({ x: coordinate, y: coordinate });
-const layoutSchema = z.object({
-  schemaVersion: z.literal(1),
-  viewport: pointSchema.extend({ zoom: z.number().finite().min(0.05).max(8) }),
-  nodes: z.unknown(),
-});
-
-// Inspect only current delivery keys. Ignore stale or invalid coordinates without
-// rejecting an otherwise recoverable contract or persisting arbitrary UI data.
-function normalizeLayout(
-  value: unknown, deliveries: AgentCollaborationDefinition['deliveries'],
-): CollaborationEditorLayout | undefined {
-  const result = layoutSchema.safeParse(value);
-  if (!result.success) return undefined;
-  const { nodes, viewport } = result.data;
-  if (!nodes || typeof nodes !== 'object' || Array.isArray(nodes)) return undefined;
-  const positions: CollaborationEditorLayout['nodes'] = Object.create(null);
-  for (const { id } of deliveries) {
-    if (!Object.prototype.hasOwnProperty.call(nodes, id)) continue;
-    const point = pointSchema.safeParse((nodes as Record<string, unknown>)[id]);
-    if (point.success) positions[id] = { x: point.data.x, y: point.data.y };
-  }
-  return { schemaVersion: 1, viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom }, nodes: positions };
-}
 
 function parseContract<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown): T {
   const result = schema.safeParse(value);

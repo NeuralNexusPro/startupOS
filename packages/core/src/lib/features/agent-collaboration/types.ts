@@ -60,6 +60,9 @@ export interface AgentCollaborationDefinition {
   updatedAt: string;
 }
 
+export type CollaborationFlowData = Pick<AgentCollaborationDefinition,
+  'name' | 'goal' | 'finalDeliverable' | 'deliveries' | 'editorLayout'>;
+
 export interface CollaborationValidationIssue {
   path: string;
   message: string;

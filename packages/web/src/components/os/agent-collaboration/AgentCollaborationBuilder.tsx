@@ -13,9 +13,10 @@ import { Button } from '@/components/ui/button';
 
 import { AgentCollaborationRunPanel } from './AgentCollaborationRunPanel';
 import { CollaborationFlow } from './flow';
+import { FlowFileActions } from './FlowFileActions';
 
 import type { AgentCollaborationExecutionPlan } from '@originos/core/lib/features/agent-collaboration';
-import type { AgentCollaborationDefinition as Definition, CollaborationValidationIssue as Issue } from '@originos/core/lib/features/agent-collaboration/types';
+import type { AgentCollaborationDefinition as Definition, CollaborationFlowData, CollaborationValidationIssue as Issue } from '@originos/core/lib/features/agent-collaboration/types';
 
 interface Props {
   agents: Array<{ id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }>;
@@ -59,9 +60,13 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const [store] = useState(createBuilderStore);
   const {
     definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history,
+    importFlow, exportFlow,
     executionCapabilities, setExecutionCapabilities, concurrencyInputs, setExecutionMode, setConcurrencyInput, blurConcurrencyInput,
   } = useStore(store);
   const [panel, setPanel] = useState<Panel>(null);
+  const [imported, setImported] = useState<Definition>();
+  const [fileError, setFileError] = useState('');
+  useEffect(() => { setFileError(''); }, [definition]);
   const [focusIssue, setFocusIssue] = useState<Issue | null>(null);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState(false);
@@ -132,6 +137,18 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const open = (item?: Definition): void => guard(() => {
     select(item); setPanel(null); setFocusIssue(null);
   });
+  const openFile = (flow: CollaborationFlowData): void => {
+    if (dialog.current?.open) {return;}
+    setFileError('');
+    guard(() => {
+      void importFlow(flow).then(saved => {
+        if (!saved) {return;}
+        setImported(store.getState().definition);
+        setPanel(null);
+        setFocusIssue(null);
+      });
+    });
+  };
   const locate = (issue: Issue): void => {
     if (Object.hasOwn(fields, issue.path)) {
       setPanel('goals');
@@ -178,16 +195,18 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         event.preventDefault(); history(event.shiftKey ? 'redo' : 'undo');
       }
     }}>
-    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-3">
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-[1_1_21rem] items-center gap-2">
         <div className="flex shrink-0 items-center gap-1">
           <Button size="sm" variant={panel === 'list' ? 'secondary' : 'outline'} aria-label="我的协作" aria-expanded={panel === 'list'} className="gap-1.5 px-2" onClick={() => toggle('list')}>
             <PanelLeft size={16} className="hidden sm:block" />我的协作
             <span className="rounded bg-secondary px-1.5 text-xs tabular-nums text-secondary-foreground">{loading ? '…' : listError ? '—' : items.length}</span>
           </Button>
-          <Button size="sm" variant="ghost" className="w-8 gap-1 px-0 xl:w-auto xl:px-2" aria-label="新建协作" title="新建协作" onClick={() => open()} disabled={busy}>
-            <Plus size={16}/><span className="hidden xl:inline">新建协作</span>
+          <Button size="sm" variant="ghost" className="w-8 gap-1 px-0 [@container_(min-width:960px)]:w-auto [@container_(min-width:960px)]:px-2" aria-label="新建协作" title="新建协作" onClick={() => open()} disabled={busy}>
+            <Plus size={16}/><span className="hidden [@container_(min-width:960px)]:inline">新建协作</span>
           </Button>
+          <FlowFileActions key={`${definition.id}:${definition.version}:${definition.status}`} disabled={busy || loading}
+            onImport={openFile} onExport={exportFlow} onError={setFileError} />
         </div>
         {initialized && <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -214,6 +233,13 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         </>}
       </div>}
     </header>
+    {fileError && <p role="alert" className="px-4 py-2 text-destructive">{fileError}</p>}
+    {definition === imported && !error && !fileError && <div role="status" className="flex items-center gap-2 border-b border-border bg-muted/50 px-4 py-1 text-xs">
+      <Check size={14} className="shrink-0 text-primary" />
+      <span>已导入为新草稿。{!waitingForAgents && definition.deliveries.some(item => !agentIds.has(item.agentId))
+        && '部分助手不可用，请单独安装 Agent 包或在节点中重新选择助手。'}</span>
+      <Button size="icon" variant="ghost" aria-label="关闭导入提示" className="ml-auto size-7 shrink-0" onClick={() => setImported(undefined)}><X size={14}/></Button>
+    </div>}
     {error && !issues.some(issue => hasInlineIssue(issue) && issue.message === error) && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
     {listError && <p role="alert" className="px-4 py-2">无法读取协作列表。<button className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button></p>}
     <div className="relative isolate flex min-h-0 flex-1 overflow-hidden [container-type:inline-size]">

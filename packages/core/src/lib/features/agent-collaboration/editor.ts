@@ -1,7 +1,10 @@
+import { inputSchema, normalizeLayout, parseDeliveryExecution } from './definition-schema';
 import type {
   AgentCollaborationDefinition, ArtifactDisplay, CollaborationDelivery, CollaborationExecutionCapabilities,
-  CollaborationValidationIssue, CollaborationValidationPurpose, DeliveryExecution,
+  CollaborationFlowData, CollaborationValidationIssue, CollaborationValidationPurpose,
 } from './types';
+
+export { parseDeliveryExecution };
 
 export const collaborationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
 
@@ -23,29 +26,6 @@ export function suggestArtifactDisplay(relative: string): ArtifactDisplay {
   if (/\.html?$/i.test(file)) return 'html';
   if (/\.(?:md|markdown)$/i.test(file)) return 'markdown';
   return 'default';
-}
-
-function hasOwn<K extends string>(value: object, key: K): value is Record<K, unknown> {
-  return Object.hasOwn(value, key);
-}
-
-/** Parse an explicitly supplied setting. Paths are relative to execution. */
-export function parseDeliveryExecution(value: unknown): DeliveryExecution | CollaborationValidationIssue {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || !hasOwn(value, 'mode')
-    || (value.mode !== 'once' && value.mode !== 'forEach')) {
-    return { path: 'mode', message: '请选择有效的执行方式' };
-  }
-  if (value.mode === 'once' && hasOwn(value, 'maxConcurrency')) {
-    return { path: 'maxConcurrency', message: '执行一次不能设置最大并发数' };
-  }
-  const extra = Object.keys(value).find((key) => key !== 'mode' && key !== 'maxConcurrency');
-  if (extra !== undefined) return { path: extra, message: '不支持此执行设置' };
-  if (value.mode === 'once') return { mode: 'once' };
-  const limit = hasOwn(value, 'maxConcurrency') ? value.maxConcurrency : undefined;
-  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
-    return { path: 'maxConcurrency', message: `请输入大于 0 的整数，且不能超过 ${Number.MAX_SAFE_INTEGER}` };
-  }
-  return { mode: 'forEach', maxConcurrency: limit };
 }
 
 /** Shared by publication and runtime boundaries. Reading a definition needs no host capability. */
@@ -188,8 +168,30 @@ export function validateAgentCollaboration(
   return issues;
 }
 
+const flowSchema = inputSchema.pick({
+  name: true, goal: true, finalDeliverable: true, deliveries: true, editorLayout: true,
+});
+
+/** Project both local snapshots and imported JSON onto the same portable fields, including nested data. */
+export function parseCollaborationFlow(value: unknown): CollaborationFlowData {
+  const result = flowSchema.safeParse(value);
+  if (!result.success) {
+    const field = result.error.issues[0]?.path.join('.');
+    throw new Error(field ? `工作流格式无效，请检查 ${field}` : '请选择工作流 JSON 文件');
+  }
+  const { name, goal, finalDeliverable, editorLayout } = result.data;
+  const deliveries = result.data.deliveries as CollaborationDelivery[];
+  const [issue] = graphIssues(deliveries, false);
+  if (issue) throw new Error(issue.message);
+  return { name, goal, finalDeliverable, deliveries, editorLayout: normalizeLayout(editorLayout, deliveries) };
+}
+
 /** Published snapshots must have a valid graph even when the reading host cannot run them. */
 export function validateDeliveryGraph(deliveries: readonly CollaborationDelivery[]): CollaborationValidationIssue[] {
+  return graphIssues(deliveries, true);
+}
+
+function graphIssues(deliveries: readonly CollaborationDelivery[], requireManifest: boolean): CollaborationValidationIssue[] {
   const issues: CollaborationValidationIssue[] = [];
   const add = (path: string, message: string): void => { issues.push({ path, message }); };
   const ids = new Set<string>();
@@ -204,7 +206,7 @@ export function validateDeliveryGraph(deliveries: readonly CollaborationDelivery
       add(`deliveries[${index}].dependsOn`, '依赖的交付任务无效');
       continue;
     }
-    if (delivery.execution?.mode === 'forEach' && delivery.dependsOn.length !== 1) {
+    if (requireManifest && delivery.execution?.mode === 'forEach' && delivery.dependsOn.length !== 1) {
       add(`deliveries[${index}].dependsOn`, '请为按需并发节点连接一个清单来源');
       continue;
     }

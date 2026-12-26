@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.45
+**版本：** 2.6.46
 **日期：** 2026-12-26
 **状态：** 强制执行
 
@@ -672,6 +672,8 @@ CognitiveManager
 
 独立协作的 Flow 编辑和校验使用 `@originos/core/lib/features/agent-collaboration/editor` 纯模块。服务端通过 `@originos/core/lib/features/agent-collaboration` 处理本地存储和发布。依赖以交付任务 `dependsOn` 为准，定义中的可选 `editorLayout` 仅保存节点位置与视口，不参与执行和验收。
 
+工作流 JSON 的导入和导出共用编辑器纯函数 `parseCollaborationFlow`。文件仅包含名称、目标、最终交付物、交付节点及可选画布布局。节点按 ID 引用助手，不携带 Agent 包、宿主能力、运行记录或交付文件。导入时由服务端分配新的草稿 ID，发布仍需核对目标环境的助手和执行能力。
+
 交付节点的可选 `execution` 缺省按单次执行，`forEach` 要求一个直接上游和正安全整数 `maxConcurrency`。上限为 1 时仍按项执行。执行能力 `CollaborationExecutionCapabilities` 只由可信宿主提供，缺省关闭，禁止由草稿、请求或用户消息启用。发布、发起和看板重放复用 Core 校验，旧定义不补写字段。运行绑定按原发布版本保存执行方式和上限，不持久化宿主能力。只读核对必须验证完整冻结计划。运行门面在认领和写入前检查整份计划，普通 Worker 不得接收逐项父节点。详见 [ACB.7 架构](docs/specs/epic-ACB/story-ACB.7/architecture.md)。
 
 看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
@@ -1324,7 +1326,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-26（v2.6.45，明确独立批次工作台的预留范围）
+**最后更新：** 2026-12-26（v2.6.46，明确工作流 JSON 的可移植字段与新草稿导入规则）
+
+**历史更新：** 2026-12-26（v2.6.45，明确独立批次工作台的预留范围）
 
 **历史更新：** 2026-12-26（v2.6.44，统一执行会话的受信展示与普通、逐项文件的操作）
 

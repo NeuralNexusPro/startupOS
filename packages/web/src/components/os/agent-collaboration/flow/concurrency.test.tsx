@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor, within, type RenderResult } from '@
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import * as downloads from '@/services/download-attachment';
+
 import { AgentCollaborationBuilder } from '../AgentCollaborationBuilder';
 
 import type {
@@ -41,7 +43,7 @@ function configured(): Definition {
   return item;
 }
 
-type SaveBody = Pick<Definition, 'id' | 'name' | 'goal' | 'finalDeliverable' | 'deliveries' | 'editorLayout'>;
+type SaveBody = Pick<Definition, 'name' | 'goal' | 'finalDeliverable' | 'deliveries' | 'editorLayout'> & { id?: string };
 interface Host {
   saves: SaveBody[];
   versions: Definition[];
@@ -64,7 +66,7 @@ function host(initial: Definition, capabilities: unknown = { supportsForEach: tr
     if (init.method === 'POST') {
       const body = JSON.parse(String(init.body)) as SaveBody;
       log.saves.push(body);
-      current = { ...current, ...body };
+      current = body.id ? { ...current, ...body } : { ...body, id: 'new-flow', status: 'draft', version: 1, createdAt: '', updatedAt: '' };
     } else {
       const issue = log.failures.shift();
       if (issue) {return new Response(JSON.stringify({ error: '发布失败', issues: [issue] }), { status: 400 });}
@@ -101,6 +103,108 @@ afterEach(() => {
   Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('协作流 JSON 导入导出', () => {
+  function choose(text: string, size = text.length): void {
+    const input = screen.getByLabelText('选择工作流文件');
+    fireEvent.change(input, { target: { files: [{ size, text: async (): Promise<string> => text }] } });
+  }
+
+  it('从已发布流程导出，再导入为新草稿，保留画布、助手引用和并发配置', async () => {
+    const original = configured();
+    original.status = 'published';
+    original.version = 3;
+    original.name = '三维/建模';
+    original.deliveries[1]!.agentId = 'missing-agent';
+    const { saves, versions } = host(original);
+    const download = vi.spyOn(downloads, 'downloadAttachment').mockImplementation(() => undefined);
+    await mount(400, 300);
+    fireEvent.click(button('导出工作流'));
+    const [filename, bytes] = download.mock.calls[0]!;
+    expect(filename).toBe('三维-建模.json');
+    const text = new TextDecoder().decode(bytes);
+    const { name, goal, finalDeliverable, deliveries, editorLayout } = original;
+    expect(JSON.parse(text)).toEqual({ name, goal, finalDeliverable, deliveries, editorLayout });
+    expect(saves).toHaveLength(0);
+    const picker = vi.spyOn(HTMLInputElement.prototype, 'click');
+    fireEvent.click(button('导入工作流'));
+    expect(picker).toHaveBeenCalledOnce();
+    choose(text);
+    await screen.findByText(/已导入为新草稿.*单独安装 Agent 包/);
+    expect(saves).toEqual([JSON.parse(text)]);
+    expect(screen.getByText('草稿 v1')).toBeInTheDocument();
+    expect(button('撤销')).toBeDisabled();
+    select();
+    expect(limit()).toHaveValue('4');
+    publish();
+    expect(await screen.findByText(/所选 Agent 不存在/)).toBeInTheDocument();
+    expect(versions).toHaveLength(0);
+    fireEvent.click(button('我的协作'));
+    expect(screen.getByText(/v3 · 已发布/)).toBeInTheDocument();
+    expect(screen.getByText(/v1 · 草稿/)).toBeInTheDocument();
+  });
+
+  it('导出采用当前修改，非法输入不回退旧值。导入前可以取消或保存原草稿', async () => {
+    const { saves } = host(configured());
+    const download = vi.spyOn(downloads, 'downloadAttachment').mockImplementation(() => undefined);
+    await mount();
+    select();
+    edit('');
+    fireEvent.click(button('导出工作流'));
+    expect(download).not.toHaveBeenCalled();
+    edit('7');
+    fireEvent.click(button('导出工作流'));
+    expect(JSON.parse(new TextDecoder().decode(download.mock.calls[0]![1])).deliveries[1].execution.maxConcurrency).toBe(7);
+    const snapshot = JSON.stringify({ ...configured(), status: 'published', version: 3, runs: ['private'] });
+    choose(snapshot);
+    fireEvent.click(await screen.findByText('继续编辑'));
+    expect(saves).toHaveLength(0);
+    expect(limit()).toHaveValue('7');
+    choose(snapshot);
+    fireEvent.click(await screen.findByText('保存后离开'));
+    await screen.findByText('已导入为新草稿。');
+    expect(saves[0]?.id).toBe('model-flow');
+    expect(saves[0]?.deliveries[1]?.execution?.maxConcurrency).toBe(7);
+    expect(saves[1]).not.toHaveProperty('id');
+    expect(saves[1]).not.toHaveProperty('runs');
+    expect(saves[1]?.deliveries[1]?.execution?.maxConcurrency).toBe(4);
+  });
+
+  it('文件损坏、过大或创建失败时保留原画布和未保存的输入', async () => {
+    const { saves } = host(configured());
+    await mount();
+    select();
+    edit('8');
+    choose('{');
+    await screen.findByText(/有效的 JSON/);
+    choose('{}', 2 * 1024 * 1024 + 1);
+    await screen.findByText(/不能超过/);
+    choose('{}');
+    await screen.findByText(/工作流格式无效/);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(saves).toHaveLength(0);
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('保存失败')));
+    choose(JSON.stringify(configured()));
+    fireEvent.click(await screen.findByText('放弃修改'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('保存失败');
+    expect(limit()).toHaveValue('8');
+    expect(button('撤销')).toBeEnabled();
+  });
+
+  it('读取期间切换到新协作，旧文件随后读完也不创建或切换草稿', async () => {
+    const { saves } = host(configured());
+    await mount();
+    const pending = Promise.withResolvers<string>();
+    const file = { size: 100, text: (): Promise<string> => pending.promise };
+    fireEvent.change(screen.getByLabelText('选择工作流文件'), { target: { files: [file] } });
+    expect(button('导入工作流')).toBeDisabled();
+    fireEvent.click(button('新建协作'));
+    pending.resolve(JSON.stringify(configured()));
+    await pending.promise;
+    expect(saves).toHaveLength(0);
+    expect(screen.getByText('从一位助手开始')).toBeInTheDocument();
+  });
 });
 
 describe('Flow 检查器执行方式', () => {

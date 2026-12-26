@@ -1,11 +1,11 @@
-import { parseDeliveryExecution, validateDeliveryExecution, validateDeliveryGraph } from '@originos/core/lib/features/agent-collaboration/editor';
+import { parseCollaborationFlow, parseDeliveryExecution, validateDeliveryExecution, validateDeliveryGraph } from '@originos/core/lib/features/agent-collaboration/editor';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 
 import { definitions, DefinitionError } from '@/services/agent-collaboration/definitions';
 
 import type {
   AgentCollaborationDefinition as Definition, CollaborationExecutionCapabilities, CollaborationValidationIssue,
-  DeliveryExecution,
+  CollaborationFlowData, DeliveryExecution,
 } from '@originos/core/lib/features/agent-collaboration/types';
 
 function blank(): Definition {
@@ -33,7 +33,9 @@ interface BuilderState extends DraftState {
   items: Definition[];
   initialized: boolean;
   executionCapabilities: CollaborationExecutionCapabilities;
-  pending: Operation | null;
+  pending: Operation | 'import' | null;
+  exportFlow: () => CollaborationFlowData;
+  importFlow: (flow: CollaborationFlowData) => Promise<boolean>;
   load: (signal: AbortSignal) => Promise<void>;
   select: (item?: Definition) => void;
   change: (patch: Partial<Definition>, group?: string, ephemeral?: boolean) => void;
@@ -75,6 +77,26 @@ function executionIssues({ definition, concurrencyInputs }: Draft, options: {
 
 function withExecution(definition: Definition, id: string, execution: DeliveryExecution): Definition['deliveries'] {
   return definition.deliveries.map(item => item.id === id ? { ...item, execution } : item);
+}
+
+function flowForExport(draft: Draft): CollaborationFlowData {
+  const [issue] = executionIssues(draft);
+  if (issue) {throw new Error(issue.message);}
+  return parseCollaborationFlow(draft.definition);
+}
+
+async function saveImportedDraft(flow: CollaborationFlowData, set: StoreApi<BuilderState>['setState']): Promise<boolean> {
+  set({ pending: 'import', error: '' });
+  try {
+    const saved = await definitions.create(flow);
+    set(({ items }) => ({ ...reset(saved), initialized: true, items: [saved, ...items] }));
+    return true;
+  } catch (reason) {
+    set({ error: reason instanceof Error ? reason.message : '导入失败，请重试' });
+    return false;
+  } finally {
+    set({ pending: null });
+  }
 }
 
 export function createBuilderStore(): StoreApi<BuilderState> {
@@ -122,6 +144,12 @@ export function createBuilderStore(): StoreApi<BuilderState> {
       if (get().pending) {return;}
       lastGroup = undefined;
       set({ ...reset(item ?? blank()), initialized: true });
+    },
+    exportFlow: (): CollaborationFlowData => flowForExport(get()),
+    async importFlow(flow): Promise<boolean> {
+      if (get().pending) {return false;}
+      lastGroup = undefined;
+      return saveImportedDraft(flow, set);
     },
     change(patch, group, ephemeral = false): void {
       const state = get();
