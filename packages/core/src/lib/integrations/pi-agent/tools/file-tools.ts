@@ -9,6 +9,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@originos/pi-agen
 import type { ToolRegistration } from "../types";
 import { promises as fs } from "fs";
 import { changeManagedFile, FileVersionConflict, readManagedPath } from "./managed-file";
+import { isWorkerPrivateInput } from "./worker-inputs";
 import path from "path";
 import { joinToolDisplayPath, normalizeToolDisplayPath, resolveToolPath } from "./path-utils";
 
@@ -450,6 +451,7 @@ const ListFilesTool: ToolRegistration = {
 					if (realEntry !== realBoundary && !realEntry.startsWith(realBoundary + path.sep)) {
 						continue; // entry 通过 symlink 越界，跳过
 					}
+					if (isWorkerPrivateInput(entryAbs) || isWorkerPrivateInput(realEntry)) continue;
 					const relativePath = joinToolDisplayPath(base, entry.name);
 					const type = entry.isDirectory() ? "directory" : "file";
 					items.push({ name: entry.name, path: relativePath, type });

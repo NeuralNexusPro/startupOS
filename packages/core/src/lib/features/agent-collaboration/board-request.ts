@@ -6,11 +6,12 @@ import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
+import { boardAttachmentsSchema, hasBoardFileSource } from './board-attachment';
 import { getPublishedAgentCollaboration } from './definition';
 import { collaborationIdPattern } from './editor';
 import { buildAgentCollaborationExecutionPlan } from './execution-plan';
 
-import type { CollaborationExecutionCapabilities } from './types';
+import type { BoardAttachment, CollaborationExecutionCapabilities } from './types';
 
 export type BoardAgents = readonly Pick<UserAgent, 'id' | 'agentType'>[];
 export interface BoardLaunchRequest {
@@ -18,6 +19,7 @@ export interface BoardLaunchRequest {
   definitionId: string;
   version: number;
   message: string;
+  attachments?: readonly BoardAttachment[];
 }
 
 export class BoardRequestConflictError extends Error {
@@ -34,7 +36,14 @@ export function normalizeBoardRequest(input: BoardLaunchRequest): BoardLaunchReq
   if (!message || Array.from(message).length > 4000) throw new TypeError('任务要求须为 1–4000 个字符');
   if (!Number.isSafeInteger(input.version) || input.version < 1 || typeof input.definitionId !== 'string'
     || !collaborationIdPattern.test(input.definitionId)) throw new TypeError('已发布协作版本无效');
-  return { definitionId: input.definitionId, version: input.version, requestId: boardRequestId(input.requestId), message };
+  const request = { definitionId: input.definitionId, version: input.version, requestId: boardRequestId(input.requestId), message };
+  if (input.attachments === undefined) return request;
+  const attachments = boardAttachmentsSchema.safeParse(input.attachments);
+  if (!attachments.success) throw new TypeError('附件引用无效，请重新选择 1 至 100 个文件');
+  if (hasBoardFileSource(message) || 'batchId' in input || 'directory' in input || 'inputDirectory' in input) {
+    throw new TypeError('附件不能与输入目录或批次号同时使用');
+  }
+  return { ...request, attachments: attachments.data as BoardAttachment[] };
 }
 
 export function boardRequestId(value: string): string {
@@ -43,10 +52,15 @@ export function boardRequestId(value: string): string {
 }
 
 export function boardRequestDigest(input: BoardLaunchRequest): string {
-  return createHash('sha256').update(JSON.stringify([input.requestId, input.definitionId, input.version, input.message])).digest('hex');
+  // Preserve the exact four-element encoding of already accepted text requests.
+  const fields: unknown[] = [input.requestId, input.definitionId, input.version, input.message];
+  if (input.attachments !== undefined) {
+    fields.push(input.attachments.map(({ id, name, size, sha256 }) => [id, name, size, sha256]));
+  }
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-function requestFile(root: string, requestId: string): string {
+export function requestFile(root: string, requestId: string): string {
   return path.join(root, 'agent-collaborations', '.board-requests', `${boardRequestId(requestId)}.json`);
 }
 

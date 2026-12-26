@@ -1,3 +1,10 @@
+export interface BoardAttachment {
+  id: string;
+  name: string;
+  size: number;
+  sha256: string;
+}
+
 export interface DeliveryCriterion {
   id: string;
   description: string;

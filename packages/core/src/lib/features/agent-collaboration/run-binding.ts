@@ -7,8 +7,9 @@ import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
 import {
   BoardRequestConflictError, boardRequestDigest, createOnce, normalizeBoardRequest,
-  readBoardRequestIndex, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
+  readBoardRequestIndex, requestFile, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
 } from './board-request';
+import { checkBoardInputPaths, openBoardInputs, prepareBoardInputs } from './board-inputs';
 import { AgentCollaborationValidationError, getPublishedAgentCollaboration } from './definition';
 import { validateDeliveryExecution } from './editor';
 import { buildAgentCollaborationExecutionPlan, type AgentCollaborationExecutionPlan } from './execution-plan';
@@ -21,7 +22,7 @@ export interface AgentCollaborationRunBinding {
   readonly definitionVersion: number;
   readonly preparedAt: string;
   readonly plan: AgentCollaborationExecutionPlan;
-  readonly boardRequest?: { readonly requestId: string; readonly message: string };
+  readonly boardRequest?: Readonly<Pick<BoardLaunchRequest, 'requestId' | 'message' | 'attachments'>>;
 }
 
 const IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
@@ -75,7 +76,8 @@ export async function prepareBoardRunBinding(
   capabilities?: CollaborationExecutionCapabilities,
 ): Promise<{ binding: AgentCollaborationRunBinding; replayed: boolean }> {
   const input = normalizeBoardRequest(request);
-  const { definitionId, version, requestId, message } = input;
+  const { definitionId, version, requestId, message, attachments } = input;
+  const runId = `run-board-${requestId}`;
   const index = await readBoardRequestIndex(requestId, root);
   if (index) {
     if (index.digest !== boardRequestDigest(input) || index.definitionId !== definitionId || index.version !== version) {
@@ -84,22 +86,33 @@ export async function prepareBoardRunBinding(
     const binding = await loadRunBinding(definitionId, index.runId, root, { capabilities });
     if (binding) return { binding, replayed: true };
   }
+  if (attachments) await checkBoardInputPaths(input, root, runId);
   const plan = await buildRunPlan(definitionId, version, root, agents, capabilities);
+  // The entire ordered set must be recoverable from the run before publishing a locator.
+  if (attachments) {
+    await prepareBoardInputs(input, root, runId, plan.levels.flat().some(step => step.execution?.mode === 'forEach'));
+  }
   const replayed = Boolean(index) || !await reserveBoardRequest(input, root);
   if (replayed && !index) {
     const concurrent = await readBoardRequestIndex(requestId, root);
     if (concurrent?.digest !== boardRequestDigest(input)) throw new BoardRequestConflictError();
   }
-  const runId = `run-board-${requestId}`;
   const directory = getAgentCollaborationRunDirectory(definitionId, runId, root);
   const binding: AgentCollaborationRunBinding = {
     runId, scope: { kind: 'agent-collaboration', definitionId }, definitionVersion: version,
-    preparedAt: new Date().toISOString(), plan, boardRequest: { requestId, message },
+    preparedAt: new Date().toISOString(), plan, boardRequest: { requestId, message, ...(attachments ? { attachments } : {}) },
   };
-  if (await createOnce(path.join(directory, 'binding.json'), binding)) return { binding, replayed };
-  const existing = await loadRunBinding(definitionId, runId, root, { capabilities });
-  if (!existing) throw new Error('无法恢复协作请求');
-  return { binding: existing, replayed: true };
+  try {
+    if (await createOnce(path.join(directory, 'binding.json'), binding)) return { binding, replayed };
+    const existing = await loadRunBinding(definitionId, runId, root, { capabilities });
+    if (!existing) throw new Error('无法恢复协作请求');
+    return { binding: existing, replayed: true };
+  } catch (error) {
+    if (!attachments || replayed) throw error;
+    // Under the launch lock only the creator may undo its own failed reservation.
+    await fs.unlink(requestFile(root, requestId));
+    throw new TypeError('无法绑定本次任务附件');
+  }
 }
 
 export function readAgentCollaborationRunBinding(
@@ -149,12 +162,35 @@ async function loadRunBinding(
 async function verifyBoardRequest(binding: AgentCollaborationRunBinding, root: string): Promise<void> {
   const { boardRequest: request, definitionVersion: version, scope: { definitionId }, runId } = binding;
   if (!request || !request.message || typeof request.message !== 'string') { throw new Error('看板请求已损坏'); }
+  const input = { ...request, definitionId, version };
+  if (request.attachments !== undefined) {
+    normalizeBoardRequest(input);
+    await checkBoardInputPaths(input, root, runId);
+  }
   const index = await readBoardRequestIndex(request.requestId, root);
-  const digest = boardRequestDigest({ definitionId, version, requestId: request.requestId, message: request.message });
+  const digest = boardRequestDigest(input);
   if (!index || index.runId !== runId || index.definitionId !== definitionId
     || index.version !== version || index.digest !== digest) {
+    if (request.attachments !== undefined) throw new TypeError('看板请求与运行绑定不一致');
     throw new Error('看板请求与运行绑定不一致');
   }
+}
+
+/** Only a frozen ordinary root can obtain a reader. Dispatchers use the dedicated manifest host. */
+export async function openBoardWorkerInputs(
+  definitionId: string, runId: string, deliveryId: string, root = getDataRoot(),
+) {
+  const binding = await readAgentCollaborationRunBinding(definitionId, runId, root, 'current');
+  if (!binding?.boardRequest?.attachments) throw new TypeError('运行没有已绑定的附件');
+  const attachments = binding.boardRequest.attachments;
+  const { boardRequest, definitionVersion: version, plan } = binding;
+  const steps = plan.levels.flat();
+  const target = steps.find(step => step.deliveryId === deliveryId);
+  const dispatcher = steps.some(step => step.execution?.mode === 'forEach' && step.dependsOn.includes(deliveryId));
+  if (!target || target.execution?.mode === 'forEach' || (!dispatcher && target.dependsOn.length)) return;
+  const read = await openBoardInputs({ ...boardRequest, definitionId, version }, root, runId);
+  if (dispatcher) return;
+  return { attachments, read };
 }
 
 function verifyFrozenPlan(

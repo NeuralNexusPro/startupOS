@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
-  getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
+  getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration, stageBoardAttachment,
 } from '../../../../lib/features/agent-collaboration';
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { CollaborationExecutionStore, FileCollaborationMutationLock, type CollaborationExecutionDependencies } from '../contract-execution';
@@ -120,6 +120,51 @@ async function fixture(definitionId = 'auto', kind: 'attachment' | 'directory' =
 }
 
 describe('ACB.8-C1 分发验收与原子拆项', () => {
+  it.each([false, true])('F4 仅按用户选择的附件顺序拆项并支持重启，清单倒序 = %s', async reverse => {
+    const definitionId = 'auto';
+    const version = 1;
+    const attachments = await Promise.all(['B', 'A'].map(content => stageBoardAttachment({
+      definitionId, version, name: '同名.pdf', bytes: Buffer.from('%PDF-' + content),
+    }, root)));
+    const request = { definitionId, requestId: randomUUID(), version, message: '请处理所附的 2 个文件。', attachments };
+    const host: StandaloneBatchHost = {
+      userId, toolName,
+      authorize: async scope => ({
+        scope, input: { kind: 'attachment', ref: 'batch' }, batchId: 'test',
+        listInputs: async () => attachments.map(({ name, sha256 }, index) => ({
+          displayName: name, inputRef: 'ref-' + index, digest: sha256,
+        })),
+      }),
+    };
+    const store = restart(host);
+    const { ledger } = await launchStandaloneBoardRun(store, request, root, agents, capabilities);
+    const { runId } = ledger;
+    const item = ledger.workItems[0]!;
+    const operationId = 'advance-' + sha(JSON.stringify([runId, item.id, 0]));
+    const { execute, pi } = await installAgent(standaloneWorkerSessionId({ runId, item, operationId }));
+    execute.mockImplementationOnce(async (_call, params) => {
+      const { source, inputs, batchId } = params as StandaloneBatchToolParameters;
+      const entries = [...inputs];
+      if (reverse) entries.reverse();
+      return { content: [], details: { source, manifest: { schemaVersion: 1, batchId, entries, exclusions: [] } } };
+    });
+    const result = await advanceStandaloneBoardRun(store, { definitionId, runId }, root, {
+      resolveIdentity: async () => ({ entryId: agentId, entryType: 'agent', agentBaseDir: path.join(root, 'agents', agentId) }),
+      worker: { async execute() { throw new Error('不能降级为普通执行'); } },
+    });
+    expect(execute, result.workItems[0]?.failureReason).toHaveBeenCalledOnce();
+    expect(JSON.stringify(pi.state.messages)).not.toContain('read_board_attachment');
+    expect(JSON.stringify(pi.state.messages)).not.toContain(attachments[0]!.id);
+    const restored = await restart().inspectStandaloneRun(definitionId, runId);
+    expect(restored).toEqual(result);
+    if (reverse) {
+      expect(restored.workItems[0]?.failureReason).toContain('顺序');
+      expect(restored.workItems[1]?.batch).toBeUndefined();
+    } else {
+      expect(restored.workItems[1]?.batch?.items.map(row => row.digest)).toEqual(attachments.map(row => row.sha256));
+    }
+  });
+
   it('分发仅使用宿主固定的实现，拒绝错名，不让同名会话工具接触输入', async () => {
     const f = await fixture();
     const execute = vi.fn(async (_id: string, parameters: unknown) => ({

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { StandaloneWorkerRequest } from '../standalone-agent-worker';
+import { reserveWorkerAttempt } from '../standalone-worker-attempt';
+import { installAgent } from './standalone-batch-fixture';
 
 const runtime = vi.hoisted(() => ({
   launch: vi.fn(),
@@ -13,7 +15,7 @@ const runtime = vi.hoisted(() => ({
 vi.mock('../../../../lib/features/services/launcher', () => ({ launch: runtime.launch }));
 vi.mock('../../../../lib/features/agent/server', () => ({
   agentSessionService: { beginWorkerHistory: async () => ({ observe: () => undefined, flush: async () => undefined }) },
-  agentManager: { getAgent: runtime.getAgent },
+  agentManager: { getAgent: runtime.getAgent, getOrCreateAgent: vi.fn() },
 }));
 
 import { buildStandaloneWorkerPrompt, originOSStandaloneWorker, standaloneWorkerSessionId } from '../standalone-agent-worker';
@@ -25,6 +27,35 @@ afterEach(() => {
 });
 
 describe('standalone Agent Worker adapter', () => {
+  it('F4 installs a temporary ordinal reader that supplies the selected bytes to the Pi loop', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'acb-read-')); roots.push(root);
+    const base = fixtureRequest();
+    const item = { ...base.item, dependsOn: [], claimOperationId: base.operationId };
+    const read = vi.fn(async () => Buffer.from('第二份资料'));
+    const request: StandaloneWorkerRequest = {
+      ...base, artifactRoot: root, upstreamArtifacts: [], boardRequest: { requestId: 'req', message: '整理' },
+      item: { ...item, workerAttempts: [reserveWorkerAttempt(base.runId, item, base.operationId)] },
+      onSessionStarted: vi.fn(async () => {}),
+      boardInputs: {
+        attachments: ['private-id-1', 'private-id-2'].map(id => ({ id, name: '说明.txt', size: 15, sha256: 'a'.repeat(64) })),
+        read,
+      },
+    };
+    const sessionId = standaloneWorkerSessionId(request);
+    runtime.launch.mockResolvedValue({ success: true, sessionId });
+    const { pi, seen, session, tools } = await installAgent(sessionId, 'normal', {
+      name: 'read_board_attachment', arguments: { number: 2 },
+    });
+    await originOSStandaloneWorker.execute(request);
+    expect(request.onSessionStarted).toHaveBeenCalledWith(sessionId);
+    expect(seen[0]).toEqual([...tools.map(tool => tool.name), 'read_board_attachment']);
+    expect(read).toHaveBeenCalledWith('private-id-2');
+    expect(JSON.stringify(pi.state.messages)).toContain('第二份资料');
+    expect(JSON.stringify(pi.state.messages)).not.toContain('private-id');
+    expect(session.getTools()).toEqual(tools);
+    await expect(originOSStandaloneWorker.execute({ ...request, item: base.item })).rejects.toThrow('普通首步');
+  });
+
   it('preserves the ordinary tool set and prompt for a single delivery', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'acb-agent-worker-')); roots.push(root);
     const request = { ...fixtureRequest(), artifactRoot: root };

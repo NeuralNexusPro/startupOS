@@ -112,7 +112,7 @@ import {
 } from './standalone-batch-files';
 import {
   acceptBatchSubmission, canRetryBatchTask, isBatchDispatcher,
-  materializeAcceptedBatch, verifyStandaloneBatches,
+  materializeAcceptedBatch, verifyBoardManifest, verifyStandaloneBatches,
 } from './standalone-batch-ledger';
 import { batchWorkerReceipt, type StandaloneBatchHost, type StandaloneBatchReceipt } from './standalone-batch-manifest';
 
@@ -310,6 +310,11 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       throw new Error('独立协作账本与冻结绑定不一致');
     }
     verifyStandaloneWorkerAttempts(snapshot);
+    if (binding.boardRequest?.attachments) {
+      for (const op of snapshot.operations) {
+        if (op.batchReceipt) verifyBoardManifest(op.batchReceipt, binding.boardRequest.attachments);
+      }
+    }
     if (snapshot.workItems.some((item) => item.status === 'completed'
       && (item.machineReceipt?.status !== 'accepted' && item.machineReceipt?.status !== 'pending_hitl'
         || item.requiresHitl && item.approvalReceipt?.decision !== 'approve'))) {
@@ -791,7 +796,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   private async mutateStandaloneRun<T>(
     { definitionId, runId, workItemId }: { definitionId: string; runId: string; workItemId: string },
     mutate: (current: StandaloneRunLedger, files?: Map<string, CheckedBatchDelivery>) => Promise<T>,
-    prepare?: (snapshot: StandaloneRunLedger, files: Map<string, CheckedBatchDelivery>) => Promise<void>,
+    prepare?: (snapshot: StandaloneRunLedger, files: Map<string, CheckedBatchDelivery>, binding: AgentCollaborationRunBinding) => Promise<void>,
     gate?: 'claim' | 'submit' | 'decision',
   ): Promise<T> {
     // File hashing, including ordinary file submissions and approvals, must stay outside the lock.
@@ -839,7 +844,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
           });
         }
       }
-      await prepare?.(before, files);
+      await prepare?.(before, files, binding);
       const result = await this.mutationLock.withLock(runId, async () => {
         const frozen = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, 'current');
         if (!isDeepStrictEqual(binding, frozen)) throw new Error('协作运行绑定已变更');
@@ -1051,7 +1056,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       if (artifact) await captured!.recheck();
       await this.replaceStandaloneRunLedger(committed);
       return committed;
-    }, async (before, files) => {
+    }, async (before, files, binding) => {
       if (before.operations.some(op => op.operationId === input.operationId)) return;
       const item = before.workItems.find(entry => entry.id === input.workItemId);
       if (!item || item.status !== 'running' || item.claimOperationId !== input.claimOperationId) return;
@@ -1065,6 +1070,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
         throw new CollaborationMutationConflictError('独立协作账本版本已变更');
       }
       const receipt = acceptBatchSubmission(before, item, input, this.clock());
+      verifyBoardManifest(receipt, binding.boardRequest?.attachments);
       files.set(item.id, await checkBatchFiles(this.dataRoot, input.definitionId, { item, receipt }, true));
     }, 'submit');
   }

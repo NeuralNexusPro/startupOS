@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
+import { getAgentCollaborationRunDirectory, openBoardWorkerInputs } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
@@ -61,14 +61,31 @@ async function dispatchWorker(
   const { definitionId, runId, workItemId, operationId: claimOperationId } = input;
   const assignedAgentId = request.identity.entryId;
   let active = true;
+  let confirmed = false;
+  const inputs = request.boardInputs;
   try {
     return await worker.execute({
       ...request,
+      ...(inputs ? { boardInputs: {
+        attachments: inputs.attachments,
+        async read(id: string) {
+          if (!active || !confirmed) throw new TypeError('本次任务的附件读取权限无效');
+          const bytes = await inputs.read(id);
+          const ledger = await store.inspectStandaloneRun(definitionId, runId);
+          const item = ledger.workItems.find(row => row.id === workItemId);
+          if (!active || ledger.stopRequestedAt || item?.status !== 'running' || item.claimOperationId !== claimOperationId
+            || !item.workerAttempts?.at(-1)?.confirmedAt || !item.leaseExpiresAt || Date.parse(item.leaseExpiresAt) <= Date.now()) {
+            throw new TypeError('本次任务的附件读取权限已失效');
+          }
+          return bytes;
+        },
+      } } : {}),
       onSessionStarted: async (sessionId) => {
         if (!active) { throw new Error('Worker 启动确认晚于执行结束'); }
         await store.confirmStandaloneWorkerSession({
           definitionId, runId, workItemId, claimOperationId, assignedAgentId, sessionId,
         });
+        confirmed = true;
       },
     });
   } finally {
@@ -111,7 +128,8 @@ async function runStandaloneWorkItem(
   const item = before.workItems.find((candidate) => candidate.id === input.workItemId);
   if (!item) throw new Error('交付工作项不存在');
   if (item.execution?.mode === 'forEach') throw new Error('不能将逐项父任务交给普通 Worker');
-  const worker = isBatchDispatcher(before, item.id) ? batchWorker : ports.worker;
+  const dispatcher = isBatchDispatcher(before, item.id);
+  const worker = dispatcher ? batchWorker : ports.worker;
   if (!worker) throw new Error('缺少分发工具宿主授权');
   if (input.pendingRevision !== undefined && (item.status !== 'pending' || item.revision !== input.pendingRevision)) return before;
   if (input.retryTask && (before.revision !== input.expectedRunRevision || item.revision !== input.expectedWorkItemRevision
@@ -146,6 +164,9 @@ async function runStandaloneWorkItem(
       throw new Error('Worker 身份与冻结计划不一致');
     }
     const artifactRoot = path.join(getAgentCollaborationRunDirectory(input.definitionId, input.runId, root), 'artifacts');
+    const request = binding.boardRequest;
+    const boardInputs = request?.attachments && (dispatcher || !active.dependsOn.length)
+      ? await openBoardWorkerInputs(input.definitionId, input.runId, active.deliveryId, root) : undefined;
     const batches = batchDependencies(claimed, active);
     const upstreamArtifacts = await Promise.all(active.dependsOn.map(async (parent) => {
       const dependency = claimed.workItems.find((candidate) => candidate.id === parent);
@@ -175,7 +196,12 @@ async function runStandaloneWorkItem(
     const result = await dispatchWorker(store, input, worker, {
       runId: input.runId, operationId: input.operationId, item: active,
       goal: binding.plan.goal, finalDeliverable: binding.plan.finalDeliverable,
-      ...(binding.boardRequest ? { boardRequest: binding.boardRequest, title: step.title, artifactName: step.artifactName } : {}),
+      ...(request ? {
+        boardRequest: { requestId: request.requestId, message: request.message },
+        title: step.title, artifactName: step.artifactName,
+      } : {}),
+      ...(request?.attachments ? { hasBoardAttachments: true } : {}),
+      ...(boardInputs ? { boardInputs } : {}),
       artifactRoot, upstreamArtifacts, identity, shutdown,
       ...(batches.length ? { batchUserId: batches[0]!.batch!.source.userId } : {}),
     }).finally(() => lifetime.abort());

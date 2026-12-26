@@ -7,6 +7,7 @@ import { loadAssetTools } from '../asset-runtime';
 import { bindToolsToSession } from '../bind-session';
 import { getToolContext, getToolContextManager, setToolContext } from '../context';
 import { withWorkerInputs } from '../worker-inputs';
+import { fileTools } from '../file-tools';
 import { changeManagedFile } from '../managed-file';
 import { getToolRegistry } from '../registry';
 
@@ -134,4 +135,49 @@ it('普通任务可写约定文件，不能通过原路径、别名或删除父�
     outputPath, collections: [] }, () => operation.execute());
   expect(await readFile(outputPath, 'utf8')).toBe('<p>ok</p>');
   expect(await readFile(manifest, 'utf8')).toBe('original');
+});
+
+it('看板附件仅由本次调用读取，下游不能借助 data 别名、递归列举或链接读取原件', async () => {
+  const dir = await fixture('one');
+  const runId = 'run-board-test';
+  const run = path.join(root, 'agent-collaborations', 'flow', 'runs', runId);
+  const file = path.join(run, 'inputs', 'private.txt');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, 'private');
+  await symlink(file, path.join(root, 'alias'));
+  await writeFile(path.join(dir, 'gate.cjs'), `
+    exports.createTools = async ({ getWorkerInputs }) => [{
+      name: 'private_gate', label: '读取', description: '读取输入', enabled: true, category: 'system',
+      parameters: { type: 'object', properties: {} },
+      async execute() {
+        const file = getWorkerInputs()?.attachments?.[0];
+        return { content: [], details: file ? [(await file.read()).toString(), file.read] : null };
+      }
+    }];`);
+  const sessionId = 'board';
+  setToolContext(sessionId, { workingDirectory: dir });
+  const [tool] = bindToolsToSession(await loadAssetTools(dir), sessionId);
+  const options = { sessionId, agentBaseDir: dir, artifactRoot: path.join(run, 'artifacts'),
+    runId, workItemId: 'root', collections: [], hasBoardAttachments: true };
+  const boardInputs = {
+    attachments: [{ id: 'one', name: '资料.txt', size: 7 }],
+    read: vi.fn(async () => Buffer.from('private')),
+  };
+  await withWorkerInputs({ ...options, boardInputs }, async () => {
+    const result = await tool.execute('root', {});
+    const [text, stale] = result.details as [string, () => Promise<Uint8Array>];
+    expect(text).toBe('private');
+    await expect(stale()).rejects.toThrow('授权已失效');
+  });
+  await withWorkerInputs({ ...options, workItemId: 'downstream' }, async () => {
+    expect((await tool.execute('downstream', {})).details).toBeNull();
+    const [read, list] = bindToolsToSession(['read_file', 'list_files'].map(name => fileTools.find(t => t.name === name)!), sessionId);
+    for (const filePath of [file, 'data/alias']) {
+      expect((await read.execute('read', { filePath })).details).toMatchObject({ success: false });
+    }
+    const result = await list.execute('list', { directory: 'data', recursive: true });
+    expect(result.details).toMatchObject({ success: true });
+    expect(JSON.stringify(result.details)).not.toMatch(/private.txt|alias/);
+  });
+  expect(boardInputs.read).toHaveBeenCalledOnce();
 });

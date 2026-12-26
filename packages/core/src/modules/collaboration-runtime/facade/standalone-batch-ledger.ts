@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { BoardAttachment } from '../../../lib/features/agent-collaboration';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
 import { batchDecisionHash, verifyCollections, verifyHandoffClaims } from './standalone-batch-handoff';
@@ -22,6 +23,17 @@ function check(value: unknown): asserts value {
 export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: string): boolean {
   return ledger.workItems.some(item => item.execution?.mode === 'forEach'
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
+}
+
+/** Direct uploads are already filtered at admission. Neither a partial set nor a reordered
+ * manifest may replace the user's exact selection, even during ledger recovery. */
+export function verifyBoardManifest(receipt: StandaloneBatchReceipt, attachments?: readonly BoardAttachment[]) {
+  if (!attachments) return;
+  const { entries, exclusions } = receipt.manifest;
+  if (receipt.source.input.kind !== 'attachment' || exclusions.length || entries.length !== attachments.length
+    || attachments.some(({ name, sha256 }, i) => entries[i]?.displayName !== name || entries[i]?.digest !== sha256)) {
+    throw new TypeError('分发清单与本次所选附件或顺序不一致');
+  }
 }
 
 /** A retry targets a failed delivery. Per-item parents have separate, attempt-scoped commands. */

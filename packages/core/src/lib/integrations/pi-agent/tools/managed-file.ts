@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
-import { checkWorkerWrite } from "./worker-inputs";
+import { checkWorkerWrite, isWorkerPrivateInput } from "./worker-inputs";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
 import type { ResolvedToolPath } from "./path-utils";
@@ -82,6 +82,7 @@ export async function readManagedPath<T>(
 ) {
 	const versions = observedVersions();
 	const file = await canonicalToolPath(target);
+	if (isWorkerPrivateInput(file) || isWorkerPrivateInput(target.fullPath)) throw new Error("请通过本次任务授权的输入工具读取附件");
 	const { stat, version } = await inspect(file);
 	signal?.throwIfAborted();
 	currentToolCall();
