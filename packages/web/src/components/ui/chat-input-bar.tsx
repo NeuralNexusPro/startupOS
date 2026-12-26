@@ -30,11 +30,19 @@ export interface UploadedFileDisplay {
   size: number;
   inputArtifactId?: string;
   mimeType?: string;
+  statusLabel?: string;
 }
 
 export interface ChatInputBarProps {
   /** Only false or a rejection means not accepted. The raw Markdown is never trimmed. */
   onSubmit: (message: string) => void | boolean | Promise<void | boolean>;
+  /** Controlled drafts are cleared by their owner after acceptance. */
+  value?: string;
+  onValueChange?: (value: string) => void;
+  inputLabel?: string;
+  submitLabel?: string;
+  /** Count trimmed Unicode code points without truncating edits or IME input. */
+  maxCharacters?: number;
   disabled?: boolean;
   placeholder?: string;
   onUpload?: () => void | Promise<void>;
@@ -81,6 +89,11 @@ export const ChatInputBar = (props: ChatInputBarProps): ReactElement => {
 
 const ChatInputDraft = ({
   onSubmit,
+  value,
+  onValueChange,
+  inputLabel = '消息',
+  submitLabel,
+  maxCharacters,
   disabled,
   placeholder = '输入消息...',
   onUpload,
@@ -98,7 +111,8 @@ const ChatInputDraft = ({
   createTaskDisabled = false,
   supportsVision,
 }: ChatInputBarProps): ReactElement => {
-  const [input, setInput] = useState('');
+  const [localInput, setLocalInput] = useState('');
+  const input = value ?? localInput;
   const [preview, setPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pasteCount, setPasteCount] = useState(0);
@@ -149,17 +163,22 @@ const ChatInputDraft = ({
   const busyUploading = Boolean(uploading) || pasteCount > 0;
   const hasImage = uploadedFiles.some(isImage);
   const canSendWithoutText = allowFileOnly ? uploadedFiles.length > 0 : hasImage;
+  const trimmed = input.trim();
+  const length = maxCharacters === undefined ? 0 : Array.from(trimmed).length;
+  const overLimit = maxCharacters !== undefined && length > maxCharacters;
   const canSend =
-    (input.trim().length > 0 || canSendWithoutText) &&
+    (trimmed.length > 0 || canSendWithoutText) &&
+    !overLimit &&
     !(allowFileOnly && uploadError) &&
     !disabled &&
     !isGenerating &&
     !busyUploading &&
     !submitting;
 
-  const updateDraft = (value: string): void => {
+  const updateDraft = (next: string): void => {
     revision.current += 1;
-    setInput(value);
+    if (value === undefined) { setLocalInput(next); }
+    onValueChange?.(next);
   };
 
   const handleSubmit = async (): Promise<void> => {
@@ -187,7 +206,7 @@ const ChatInputDraft = ({
       if (accepted === false) {
         setError('消息未发送，请重试');
       } else if (revision.current === submittedRevision) {
-        updateDraft('');
+        if (value === undefined) { updateDraft(''); }
         setPreview(false);
       }
     } catch (error) {
@@ -203,15 +222,11 @@ const ChatInputDraft = ({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (
-      event.key !== 'Enter' ||
-      event.shiftKey ||
-      event.nativeEvent.isComposing ||
-      composing.current ||
-      event.keyCode === 229
-    ) {
+    if (event.nativeEvent.isComposing || composing.current || event.keyCode === 229) {
+      if (event.key === 'Escape') { event.stopPropagation(); }
       return;
     }
+    if (event.key !== 'Enter' || event.shiftKey) { return; }
     event.preventDefault();
     void handleSubmit();
   };
@@ -294,6 +309,7 @@ const ChatInputDraft = ({
                 <span className="shrink-0 opacity-60">
                   {formatFileSize(file.size)}
                 </span>
+                {file.statusLabel && <span className="shrink-0">{file.statusLabel}</span>}
                 {onRemoveFile && (
                   <button
                     type="button"
@@ -327,7 +343,8 @@ const ChatInputDraft = ({
             }}
             onPaste={handlePaste}
             placeholder={placeholder}
-            aria-label="消息"
+            aria-label={inputLabel}
+            aria-invalid={overLimit || undefined}
             aria-describedby={statusId}
             disabled={disabled || isGenerating}
             className={cn(
@@ -415,6 +432,11 @@ const ChatInputDraft = ({
               </div>
             )}
           </div>
+          {maxCharacters !== undefined && (
+            <span aria-live="polite" className={cn('text-xs', overLimit ? 'text-red-600' : 'text-muted-foreground')}>
+              {input && !trimmed && !canSendWithoutText ? `请输入${inputLabel}` : `${length} / ${maxCharacters}`}
+            </span>
+          )}
           {onStop && isGenerating ? (
             <button
               type="button"
@@ -432,10 +454,14 @@ const ChatInputDraft = ({
                 void handleSubmit();
               }}
               disabled={!canSend}
-              title="发送消息"
-              aria-label="发送消息"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white shadow-sm transition-colors hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+              title={submitLabel ?? '发送消息'}
+              aria-label={submitLabel ?? '发送消息'}
+              className={cn(
+                'flex h-9 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white shadow-sm transition-colors hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40',
+                submitLabel ? 'gap-1 px-3 text-sm' : 'w-9'
+              )}
             >
+              {submitLabel}
               {submitting ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               ) : (

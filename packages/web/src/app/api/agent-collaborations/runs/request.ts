@@ -1,3 +1,4 @@
+import { boardAttachmentsSchema } from '@originos/core/lib/features/agent-collaboration';
 import { collaborationIdPattern } from '@originos/core/lib/features/agent-collaboration/editor';
 import { z } from 'zod';
 
@@ -19,6 +20,7 @@ export const prepareRequest = z.object({ definitionId: identifier, version }).st
 export const launchRequest = z.object({
   action: z.literal('launch'), requestId: z.string().uuid(),
   definitionId: identifier, version, message: z.string(),
+  attachments: z.lazy(() => boardAttachmentsSchema).optional(),
 }).strict();
 
 // Recovery is a service startup operation. HTTP can select an attempt, never attest its outcome.

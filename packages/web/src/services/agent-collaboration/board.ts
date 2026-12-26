@@ -1,4 +1,5 @@
 import { boardRunsUrl as runs, dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
+import { validBoardFiles } from './board-attachments';
 import { answerItemQuestion, itemHistory, itemQuestion, submitItem } from './board-items';
 import { definitions } from './definitions';
 
@@ -60,6 +61,7 @@ async function read<T>(url: string, init: RequestInit = { cache: 'no-store' }): 
 async function command(method: 'POST' | 'PATCH', body: object): Promise<StandaloneRunLedger> {
   const result = await read<{ data: StandaloneRunLedger }>(runs, {
     method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    mode: 'same-origin', redirect: 'error',
     signal: AbortSignal.timeout(method === 'POST' ? 30000 : 300000),
   });
   return result.data;
@@ -154,11 +156,14 @@ export const boardApi = {
     return read(`/api/collaboration/task-board${search ? `?${search}` : ''}`);
   },
   targets: definitions.launchable,
-  async launch({ definitionId, version, requestId, message }: LaunchRequest): Promise<StandaloneRunLedger> {
+  async launch({ definitionId, version, requestId, message, attachments }: LaunchRequest): Promise<StandaloneRunLedger> {
+    if (attachments !== undefined && !validBoardFiles(attachments)) { throw new BoardRequestError('请核对任务附件', 400); }
     if (sending.has(requestId) || pendingAcceptance(requestId)) { throw uncertain(); }
     sending.add(requestId);
     try {
-      return received(await dispatch({ action: 'launch', definitionId, version, requestId, message }));
+      return received(await dispatch({
+        action: 'launch', definitionId, version, requestId, message, ...(attachments && { attachments }),
+      }));
     } finally { sending.delete(requestId); }
   },
   async lookup(requestId: string): Promise<StandaloneRunLedger> {

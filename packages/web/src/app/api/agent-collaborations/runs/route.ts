@@ -17,6 +17,7 @@ import {
 import { batchCommand, launchRequest, matchesRun, prepareRequest, runCommand, runQuery } from './request';
 import { batchResponse, runError, runResponse } from './response';
 import { localWorkerUser } from '../../collaboration/task-board/worker-access';
+import { boundedBody, RequestTooLarge } from '../bounded-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -134,31 +135,43 @@ async function postBatchCommand(request: Request, command: BoardBatchCommand): P
   }
 }
 
+async function postLaunch(request: Request, raw: object): Promise<NextResponse> {
+  const userId = localWorkerUser(request);
+  if ('attachments' in raw) {
+    if (!userId || !request.headers.has('origin')) { return itemError(403, '无权使用任务附件'); }
+    if (new URL(request.url).search) { return itemError(400, '附件发起参数无效'); }
+  }
+  const launch = launchRequest.safeParse(raw);
+  if (!launch.success) { return itemError(400, '协作运行请求格式或操作无效'); }
+  const { action: _action, ...payload } = launch.data;
+  let input;
+  try { input = normalizeBoardRequest(payload); }
+  catch (error) { return itemError(400, error instanceof TypeError ? error.message : '任务要求无效'); }
+  try {
+    const { ledger, replayed } = await launchBoardRun(input, userId);
+    return runResponse(ledger, replayed ? 200 : 201);
+  } catch (error) {
+    if (error instanceof AgentCollaborationValidationError) { return validationErrorResponse(error); }
+    // A TypeError can also occur after a reservation. Unlock editing only on a confirmed negative lookup.
+    if (input.attachments && error instanceof TypeError && await lookupBoardRun(input.requestId).catch(() => 'pending') === null) {
+      return itemError(400, '任务附件无效或已过期，请移除后重新上传');
+    }
+    return itemError(launchFailureStatus(error), runError(error, '无法发起协作任务'));
+  }
+}
+
 export async function POST(request: Request): Promise<NextResponse> {
   let raw: unknown;
-  try { raw = await request.json(); }
-  catch { return itemError(400, '协作运行请求格式无效'); }
+  try { raw = await boundedBody(request, 512 * 1024).json(); }
+  catch (error) { return error instanceof RequestTooLarge ? itemError(413, '协作运行请求过大') : itemError(400, '协作运行请求格式无效'); }
+  if (raw && typeof raw === 'object' && ('attachments' in raw || ('action' in raw && raw.action === 'launch'))) {
+    return postLaunch(request, raw);
+  }
   const answer = itemAnswerPayload(raw);
   if (answer) { return isStandaloneItemAnswer(answer) ? postItemCommand(request, answer) : itemError(400, '单项应答参数无效'); }
   if (isStandaloneItemResumeRequest(raw)) { return postItemCommand(request, raw); }
   const batch = batchCommand.safeParse(raw);
   if (batch.success) { return postBatchCommand(request, batch.data); }
-  const launch = launchRequest.safeParse(raw);
-  if (launch.success) {
-    const { requestId, definitionId, version, message } = launch.data;
-    let input;
-    try { input = normalizeBoardRequest({ requestId, definitionId, version, message }); }
-    catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : '任务要求无效' }, { status: 400 }); }
-    try {
-      const { ledger, replayed } = await launchBoardRun(input, localWorkerUser(request));
-      return runResponse(ledger, replayed ? 200 : 201);
-    } catch (error) {
-      if (error instanceof AgentCollaborationValidationError) {return validationErrorResponse(error);}
-      return NextResponse.json({ error: runError(error, '无法发起协作任务') }, {
-        status: launchFailureStatus(error),
-      });
-    }
-  }
   const prepared = prepareRequest.safeParse(raw);
   if (!prepared.success) {return NextResponse.json({ error: '协作运行请求格式或操作无效' }, { status: 400 });}
   try {
