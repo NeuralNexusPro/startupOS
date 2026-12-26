@@ -51,17 +51,6 @@ export function createConversationWorkbenchPolicy(input: {
   };
 }
 
-/** Resolve only the registered agent viewer. A page key is never a URL or a tool receipt. */
-export function batchViewerRoute(agentId: string): string | undefined {
-  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,254}$/u.test(agentId)) { return; }
-  const currentOrigin = window.location.origin;
-  if (!/^https?:\/\//.test(currentOrigin)) { return; }
-  const policy = createConversationWorkbenchPolicy({ currentOrigin, workspace: { entryType: 'agent', entryId: agentId } });
-  const route = `/api/sandbox/apps/agents/${encodeURIComponent(agentId)}/viewer`;
-  const url = new URL(route, currentOrigin);
-  return url.origin === currentOrigin && url.pathname === route && policy.sameOriginRoutes.includes(route) ? route : undefined;
-}
-
 // Browsers can dispatch load for HTTP errors. Our sandbox even serves the
 // missing-app page as HTML with status 200.
 export function loadedAgentViewer(frame: HTMLIFrameElement, url: string): boolean {

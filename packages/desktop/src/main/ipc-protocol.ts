@@ -3,7 +3,6 @@ import type {
 } from '@originos/core/lib/features/agent-collaboration';
 import type {
   StandaloneBoardCancellationRequest, StandaloneBoardReconciliationRequest, StandaloneTaskRetryRequest,
-  StandaloneBatchCandidateQuery, StandaloneBatchProgressQuery, StandaloneBatchProgressResult,
   StandaloneBoardHost, StandaloneItemAnswer, StandaloneItemLocator,
   StandaloneDeliverableFileQuery, StandaloneDeliverableFileResult, StandaloneDeliverablesQuery, StandaloneDeliverablesResult,
   StandaloneItemHistoryQuery, StandaloneItemHistoryResult, StandaloneItemResumeReceipt, StandaloneItemResumeRequest,
@@ -13,17 +12,6 @@ export type StandaloneDeliverablesCommand =
   | { action: 'list'; query: StandaloneDeliverablesQuery }
   | { action: 'file'; query: StandaloneDeliverableFileQuery };
 export type StandaloneDeliverablesReply = StandaloneDeliverablesResult | StandaloneDeliverableFileResult;
-
-export type StandaloneBatchProgressCommand =
-  | { action: 'progress'; query: StandaloneBatchProgressQuery }
-  | { action: 'grant'; query: StandaloneBatchCandidateQuery }
-  | { action: 'file'; ticket: string };
-
-export type StandaloneBatchProgressReply =
-  | { status: 'unavailable' }
-  | (Extract<StandaloneBatchProgressResult, { status: 'available' }> & { agentId: string })
-  | { status: 'available'; ticket: string; expiresAt: number }
-  | { status: 'available'; bytes: Uint8Array };
 
 export type StandaloneBatchCommand =
   | { action: 'capabilities' }
@@ -214,7 +202,6 @@ export const IPC_CHANNELS = {
   COLLAB_SNAPSHOT_GET: 'collaboration:snapshot:get',
   COLLAB_WORKER_SESSION_READ: 'collaboration:worker-session:read',
   COLLAB_DELIVERABLES_READ: 'collaboration:deliverables:read',
-  COLLAB_BATCH_PROGRESS_READ: 'collaboration:batch-progress:read',
   COLLAB_STANDALONE_BATCH_DISPATCH: 'collaboration:standalone-batch:dispatch',
   COLLAB_HUMAN_REVIEW: 'collaboration:human-review',
   COLLAB_EVENT: 'collaboration:event',

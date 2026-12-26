@@ -37,7 +37,7 @@ describe('preload', () => {
     const denied = { status: 'unavailable' };
     invoke.mockResolvedValueOnce(denied);
     expect(Object.keys(collaboration).sort()).toEqual([
-      'dispatchStandaloneBatch', 'readStandaloneBatchProgress', 'readStandaloneDeliverables', 'readStandaloneWorkerSession',
+      'dispatchStandaloneBatch', 'readStandaloneDeliverables', 'readStandaloneWorkerSession',
     ]);
     expect(await collaboration.readStandaloneWorkerSession(query)).toEqual(denied);
     expect(invoke).toHaveBeenCalledWith(channel, query);
@@ -75,28 +75,6 @@ describe('preload', () => {
     expect(invoke.mock.calls).toEqual([[channel, list], [channel, read]]);
     invoke.mockRejectedValueOnce(new Error('/private/ledger.json'));
     expect(await readStandaloneDeliverables(read)).toEqual({ status: 'unavailable' });
-  });
-
-  it('ACB.10-C6 allows exactly one batch read argument and blocks every generic IPC entry', async () => {
-    const api = await loadPreloadApi();
-    const collaboration = api['collaboration'] as { readStandaloneBatchProgress(...args: unknown[]): Promise<unknown> };
-    const generic = api['ipcRenderer'] as ElectronBridge['ipcRenderer'];
-    const channel = IPC_CHANNELS.COLLAB_BATCH_PROGRESS_READ;
-    const command = { action: 'file', ticket: 'a'.repeat(64) };
-    const result = { status: 'available', bytes: new Uint8Array([0, 255]) };
-    invoke.mockResolvedValueOnce(result);
-    expect(await collaboration.readStandaloneBatchProgress(command)).toEqual(result);
-    expect(invoke).toHaveBeenCalledWith(channel, command);
-    const denied = { status: 'unavailable' };
-    expect(await collaboration.readStandaloneBatchProgress(command, {})).toEqual(denied);
-    await expect(generic.invoke(channel, command)).rejects.toThrow('Unsupported IPC channel');
-    expect(() => generic.send(channel, command)).toThrow('Unsupported IPC channel');
-    expect(() => generic.on(channel, vi.fn())).toThrow('Unsupported IPC channel');
-    expect(invoke).toHaveBeenCalledOnce();
-    expect(send).not.toHaveBeenCalled();
-    expect(on).not.toHaveBeenCalled();
-    invoke.mockRejectedValueOnce(new Error('/private/ledger.json'));
-    expect(await collaboration.readStandaloneBatchProgress(command)).toEqual(denied);
   });
 
   it.each([

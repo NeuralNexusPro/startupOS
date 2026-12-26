@@ -11,7 +11,6 @@ import { useConversationWorkbenchStore } from '@/store/conversationWorkbenchStor
 
 import { WorkspaceWindow } from '@/components/os/workspace';
 
-import { BatchWorkbench, type BatchWorkbenchProps } from './BatchWorkbench';
 import { getWorkbenchArtifactRenderer, type WorkbenchRendererResource } from './renderer-registry';
 
 import type { WorkerSessionPreview, WorkerSessionScope } from '@/services/agent-collaboration/board';
@@ -214,8 +213,7 @@ const SubmittedArtifact = ({ scope, preview }: { scope: WorkerSessionScope; prev
   return <WorkbenchView readOnly artifactBlob={source} reloadToken={0} view={preview.view} />;
 };
 
-export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps | BatchWorkbenchProps): JSX.Element => {
-  if ('batch' in props) { return <BatchWorkbench key={JSON.stringify(props.batch)} {...props} />; }
+export const WorkbenchSidebar = (props: WorkbenchSidebarProps | WorkerWorkbenchProps): JSX.Element => {
   return 'readOnlyPreview' in props ? <WorkerWorkbench {...props} /> : <ConversationWorkbench {...props} />;
 };
 

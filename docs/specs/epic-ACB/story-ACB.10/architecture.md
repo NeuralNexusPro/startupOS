@@ -2,7 +2,7 @@
 
 ## ACB10-T3 展示边界调整
 
-看板用本节点的账本投影展示实时进度。下游详情从交付定义和本次真实文件回执取得展示方式，不再从上游依赖推断按钮。受信助手界面可继续使用下文的显式授权协议。交付 HTML 仅使用隔离预览，不继承该协议。文件摘要须独立于执行说明核验。详见[数据与权限设计](../../../../openspec/changes/present-collaboration-deliverables/design.md)。下文保留前两项任务的实现基线。
+看板用本节点的账本投影展示实时进度。下游详情从交付定义和本次真实文件回执取得展示方式，不再从上游依赖推断按钮。受信助手界面沿用会话展示协议。交付 HTML 使用隔离预览。文件摘要须独立于执行说明核验。详见[数据与权限设计](../../../../openspec/changes/present-collaboration-deliverables/design.md)。
 
 ### 文件交付读取
 
@@ -18,20 +18,9 @@ Web 通过同源 `POST /api/collaboration/task-board/deliverables`，桌面主�
 
 `POST /api/collaboration/task-board/deliverables` 接受 `list` 和 `file`，限本机同源。列表和失败状态使用 JSON。文件作为不可缓存的二进制附件返回。普通文件按本机用户和冻结运行核权。若登记了宿主的 `authorizeDeliverable`，还需服从其当前限制。待审产物须由该回调独立提供审批身份。未登记该身份时不开放待审文件。原行文件的授权跟随当前登记的批量宿主，关闭后拒绝读取。查询不创建执行宿主。
 
-## 现状与影响模块
-
-`standalone-run-executor.ts` 仅向执行中的下游提供已通过验收的上游证据。用普通依赖提前触发第三个 Agent 会违反交接条件。工作台已有受信展示与同源页面约束。运行门面提供受限的观察入口，让汇总 Agent 在正式交接前读取批次状态。
-
 ## 数据、接口与状态
 
-分开处理查看和执行。
-
-- **观察**　根据冻结的直接依赖和 Agent 声明的受信工作台能力，向有权查看该运行的用户开放只读数据。沿用看板详情和工作台容器，在未启动正式会话时使用已注册的 Agent 页面与运行作用域。缺少合法页面时不给任意 URL，也不伪造会话或工具回执。
-- **快照**　`runId、workItemId、revision、items[]、counts`。每行含 `itemId、ordinal、displayName、attemptId、status、artifactRefs、issue、reviewState`。先读账本全量，再按版本取变更。首版可复用看板轮询，比对行版本。断档或重新连接直接补全量，无需独立消息系统。
-- **阶段汇总**　当排队、运行和执行状态不明的数量均为零，按批次和当前各项尝试及结果摘要确定本轮标识。以此幂等汇总计数与问题，视图可从账本重建。重试后同一行进入新一轮。汇总页不写执行状态，无需为每个结果唤醒语言模型。
-- **正式交付**　所有必需项满足检查后，以完整证据集合交给父节点既有机器检查与 HITL 门控。只有全部必需上游通过后才按原调度认领下游一次，提供整批已验收引用。失效证据或仍有缺口时保留可查看的部分结果，不改变交付完成状态。
-
-审批详情沿用 `useTaskDrawer` 打开时的证据快照。汇总页可实时更新，审批抽屉只能提示已有更新。提交决定时由服务端比对正在审核的证据摘要及版本，过期时要求重新打开核对。
+看板按运行版本刷新详情。子项确认退出前继续占用名额，取消后统计整批仍在执行或状态未知的项。读取进度不会触发正式交付。审批抽屉保留打开时的证据快照，提交时须核对摘要和版本，过期后重新打开核对。
 
 ### 只读批次接口
 
@@ -45,8 +34,6 @@ Web 通过同源 `POST /api/collaboration/task-board/deliverables`，桌面主�
 
 当排队、运行和待核对数量都为零，`readStandaloneBatchProgress` 的全量与增量响应附带 `stage`。其中 `roundId` 绑定冻结运行、清单和按原顺序排列的当前尝试、状态与结果摘要，`stopped` 表明批次已停止或有已取消项，`issues` 只列子项标识、序号及缺料、失败、取消三类状态。换页、重连或无关审批不改变本轮标识。当前轮仍有未决项时不提供阶段统计。
 
-工作台合并全量、增量和空增量后，根据完整条目复核计数、问题行的顺序、标识和状态，再把统计转发给当前页面。重新订阅可在相同账本版本补齐统计。旧宿主可省略该字段，进入新尝试后不沿用上一轮统计。
-
 仅当全部条目均已提交且未停止，`standaloneBatchCollection` 才能生成包含当前文件引用、大小及摘要的清单和证据文本。正式交接前通过 `checkStandaloneBatchCollection` 在运行锁外逐项核对授权、输入与文件，在写入或认领时对当前账本执行 `recheck`。查看统计不授予文件访问或交接权限。
 
 ### 上游验收与普通任务重试
@@ -59,13 +46,9 @@ Web 通过同源 `POST /api/collaboration/task-board/deliverables`，桌面主�
 
 Web 提交同源 `POST /api/agent-collaborations/runs`，Electron 通过 `dispatchStandaloneBatch` 调用主进程。只有宿主核实为普通运行并返回 `ordinary` 时，才继续原普通交付执行。受理后按运行定位只读核对。重试的任务已完成且有后继时，沿用普通调度推进依赖已满足的任务，末端任务只刷新状态。两端均按提交时的版本核对操作号、交付项和适用的上游证据版本，未确认时不得通过 Web 补发。
 
-### 工作台接入协议
+### 工作台接入协议（预留）
 
-Web 宿主通过 `registerWebBatchProgress` 登记受信入口，桌面主进程调用 `StandaloneBatchProgressIpc.install`。登记关联主体、协作及版本、运行、父节点、观察节点、Agent 身份、页面标识、入口 SHA-256 与只读文件授权端口。关闭登记立即撤销未消费的票据。没有登记时工作台显示不可用，原任务详情仍可返回。
-
-Web 使用同源 JSON POST `/api/collaboration/task-board/batch-progress`，响应禁用缓存。桌面仅通过受信主框架的 `window.electron.collaboration.readStandaloneBatchProgress`。两个入口统一接受 `progress`、`grant`、`file` 三种命令。每份文件单独换票，有效期 60 秒，票据绑定来源和当前候选，只消费一次。完整快照与增量均含整批计数，`canceled` 行不提供候选。
-
-工作台只加载固定的 `/api/sandbox/apps/agents/{agentId}/viewer`。父窗口发出 `batch:ready` 后，页面原样回传本轮作用域，使用 `batch:subscribe` 订阅，接收 `batch:progress`。预览请求 `batch:read` 对应 `batch:file`。多选请求 `batch:save` 经宿主确认后按原顺序返回 `batch:result`。文件选择仅携带 `itemId`、`itemRevision`、`attemptId`、`ref`。切换文档或关闭窗口即停止订阅，不停止执行。
+当前版本未登记独立观察页面。接入时须绑定主体、运行、直接下游、页面摘要和来源。单文件票据限时、单次使用，撤权或关窗即失效。详见[只读观察协议](../../../../openspec/changes/expose-collaboration-batch-progress/design.md)。
 
 ## 性能与安全
 

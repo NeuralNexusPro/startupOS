@@ -1,5 +1,9 @@
 # ACB.10 测试矩阵
 
+## 2026-12-26 · 移出未登记的观察页面
+
+从执行节点查看进度，从交付物区域预览或下载。看板与工作台回归 213 项、桌面主进程 378 项通过。Chrome 和 Electron 隔离预览、键盘返回及桌面撤权共 3 项端到端验证通过。原专用页面的历史结果仅对应当时的实现。
+
 ## 2026-12-26 交付物操作
 
 AC9 在 `packages/web` 执行 `pnpm exec vitest run DeliverableFiles.test BatchItems.test BatchWorkbench.test artifact-display.test`。逐项与普通节点分别覆盖默认、HTML 和 Markdown。默认文件即便带有文档扩展名也只显示下载，混合交付中仅匹配展示配置的文件提供预览。切换历史尝试或撤权后不得复用旧授权。
@@ -26,11 +30,7 @@ AC9 在 `packages/web` 执行 `pnpm exec vitest run DeliverableFiles.test BatchI
 
 ### 2026-12-25 · ACB10-T3 提案分支验收
 
-在 `bfc169ed` 完成自动化目标“通过 ACB.10 中定义的测试 case”。macOS arm64、Node 24.22.2、pnpm 9.15.9。下方原有两条 Story 测试命令通过 Core 27 个文件 389 项、Web 13 个文件 227 项。以下独立验收命令须在可加载 `playwright-core` 且已安装 Chrome 与 Electron 的环境下执行。本次用 playwright-core 1.65.2，4 项通过。
-
-```bash
-node --test --test-concurrency=1 packages/web/src/components/workbench/__tests__/batch-download.e2e.cjs packages/web/src/components/workbench/__tests__/deliverable-preview.e2e.cjs packages/desktop/src/main/services/__tests__/collaboration-deliverables.e2e.cjs
-```
+在 `bfc169ed` 完成自动化目标“通过 ACB.10 中定义的测试 case”。Core 389 项、Web 227 项和 4 项端到端验证通过。以下含当时的独立观察页面验证，现行命令见[自动化命令](#自动化命令)。
 
 | 用例 | 本轮结果 |
 |---|---|
@@ -119,16 +119,17 @@ pnpm --dir packages/web exec vitest run src/app/api/collaboration/task-board src
 
 ## 自动化命令
 
-在仓库根目录执行。实施时将本表用例补入对应测试目录，核对用例名和断言，目录内已有测试通过不能代替新增用例。
+在仓库根目录执行。端到端测试需要 Chrome、Electron 及可通过 `NODE_PATH` 加载的 `playwright-core`。
 
 ```bash
 pnpm --filter @originos/core exec vitest run src/modules/collaboration-runtime/facade/__tests__/standalone src/modules/collaboration-runtime/facade/__tests__/task-board-projection src/lib/features/agent-collaboration/__tests__/delivery-gate src/lib/features/agent/__tests__/session-presentation
 pnpm --filter @originos/web test src/components/os/task-board src/components/workbench src/app/api/collaboration/task-board
+node --test --test-concurrency=1 packages/web/src/components/workbench/__tests__/deliverable-preview.e2e.cjs packages/desktop/src/main/services/__tests__/collaboration-deliverables.e2e.cjs
 ```
 
 ## 实机验证与剩余风险
 
-使用本地汇总 Agent 在 Web 和 Electron 打开同一批次。先预览一份，再选多份保存或导出，断网后重连，对照工作台与原文件摘要。模拟观察者不能验证内嵌页面下载策略、真实授权和大文件保存。
+在 Web 和 Electron 打开同一批次。断线重连后核对逐项进度、待核对数和已交付文件摘要。撤销权限应关闭预览，不能下载过期文件。模拟模型无法证明私有助手在真实业务下的交付质量。
 
 ## 结果记录
 
@@ -147,26 +148,7 @@ pnpm --filter @originos/web test src/components/os/task-board src/components/wor
 | C7 | 两端在任务详情点击“重试此任务”，首次失败后汇总成功，建模仍为 20 次，40 份文件保持不变。Chrome 仅一次写请求，Electron 走 IPC。重放同一操作没有再次执行。不同操作同版竞争一方收到 409，先取消再认领也返回 409。 |
 | C8 | `BatchWorkbench.test.tsx` 验证 B 到达后已打开的审批抽屉仍锁定 A。`standalone-batch-handoff.test.ts` 读取 A 后提交 B，旧版本和旧摘要均无法批准 B。确认 B 后重复推进仅汇总 1 次。两端宿主另测旧版拒绝。 |
 
-在可加载 `playwright-core` 的环境另运行 `node --test packages/web/src/components/workbench/__tests__/batch-download.e2e.cjs`。临时驱动使用本地 HTTP、隔离的浏览器和 Electron 用户目录、实际看板组件、文件存储与 IPC。断线恢复包含模拟的离线事件。模型、建模工具、工作台测试页面及系统密钥存储适配受控，C8 分层验证，未进行真实业务人工审批。
-
-接入私有汇总助手后，在目标机器上登记其直接依赖和页面授权，用真实图纸复测预览、多选导出、撤权后拒绝读取与重启后钥匙串解密。开启人工确认，保持旧抽屉打开并交付新候选，检查旧请求被拒绝，再复核新候选并确认只汇总一次。
-
-### 2026-12-25 · ACB10-T1 接入前基线
-
-在 `932a94dd`、macOS arm64、Node.js 24.22.2、pnpm 9.15.9 环境执行本页的两条命令，Core 20 个文件 219 项、Web 7 个文件 93 项通过。
-
-另用临时 Vitest 程序在真实账本上挂接受控模型和工具，调用一次 `StandaloneBoardHost.launch`。先把共享容量设为 0，清单就绪后调到 2。首两项进入后将容量调到 1 再放行第 2 项，便于观察单独一行的变化。读取已有看板详情与账本，确认每次读取前后账本字节相同，未新增工具调用。
-
-| 运行版本 | 观察时点 | 账本与看板核对 |
-|---|---|---|
-| 4 | 仅生成清单 | 20 个唯一条目，未启动建模，无产物 |
-| 8 | 首两项执行 | 2 项运行、18 项排队 |
-| 9 | 第 2 项先提交 | 仅第 2 行版本变化，两份文件从本项读回，摘要一致 |
-| 64 | 恢复容量至 4 后运行完本轮 | 18 项已提交、1 项缺料、1 项失败，每项只启动一次 |
-
-四次核对都只有三个顶层节点。正式汇总仍为计划状态，没有执行会话。现有看板详情可展示逐项标识和产物引用，尚未验证受信下游快照、版本缺口重取、真实页面或导出。
-
-本机汇总助手 1.0.0 的页面通过 `batch`、`snapshot` 和既有会话查询加载报告。未找到按本次运行与直接依赖声明的观察入口。验收时需区分受控测试页面和已适配的真实汇总助手，禁止以任意网址替代未登记的页面。
+原独立观察页面的授权、重连、导出结果及对应提交见[历史验收记录](../../../../openspec/changes/expose-collaboration-batch-progress/tasks.md#实施证据)。
 
 ### 2026-12-25 · ACB10-T1 工作包 1.1
 
@@ -176,20 +158,7 @@ pnpm --filter @originos/web test src/components/os/task-board src/components/wor
 
 第 2 项在其他行提交后仍能核验。撤销页面授权、换用其他主体或非直接下游、错用行版本、子项或尝试均被拒绝。两份测试文件从受控存储读回并核对摘要。重试覆盖使用可重放的测试尝试，真实补料和重试留待 ACB.11。上述结果不涵盖页面内预览、短时授权或实际导出。
 
-### 2026-12-25 · ACB10-T1 工作包 1.2、1.3
-
-受控访问 `71bac493` 合入 `b8d003a1`，工作台 `c4ab09df` 合入 `aeea9a10`。取消计数及页面兼容修正 `5650e8b3`、`b0569176` 分别合入 `9a8af2d6`、`c015085e`。在上述环境重跑本页两条命令，Core 240 项、Web 138 项通过。扩展回归 Core 455 项、Web 529 项、桌面 241 项通过。三包类型诊断与基线相同。架构扫描 1,155 个文件无诊断。
-
-配置含有 `playwright-core` 的 `NODE_PATH` 后执行 `node --test packages/web/src/components/workbench/__tests__/batch-download.e2e.cjs`。Chrome 159 真实下载两个有效文件，另两项分别因过期和访问被拒提示失败。脚本触发的确认无效，取消操作不产生下载。
-
-另用临时 Vitest 程序装载仓库内测试页面及实际 `BatchWorkbench`。Electron 42.7.0 使用隔离用户目录、真实 preload 与 IPC，在关闭发起窗口后完成 20 项，再打开工作台。Chrome 159.0.8154.113 拦截本机请求，直接传给 Web 路由处理同一运行。两端加载版本 64 时均为 18 项提交、1 项缺料、1 项失败。分别预览一份、断线重连、经宿主按钮确认保存两份。Chrome 使用离线模式，Electron 注入离线和上线事件。下载文件逐份读回，SHA-256 均与原回执相符。
-
-| 试验 | 第一份文件 SHA-256 | 第二份文件 SHA-256 |
-|---|---|---|
-| 300,001 字节输入附格式前缀 | `4a775690081373de1cb926b45683f8442c18f12a446d9708e68f07a6e5972b46` | `a594c231948e767a76591895c3fa2834a9a916a5b87b223c10d44b7e61fe83a7` |
-| 每份另加 16 MiB 测试数据 | `a715de6ad2df5bfc13eb604d27cc5f98d314e532fe27879084dabb6342860180` | `2b4d94177552642812b44efe2f8332fc468468953ad146fe8c3d8af62a0cea36` |
-
-未登记、跨源、错误窗口、票据重放及撤权后访问均被拒绝。浏览前后账本一致，36 个已登记文件均按原摘要读回。模型和工具由测试程序控制，页面使用本仓库的替代实现，未修改本机汇总助手或业务资产。大于测试样本的文件仍需关注整份读取的内存开销。正式汇总失败重试属于 ACB10-T2。
+独立观察页面在测试宿主下已验证隔离、授权撤销及大文件导出。完整历史样本和摘要保留在 `01f41230`。
 
 ### 2026-12-25 · ACB10-T2 接入前基线
 
@@ -218,11 +187,7 @@ pnpm --filter @originos/web test src/components/os/task-board src/components/wor
 
 另对同一运行通过 Web 路由和 Electron 专用 IPC 读取进度。两端返回相同的阶段统计。接入前的工作台客户端会在解析时丢弃该字段，已在 Chrome、Electron 的首次订阅和断线重连中复现。页面接入结果记录在 ACB10-T1 后续验证中。正式交接与单独重试由工作包 1.2 验证。
 
-### 2026-12-25 · ACB10-T1 工作包 1.3 阶段统计接入
-
-任务 `3003891a` 合入 `fe59cd2f`。执行本页两条命令，Core 296 项、Web 164 项通过。另运行 `node --test packages/web/src/components/workbench/__tests__/batch-download.e2e.cjs`，Chrome 159.0.8154.113 内嵌页收到增量与重新订阅后的阶段统计，两份保存内容与原文件逐字节一致。Web 类型诊断与两条既有基线一致，架构扫描、自测、导出检查通过，lint 零错误。
-
-按工作包 1.3 的本机联合验证方式，复用同一份真实账本和受控测试页。在合入前，两端接口都包含阶段统计，内嵌页两次读取均缺失。合入后 Chrome 和 Electron 42.7.0 分别首次订阅及断线重连，四次收到的轮次均与接口相同。18 项已提交，问题列表按原顺序列出第 3 项缺料、第 7 项失败。两端分别确认保存两份文件，包含追加 16 MiB 数据的样本，逐份校验摘要通过。未接入私有业务助手。
+阶段统计随 `fe59cd2f` 集成，Chrome 与 Electron 在重新订阅后收到相同轮次。
 
 ### 2026-12-25 · ACB10-T2 工作包 1.2
 

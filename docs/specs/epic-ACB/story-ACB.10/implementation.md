@@ -14,8 +14,7 @@
 
 ## ACB10-T1 提供只读批次快照与增量更新
 
-1. 在 `packages/core/src/modules/collaboration-runtime/facade/task-board-projection.ts` 和 `index.ts` 提供带版本的受限查询。在 `packages/web/src/app/api/collaboration/task-board/batch-progress/route.ts` 仅映射输入、权限和响应。
-2. 复用 `packages/web/src/services/agent-collaboration/board.ts`、`packages/web/src/services/conversation-workbench.ts` 与 `packages/web/src/components/workbench/WorkbenchSidebar.tsx` 的展示入口，核对 `packages/core/src/lib/features/agent/presentation/navigation.ts` 限制。提供模拟汇总页联调，私有页面留在 Agent 侧。
+Core 保留受限观察接口。看板通过 `readSupervisorTaskBoard` 获取进度，文件走通用交付物授权。独立观察页面及其专用通道暂缓接入。
 
 ## ACB10-T2 生成阶段汇总并按原门控正式交接
 

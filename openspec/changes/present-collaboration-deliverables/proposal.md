@@ -23,7 +23,7 @@
 
 ## 能力
 
-新增 `collaboration-deliverable-preview`。调整 ACB10-T1 的默认入口，保留受信页面显式接入和 ACB10-T2 的整批验收。已归档能力无修改。
+新增 `collaboration-deliverable-preview`。调整 ACB10-T1 的默认入口，保留执行会话的受信页面和 ACB10-T2 的整批验收。未登记的独立批次工作台适配移出本次交付，保留 Core 只读投影。已归档能力无修改。
 
 ## 影响与依赖
 

@@ -21,7 +21,6 @@ import { OntologyDataService } from './services/ontology-data-service';
 import { CollaborationService } from './services/collaboration-service';
 import { createLocalBatchHost } from './services/local-batch-host';
 import { getDataRoot } from '@originos/core/lib/paths';
-import { StandaloneBatchProgressIpc } from './services/collaboration-batch-progress-ipc';
 import { registerStandaloneWorkerSessionIpc } from './services/collaboration-worker-session-ipc';
 import { AgentSessionService } from './services/agent-session-service';
 import { AgentProjectService } from './services/agent-project-service';
@@ -70,7 +69,6 @@ let shortcutManager: ShortcutManager | null = null;
 let autoUpdaterManager: AutoUpdaterManager | null = null;
 let desktopSchedulerService: DesktopSchedulerService | null = null;
 let collaborationService: CollaborationService | null = null;
-let batchProgress: StandaloneBatchProgressIpc | null = null;
 let perceptionPluginHost: PerceptionPluginHostService | null = null;
 let rendererServerProcess: ChildProcess | null = null;
 let packagedRendererUrlPromise: Promise<string> | null = null;
@@ -481,7 +479,6 @@ app.whenReady().then(() => {
       () => undefined,
     );
   }
-  batchProgress = new StandaloneBatchProgressIpc(isTaskBoardSender);
   registerStandaloneWorkerSessionIpc(isTaskBoardSender);
   const taskRuntimeIpc = new AgentTaskRuntimeIpcController();
   const ontologyCrossPackageIpc = new OntologyCrossPackageIpcController({
@@ -591,7 +588,6 @@ function stopRendererServer(): Promise<void> {
 
 function prepareForExit(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
-  batchProgress?.dispose();
   collaborationService?.dispose();
   processHealthMonitor.stop();
   windowManager?.closeAllWindows();
