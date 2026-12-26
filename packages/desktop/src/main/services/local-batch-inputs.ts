@@ -46,6 +46,7 @@ function safeName(name: string): boolean {
 function publicPart(name: string): boolean {
   const normalized = name.normalize('NFKC');
   return safePart(name) && safePart(normalized) && !normalized.endsWith('.')
+    && (path.sep !== '\\' || !/^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d) *(?:\.|$)/i.test(normalized))
     && !/(?:password|passwd|credential|secret|token|api[-_ ]?key|private[-_ ]?key|id_(?:rsa|ed25519|ecdsa)|密码|口令|私钥|密钥|凭据|令牌)/i.test(normalized)
     && !/(?:^|[._ -])(?:env|auth|cookies?|keychain|config|settings|pem|key|p12|pfx|kubeconfig|ssh)(?:[._ -]|$)/i.test(normalized)
     && !/\.(?:sh|bash|zsh|command|bat|cmd|ps1|exe|dll|com|js|mjs|cjs|vbs|py|app|lnk|url)(?:\.|$)/i.test(normalized);
@@ -102,9 +103,14 @@ function source(message: string, attachments?: readonly BoardAttachment[]): {
     }
     const value = line.replace(/^(?:图纸目录|输入目录|目录|文件夹)\s*[:：]?\s*/, '').replace(/^["“](.*)["”]$/, '$1');
     if (!path.isAbsolute(value)) { continue; }
+    // On Windows even \folder is absolute. Require an explicit local drive before resolve can supply one.
+    if (path.sep === '\\') check(/^[a-z]:[\\/]/i.test(value));
     check(!/^[/\\]{2}/.test(value) && !/[?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)
       && !value.split(/[\\/]/).includes('..'));
-    inputs.push({ directory: path.resolve(value) });
+    const directory = path.resolve(value.replace(/^[a-z]:/, drive => drive.toUpperCase()));
+    const { root } = path.parse(directory);
+    check(directory !== root && directory.slice(root.length).split(path.sep).every(publicPart));
+    inputs.push({ directory });
   }
   if (attachments) {
     check(!inputs.length && attachments.length > 0 && attachments.length <= maxInputs);
@@ -159,7 +165,6 @@ async function context(
   // A previously staged attachment names one specific receiving Agent in each session ID.
   if (batchId) check(itemAgentIds.length === 1);
   if (directory) {
-    check(directory.split(path.sep).every(part => !part || publicPart(part)));
     const relative = path.relative(directory, root);
     check(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative));
   }
@@ -192,7 +197,7 @@ async function locate(root: string, directory: string | undefined, itemAgentId: 
   check(inputRoot.normalize() === requested.normalize());
   if (directory) {
     const relative = path.relative(root, inputRoot);
-    check(inputRoot !== path.parse(inputRoot).root && inputRoot !== homedir()
+    check(inputRoot !== path.parse(inputRoot).root && path.relative(homedir(), inputRoot) !== ''
       && (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)));
   }
   return inputRoot;
