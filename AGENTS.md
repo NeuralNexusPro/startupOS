@@ -1,6 +1,6 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.46
+**版本：** 2.6.47
 **日期：** 2026-12-26
 **状态：** 强制执行
 
@@ -679,6 +679,7 @@ CognitiveManager
 看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
 
 - `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
+- 从看板发送多份附件（ACB5-T2）时，使用共享聊天输入框逐份向本机同源接口上传。Core 按已发布协作和版本核对暂存文件，将有序回执纳入请求摘要与运行绑定，运行输入保存到该运行的 `inputs/`。纯文字保留旧摘要。客户端不传本机路径作为附件引用，浏览器存储、发起命令和请求索引不保存文件字节。普通首步按授权读取本次输入。批量清单只核对绑定的附件，不混用目录、历史批次或散落文件，逐项会话只取得本项文件。
 - 单次交付按认领操作登记 `workerAttempts`。预期会话号只用于启动核对，确认后仍需验证访问权限和会话归属。失败或重试保留旧尝试，禁止用看板运行号代替执行会话号。见 [ACB.6 架构](docs/specs/epic-ACB/story-ACB.6/architecture.md)。
 - 会话文件的可选 `workerHistory` 仅存有界公开事件，禁止作为提示或执行状态来源。宿主验证访问者及运行权限后调用 `readStandaloneWorkerSession`，由运行门面反查已确认的尝试并核对历史归属。调用者不得指定真实会话或传入工具回执。Web 限本机同源访问，桌面使用只读专用 IPC 并校验窗口主框架，禁止从通用 IPC 调用。
 - 分发清单仅接纳经宿主授权且由指定工具在本次 Worker 会话内产生的结构化回执。首次提交验证实时捕获来源，重启核对原尝试与证据摘要。分发工具只能提交清单，禁止同时派发前台队列。见 [ACB.8 架构](docs/specs/epic-ACB/story-ACB.8/architecture.md)。
@@ -1326,7 +1327,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-26（v2.6.46，明确工作流 JSON 的可移植字段与新草稿导入规则）
+**最后更新：** 2026-12-26（v2.6.47，明确看板发起时附件的归属、重放和逐项读取边界）
+
+**历史更新：** 2026-12-26（v2.6.46，明确工作流 JSON 的可移植字段与新草稿导入规则）
 
 **历史更新：** 2026-12-26（v2.6.45，明确独立批次工作台的预留范围）
 

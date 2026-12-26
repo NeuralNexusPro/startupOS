@@ -42,7 +42,7 @@
 | [ACB.2](story-ACB.2/README.md) | 以 Flow 画布构建 Agent 协作 | **Review**：Flow 创作、就地编辑、布局恢复与图上校验已接入 | ACB.1 |
 | [ACB.3](story-ACB.3/README.md) | 运行与交付验收门控 | 复用多 Agent 运行时，按契约判定完成和推进 | ACB.1–2 |
 | [ACB.4](story-ACB.4/README.md) | 通知渠道与投递回执 | 复用感知连接器，增加受控主动通知能力 | ACB.1、ACB.3 |
-| [ACB.5](story-ACB.5/README.md) | 任务看板与恢复 | In Progress：交付验收与历史已接入；[ACB5-T1 看板会话发起](story-ACB.5/interaction.md)已在功能分支实现并完成[分层验证](story-ACB.5/testing.md)；[ACB5-T2 发起时添加附件](story-ACB.5/requirements.md)实施中 | ACB.3–4 |
+| [ACB.5](story-ACB.5/README.md) | 任务看板与恢复 | In Progress：交付验收与历史已接入；[ACB5-T1 看板会话发起](story-ACB.5/interaction.md)已在功能分支实现并完成[分层验证](story-ACB.5/testing.md)；[ACB5-T2 发起时添加附件](story-ACB.5/requirements.md)已通过[本地验收](story-ACB.5/testing.md#ACB5-T2-集成检查) | ACB.3–4 |
 | [ACB.6](story-ACB.6/README.md) | 从任务看板查看执行会话与模型 | Review · 在任务详情打开真实执行记录和受信工作台 | ACB.3、ACB.5 |
 | [ACB.7](story-ACB.7/README.md) | 在 Flow 节点配置按需并发 | Review · 冻结执行方式与最大并发数 | ACB.1、ACB.2、ACB.3 |
 | [ACB.8](story-ACB.8/README.md) | 按输入清单拆分子任务并关联产物 | Review · 已接入逐项交付，[原生会话与逐项应答](story-ACB.8/testing.md)已通过本地联合验收，按已发布流程启动批量服务，见[无配置验收](story-ACB.8/testing.md#通用批量验收) | ACB.7 |
