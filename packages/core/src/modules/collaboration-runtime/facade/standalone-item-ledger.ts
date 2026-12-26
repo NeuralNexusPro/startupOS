@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { CollaborationMutationConflictError } from './contract-execution-shared';
 import { resumeOperation, revokedResumeOperation } from './standalone-item-resumption';
 import {
-  standaloneItemAttempt, standaloneItemEvidence, standaloneItemEvidenceRef, verifyStandaloneItemReceipt,
+  hashJson, standaloneItemAttempt, standaloneItemEvidence, standaloneItemEvidenceRef, verifyStandaloneItemReceipt,
   type StandaloneItemAttempt, type StandaloneItemClaim, type StandaloneItemLocator, type StandaloneItemReceipt,
 } from './standalone-item-receipt';
 import {
@@ -19,10 +18,6 @@ import type {
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('子项与原始输入、认领、会话或提交记录不一致');
-}
-
-function hash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
 // Identity for a reconciliation command only. This never creates a dispatch grant.
@@ -42,7 +37,7 @@ export function itemClaimOperation(
   return {
     kind: 'item-claim', operationId: attempt.claimOperationId, workItemId: attempt.workItemId,
     itemId: attempt.itemId, workerAttemptId: attempt.attemptId, recordedAt: entry.claimedAt,
-    payloadHash: hash([attempt, entry.ownerId, entry.claimedAt, initialExpiry(entry)]),
+    payloadHash: hashJson([attempt, entry.ownerId, entry.claimedAt, initialExpiry(entry)]),
   };
 }
 
@@ -50,7 +45,7 @@ export function itemConfirmationOperation(attempt: StandaloneItemAttempt, record
   return {
     kind: 'item-confirm', operationId: `confirm-${attempt.sessionId}`, workItemId: attempt.workItemId,
     itemId: attempt.itemId, workerAttemptId: attempt.attemptId, recordedAt,
-    payloadHash: hash([attempt, recordedAt]),
+    payloadHash: hashJson([attempt, recordedAt]),
   };
 }
 
@@ -64,7 +59,7 @@ function issueOperation(
   return {
     kind: 'item-issue', operationId: `${attempt.claimOperationId}:issue`, workItemId: attempt.workItemId,
     itemId: attempt.itemId, workerAttemptId: attempt.attemptId, recordedAt,
-    payloadHash: hash([attempt, status, stopped, reason, recordedAt]),
+    payloadHash: hashJson([attempt, status, stopped, reason, recordedAt]),
   };
 }
 

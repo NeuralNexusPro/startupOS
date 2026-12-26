@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { standaloneBatchCollection, type StandaloneBatchCollection } from './standalone-batch-collection';
 import { collectionReceipt } from './standalone-batch-files';
+import { hashJson } from './standalone-item-receipt';
 import type {
   StandaloneRunLedger, StandaloneRunOperation, StandaloneWorkItemState,
 } from './standalone-work-item-plan';
@@ -11,13 +11,9 @@ function check(valid: unknown): asserts valid {
   if (!valid) throw new Error('整批交付与当前证据、验收或认领记录不一致');
 }
 
-function hash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
 type Decision = NonNullable<StandaloneRunOperation['batchDecision']>;
 export function batchDecisionHash(decision: Decision, approverName: string, evidenceHash: string): string {
-  return hash([decision.payloadHash, approverName, decision.decision, decision.note, evidenceHash]);
+  return hashJson([decision.payloadHash, approverName, decision.decision, decision.note, evidenceHash]);
 }
 
 /** Same payload as the existing board command. The caller must retain the reviewed snapshot. */
@@ -25,7 +21,7 @@ export function standaloneBatchDecisionPayloadHash(
   { decision, note }: Pick<Decision, 'decision' | 'note'>,
   evidenceHash: string,
 ): string {
-  return hash({ decision, note, evidenceHash });
+  return hashJson({ decision, note, evidenceHash });
 }
 
 /** An older archive may contain a superseded reservation with no proof of exit. Keep it readable,
@@ -130,7 +126,7 @@ export function batchDependencies(ledger: StandaloneRunLedger, item: StandaloneW
 /** The first claim and every explicit retry bind all accepted dependencies, in frozen edge order. */
 export function handoffHash(ledger: StandaloneRunLedger, item: StandaloneWorkItemState): string | undefined {
   if (!batchDependencies(ledger, item).length) return;
-  return hash([ledger.scope.definitionId, ledger.definitionVersion, ledger.runId, item.id, item.dependsOn.map(id => {
+  return hashJson([ledger.scope.definitionId, ledger.definitionVersion, ledger.runId, item.id, item.dependsOn.map(id => {
     const parent = ledger.workItems.find(candidate => candidate.id === id);
     check(parent?.status === 'completed' && parent.machineReceipt);
     return [id, parent.revision, parent.workerReceipt?.evidenceHash,
@@ -140,7 +136,7 @@ export function handoffHash(ledger: StandaloneRunLedger, item: StandaloneWorkIte
 
 export function firstClaimId(ledger: StandaloneRunLedger, item: StandaloneWorkItemState): string {
   const version = handoffHash(ledger, item);
-  return 'advance-' + hash(version ? [ledger.runId, item.id, version] : [ledger.runId, item.id, item.revision]);
+  return 'advance-' + hashJson(version ? [ledger.runId, item.id, version] : [ledger.runId, item.id, item.revision]);
 }
 
 export function verifyHandoffClaims(

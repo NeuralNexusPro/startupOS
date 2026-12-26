@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { CollaborationMutationConflictError } from './contract-execution-shared';
+import { availableItemSlots } from './standalone-batch-stage';
 import { appendItemChanges, claimOf, itemClaimOperation } from './standalone-item-ledger';
 import { standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemClaim } from './standalone-item-receipt';
 import { revokedResumeOperation } from './standalone-item-resumption';
@@ -34,14 +35,6 @@ export async function authorizeBatchRoot(host: StandaloneBatchHost, batch: Pick<
   throw new Error('分发清单的原始授权已失效');
 }
 
-function availableSlots(parent: StandaloneWorkItemState, capacity = Number.MAX_SAFE_INTEGER): number {
-  if (parent.execution?.mode !== 'forEach' || !parent.batch) return 0;
-  // Expiry fences the writer. It does not establish that an execution has stopped.
-  const occupied = parent.batch.items.reduce((count, row) =>
-    count + Number(row.status === 'running' || row.status === 'unknown'), 0);
-  return Math.min(capacity, Math.max(0, parent.execution.maxConcurrency - occupied));
-}
-
 /** Reopen only resumed rows that could actually win this reservation. Never hash a file in the lock.
  * A withdrawal advances the version, so the scheduler releases its reservation and rechecks siblings. */
 export async function checkQueuedResumptions(
@@ -52,7 +45,7 @@ export async function checkQueuedResumptions(
   if (!parent?.batch || parent.status !== 'running' || ledger.stopRequestedAt
     || ledger.revision !== request.expectedRunRevision || parent.revision !== request.expectedWorkItemRevision) return;
   if (request.hostCapacity !== undefined && (!Number.isSafeInteger(request.hostCapacity) || request.hostCapacity <= 0)) return;
-  let slots = availableSlots(parent, request.hostCapacity);
+  let slots = availableItemSlots(parent, request.hostCapacity);
   const checks = new Map<string, { queued: StandaloneRunOperation; recheck: () => Promise<boolean> }>();
   for (const row of parent.batch.items) {
     if (!slots) break;
@@ -124,7 +117,7 @@ export function reserveStandaloneItems(
   // A newly installed reader cannot turn a suspended dedicated-tool run into a session run or vice versa.
   if (rows.some(row => row.workerAttempts?.some(entry => entry.executionMode !== executionMode
     || executionMode && entry.toolName !== toolName))) throw new Error('逐项执行来源与原运行不一致');
-  const slots = availableSlots(parent, hostCapacity);
+  const slots = availableItemSlots(parent, hostCapacity);
   if (!slots) return { ledger, claims };
 
   const claimedAt = now.toISOString();

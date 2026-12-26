@@ -372,6 +372,7 @@ describe('ACB.10 批次阶段汇总', () => {
     const recovery = f.restart({ standaloneItemHost: f.host, inspectStandaloneItemRecovery: async ({ ownerId, attempt }) =>
       ({ ownerId, attempt, state: 'exited', proofDigest: sha('已确认退出') }) });
     await recovery.reconcileStandaloneItem({ claim, expectedItemRevision: rows(stopped)[0]!.revision, operationId: 'exit' });
+    expect((await readSupervisorTaskBoard(root, undefined, f.run)).standaloneRuns![0]).toMatchObject({ unconfirmedItems: 0 });
     expect(await f.read()).toMatchObject({
       counts: { canceled: 1 }, stage: { stopped: true, issues: [{ status: 'canceled', ordinal: 1, itemId: claim.itemId }] },
     });
@@ -380,6 +381,27 @@ describe('ACB.10 批次阶段汇总', () => {
 });
 
 describe('ACB.10 授权失败与原看板兼容', () => {
+  it('仅详情返回逐项父任务的冻结类型和取消后仍在执行或失联的总数', async () => {
+    const f = await setup(3);
+    const { claims } = await f.claim(f.materialized, 2);
+    const lost = await f.store.recordStandaloneItemIssue(claims[0]!, { status: 'unknown', stopped: false, reason: '失联' });
+    const detail = async () => (await readSupervisorTaskBoard(root, undefined, f.run)).standaloneRuns![0]!;
+    expect(await detail()).not.toHaveProperty('unconfirmedItems');
+    const stopped = await f.store.cancelStandaloneBatch({ ...f.run, operationId: 'stop', expectedRunRevision: lost.revision });
+    const run = await detail();
+    expect(run).toMatchObject({ revision: stopped.revision, unconfirmedItems: 2 });
+    expect(run.tasks.map(task => task.standalone?.agentType)).toEqual([undefined, stopped.workItems[1]!.agentType, undefined]);
+    expect(run.tasks[1]!.standalone).toMatchObject({
+      runRevision: stopped.revision, items: [{ status: 'unknown' }, { status: 'running' }, { ordinal: 3 }],
+    });
+    const list = (await readSupervisorTaskBoard(root)).standaloneRuns!.find(entry => entry.runId === f.run.runId)!;
+    expect(list).not.toHaveProperty('unconfirmedItems');
+    for (const task of list.tasks) {
+      expect(task.standalone).not.toHaveProperty('agentType');
+      expect(task.standalone).not.toHaveProperty('items');
+    }
+  });
+
   it('拒绝未登记页面、错误主体或运行、非直接下游和伪造授权，合法看板仍可打开', async () => {
     const f = await setup();
     const { access, target, registration, authorizeWorkbench } = f;

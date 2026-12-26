@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
 import { batchDecisionHash, verifyCollections, verifyHandoffClaims } from './standalone-batch-handoff';
+import { hashJson } from './standalone-item-receipt';
 import { verifyBatchStop } from './standalone-item-recovery';
 import { verifyStandaloneItemHistory } from './standalone-item-ledger';
 import {
@@ -14,10 +14,6 @@ import type {
 } from './standalone-work-item-plan';
 
 type Owner = NonNullable<StandaloneRunOperation['batchOwner']>;
-
-function hash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('分发清单与账本、执行尝试或验收记录不一致');
@@ -84,7 +80,7 @@ function frozenBatch(
     items: entries.map((entry, index) => ({
       sourceKey: entry.sourceKey, displayName: entry.displayName, inputRef: entry.inputRef, digest: entry.digest,
       runId, workItemId, ordinal: index + 1, status: 'pending', revision: 0,
-      itemId: `item-${hash([runId, workItemId, manifestDigest, entry.sourceKey])}`,
+      itemId: `item-${hashJson([runId, workItemId, manifestDigest, entry.sourceKey])}`,
     })),
   };
 }
@@ -92,7 +88,7 @@ function frozenBatch(
 function materialization(
   workItemId: string, receipt: StandaloneBatchReceipt, accepted: StandaloneRunOperation,
 ): StandaloneRunOperation {
-  const payloadHash = hash([workItemId, receipt.evidenceHash, accepted.operationId, accepted.payloadHash]);
+  const payloadHash = hashJson([workItemId, receipt.evidenceHash, accepted.operationId, accepted.payloadHash]);
   return { workItemId, kind: 'materialize', operationId: `materialize-${payloadHash}`, payloadHash,
     recordedAt: accepted.recordedAt };
 }
@@ -151,7 +147,7 @@ function verifyDispatcher(
         ? item.workerReceipt?.evidenceHash : op.batchReceipt.evidenceHash;
       check(evidenceHash);
       receipt = verifiedReceipt(ledger.runId, item, claim, op.batchReceipt, evidenceHash);
-      check(op.payloadHash === hash({
+      check(op.payloadHash === hashJson({
         claimOperationId: claim.operationId, payloadHash: receipt.evidenceHash,
         evidenceText: standaloneBatchEvidence(receipt), workerSessionId: receipt.source.sessionId,
       }));

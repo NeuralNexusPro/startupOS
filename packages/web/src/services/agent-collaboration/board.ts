@@ -1,5 +1,5 @@
 import { boardRunsUrl as runs, dispatchBatch, pendingAcceptance, rememberAcceptance, type BatchAcceptance, type BoardCommand } from './batch-bridge';
-import { answerItemQuestion, batchParent, itemHistory, itemQuestion, submitItem } from './board-items';
+import { answerItemQuestion, itemHistory, itemQuestion, submitItem } from './board-items';
 import { definitions } from './definitions';
 
 import type { WorkerSessionSelection } from './worker-session';
@@ -17,7 +17,7 @@ export type BoardProjection = SupervisorTaskBoardProjection;
 export type BoardRun = StandaloneTaskBoardRun;
 export type RunRef = Pick<BoardRun, 'definitionId' | 'runId'>;
 export type BoardTask = BoardRun['tasks'][number] & { projectId?: string };
-export type { BatchParent, ItemCommand, ItemHistory, ItemQuery } from './board-items';
+export type { ItemCommand, ItemHistory, ItemQuery } from './board-items';
 export type { StandaloneBoardItem as BoardItem } from '@originos/core/modules/collaboration-runtime/facade';
 
 /** Only the current attempt has a verified session ID in the board detail. */
@@ -148,7 +148,7 @@ async function dispatch(input: BoardCommand): Promise<StandaloneRunLedger> {
 }
 
 export const boardApi = {
-  batchParent, itemHistory, itemQuestion, answerItemQuestion, submitItem,
+  itemHistory, itemQuestion, answerItemQuestion, submitItem,
   projection(query: Record<string, string> = {}): Promise<BoardProjection> {
     const search = new URLSearchParams(query).toString();
     return read(`/api/collaboration/task-board${search ? `?${search}` : ''}`);

@@ -13,7 +13,7 @@ export type {
   StandaloneItemOutput, StandaloneItemReceipt, StandaloneItemScope,
 } from './standalone-item-schema';
 
-function hash(value: unknown): string {
+export function hashJson(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
@@ -31,7 +31,7 @@ export function parseStandaloneItemLocator(value: unknown): StandaloneItemLocato
 export function standaloneItemSessionId(claim: StandaloneItemClaim): string {
   const parsed = claimSchema.safeParse(claim);
   check(parsed.success);
-  return `acb-${hash(parsed.data).slice(0, 32)}`;
+  return `acb-${hashJson(parsed.data).slice(0, 32)}`;
 }
 
 /** Derive from an inspected ledger and an independently verified claim, never from the submitted JSON. */
@@ -50,8 +50,8 @@ export function standaloneItemAttempt(
     && parent.dependsOn.length === 1 && batch.source.workItemId === parent.dependsOn[0]
     && batch.source.runId === ledger.runId && sessionId === standaloneItemSessionId(claim));
   const { input, userId } = batch.source;
-  check(row.sourceKey === hash([input.kind, input.ref, row.inputRef])
-    && row.itemId === `item-${hash([ledger.runId, parent.id, batch.manifestDigest, row.sourceKey])}`);
+  check(row.sourceKey === hashJson([input.kind, input.ref, row.inputRef])
+    && row.itemId === `item-${hashJson([ledger.runId, parent.id, batch.manifestDigest, row.sourceKey])}`);
   // A retry or a proven unstarted dispatch retains the last authorized supplement. Never attach
   // a later answer to an earlier claim when reconstructing its receipt, lease or issue.
   const supplement = claim.itemRevision > 1 && operations.findLast(op => op.itemId === row.itemId
@@ -74,13 +74,13 @@ export function standaloneItemScope(attempt: StandaloneItemAttempt, toolCallId: 
 }
 
 export function standaloneItemFileRef(source: StandaloneItemScope, displayName: string): string {
-  return `file-${hash([source, displayName])}`;
+  return `file-${hashJson([source, displayName])}`;
 }
 
 type Details = Pick<StandaloneItemReceipt, 'source' | 'input' | 'outputs'>;
 
 export function standaloneItemEvidence({ source, input, outputs }: Details): string {
-  return `本项已提交 ${outputs.length} 份文件。\n回执摘要 ${hash([source, input, outputs])}`;
+  return `本项已提交 ${outputs.length} 份文件。\n回执摘要 ${hashJson([source, input, outputs])}`;
 }
 
 export function standaloneItemEvidenceRef(receipt: StandaloneItemReceipt): string {

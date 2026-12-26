@@ -20,7 +20,7 @@ vi.mock('@/store/settingsStore', () => {
 
 const ref = { definitionId: 'drawings', runId: 'run-1' };
 const workItemId = 'run-1:model';
-const agent = { agentId: 'worker', agentType: 'role-agent' };
+const agent = { agentId: 'worker', agentType: 'role-agent' } as const;
 const itemId = (ordinal: number): string => `item-${String(ordinal).padStart(64, '0')}`;
 const button = (name: string | RegExp): HTMLElement => screen.getByRole('button', { name });
 const selectIssues = (): void => { fireEvent.change(screen.getByLabelText('筛选批次子项'), { target: { value: 'issues' } }); };
@@ -52,7 +52,7 @@ function history(item: BoardItem, stopped = false): ItemHistory {
 }
 
 function mount(initialItem?: { workItemId: string; itemId: string; attemptId: string }, initialRows?: BoardItem[], display?: 'html'): {
-  items: BoardItem[]; open: () => Promise<void>; session: Mock<[Record<string, string>], void>; state: { unconfirmed?: number };
+  items: BoardItem[]; open: () => Promise<void>; session: Mock<[Record<string, string>], void>; run: BoardRun;
   deliverables: Mock<[unknown], Promise<Response>>; read: Mock<[string], Promise<Response>>; submit: Mock<[ItemCommand], Promise<Response>>;
 } {
   const items = Array.from({ length: 7 }, (_, i) => row(i + 1, 'submitted'));
@@ -65,17 +65,16 @@ function mount(initialItem?: { workItemId: string; itemId: string; attemptId: st
     sessionId: ref.runId, runId: ref.runId, projectName: '建模', assignedTo: agent.agentId, createdAt: '2026-12-24',
     artifacts: [], dataChanges: [],
     standalone: { definitionId: ref.definitionId, requestId: 'request', runRevision: 21, workItemRevision: 2,
-      artifactDisplay: display, artifactName: '模型', criteria: [], upstream: [], downstream: [], items },
+      artifactDisplay: display, artifactName: '模型', criteria: [], upstream: [], downstream: [], agentType: agent.agentType, items },
   };
   const run: BoardRun = {
     ...ref, requestId: 'request', definitionVersion: 2, revision: 21, status: 'running', name: '建模',
     goal: '三维模型', taskTitle: '制图', createdAt: task.createdAt, tasks: [task],
   };
-  const state: { unconfirmed?: number } = {};
   const session = vi.fn<[Record<string, string>], void>();
   const submit = vi.fn<[ItemCommand], Promise<Response>>();
   const read = vi.fn(async (id: string): Promise<Response> =>
-    json(history(items.find(item => item.itemId === id)!, state.unconfirmed !== undefined)));
+    json(history(items.find(item => item.itemId === id)!, run.unconfirmedItems !== undefined)));
   const deliverables = vi.fn<[unknown], Promise<Response>>();
   const web = vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const { pathname, searchParams } = new URL(url, location.origin);
@@ -93,12 +92,7 @@ function mount(initialItem?: { workItemId: string; itemId: string; attemptId: st
     if (pathname.endsWith('/runs')) {
       if (init?.method === 'POST') { return submit(JSON.parse(String(init.body))); }
       if (searchParams.get('view') === 'itemHistory') { return read(searchParams.get('itemId')!); }
-      return json({
-        scope: { kind: 'agent-collaboration', definitionId: ref.definitionId }, runId: ref.runId, definitionVersion: 2,
-        revision: run.revision, workItems: [{ id: workItemId, assignedAgentId: agent.agentId,
-          agentType: agent.agentType, execution: { mode: 'forEach' } }],
-        ...(state.unconfirmed !== undefined ? { stopRequestedAt: new Date().toISOString(), unconfirmedItems: state.unconfirmed } : {}),
-      });
+      return json({ status: 'unavailable' });
     }
     if (searchParams.has('view')) { return json([]); }
     return Response.json({ projects: [], standaloneRuns: [run], taskCount: 1 });
@@ -109,7 +103,7 @@ function mount(initialItem?: { workItemId: string; itemId: string; attemptId: st
     fireEvent.click(await screen.findByRole('button', { name: /逐图建模/ }));
     await screen.findByLabelText('筛选批次子项');
   }
-  return { items, submit, read, open, session, state, deliverables };
+  return { items, submit, read, open, session, run, deliverables };
 }
 
 afterEach(() => {
@@ -124,6 +118,9 @@ describe('ACB.11 看板批次详情', () => {
     expect(await screen.findByRole('button', { name: '重试第 7 项' })).toBeVisible();
     expect(read).toHaveBeenCalledWith(itemId(7));
     expect(read).not.toHaveBeenCalledWith(itemId(3));
+    const queries = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
+    expect(queries.filter(url => url.searchParams.has('runId')).map(url => url.searchParams.get('view') ?? url.pathname))
+      .toEqual(['/api/collaboration/task-board', 'itemHistory']);
     expect(submit).not.toHaveBeenCalled();
   });
 
@@ -314,7 +311,7 @@ describe('ACB.11 看板批次详情', () => {
   });
 
   it('整批取消确认范围，保留未确认数，核实停止前不显示已取消', async () => {
-    const { open, submit, state, items } = mount();
+    const { open, submit, run, items } = mount();
     await open();
     await screen.findByText('缺少尺寸');
     fireEvent.click(button('取消整批'));
@@ -323,7 +320,8 @@ describe('ACB.11 看板批次详情', () => {
     expect(submit).not.toHaveBeenCalled();
     fireEvent.click(button('取消整批'));
     submit.mockImplementation(async () => {
-      state.unconfirmed = 1;
+      run.tasks[0]!.standalone!.runRevision = ++run.revision;
+      run.unconfirmedItems = 1;
       items[2] = { ...row(3, 'needs_input'), resumeAction: undefined };
       return json({ ...ref, revision: 22, stopRequestedAt: new Date().toISOString(), unconfirmedItems: 1 });
     });
@@ -332,7 +330,8 @@ describe('ACB.11 看板批次详情', () => {
     expect(button(/逐图建模/)).toHaveTextContent('取消中');
     expect(screen.queryByText(/整批已取消/)).toBeNull();
     expect(screen.queryByRole('button', { name: /提交第 .*补料|重试第/ })).toBeNull();
-    state.unconfirmed = 0;
+    run.tasks[0]!.standalone!.runRevision = ++run.revision;
+    run.unconfirmedItems = 0;
     fireEvent.click(button('刷新状态'));
     await screen.findByText(/整批已取消/);
     expect(button(/逐图建模/)).toHaveTextContent('已取消');

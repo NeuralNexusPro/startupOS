@@ -7,6 +7,7 @@ import type { SolutionExecutionContractPort } from '../../../lib/features/soluti
 import { getDataRoot } from '../../../lib/paths';
 import { CollaborationExecutionStore, type CollaborationExecutionDependencies } from './contract-execution';
 import type { StandaloneBatchHost } from './standalone-batch-manifest';
+import { availableItemSlots, isUnconfirmedItem } from './standalone-batch-stage';
 import {
   advanceStandaloneBoardRun, inspectBoardBatch, launchStandaloneBoardRun, notifyStandaloneItemIssues, reconcileStandaloneBoardItem,
   recoveryCommands, recoveryTarget, retryStandaloneTask, type StandaloneTaskRetryRequest,
@@ -26,7 +27,7 @@ import { assertSessionReader, isSessionHost, type StandaloneItemExecutionHost } 
 import {
   startStandaloneItems, type StandaloneItemExecution, type StandaloneItemExecutionPorts, type StandaloneRunExecutionPorts,
 } from './standalone-run-executor';
-import type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { StandaloneRunLedger } from './standalone-work-item-plan';
 
 /** Share one pool across all local schedulers using the same constrained resource. */
 export class StandaloneItemCapacity {
@@ -79,7 +80,7 @@ export class StandaloneItemCapacity {
       for (const row of parent.batch?.items ?? []) {
         for (const entry of row.workerAttempts ?? []) {
           const key = JSON.stringify([root, ledger.scope.definitionId, ledger.runId, entry.claimOperationId]);
-          if (entry === row.workerAttempts?.at(-1) && (row.status === 'running' || row.status === 'unknown')) {
+          if (entry === row.workerAttempts?.at(-1) && isUnconfirmedItem(row)) {
             // Only an explicit startup sweep restores prior charges to a newly created pool.
             if (restore && !this.occupied.has(key)) {
               this.occupied.add(key);
@@ -133,18 +134,6 @@ interface Run {
   again: boolean;
   waiting: boolean;
   active: number;
-}
-
-/** A reservation hint only. The store rechecks the plan, both revisions and actual occupancy under lock. */
-function demand(parent: StandaloneWorkItemState): number {
-  if (parent.execution?.mode !== 'forEach' || parent.status !== 'running' || !parent.batch) return 0;
-  let remaining = parent.execution.maxConcurrency;
-  let pending = 0;
-  for (const row of parent.batch.items) {
-    if (row.status === 'running' || row.status === 'unknown') remaining--;
-    if (row.status === 'pending') pending++;
-  }
-  return Math.min(pending, Math.max(0, remaining));
 }
 
 /** One service-owned instance per data root and trust boundary. Never construct it in a read handler. */
@@ -400,7 +389,7 @@ export class StandaloneBoardHost {
     const { capacity, ports, inspectIssue } = this.options;
     for (const parent of ledger.workItems) {
       if (this.runs.get(run.key) !== run) return;
-      const wanted = demand(parent);
+      const wanted = availableItemSlots(parent);
       if (!wanted) continue;
       const slots = capacity?.reserve(wanted, run.wake) ?? wanted;
       run.waiting = slots < wanted;

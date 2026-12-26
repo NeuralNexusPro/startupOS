@@ -22,7 +22,7 @@ vi.mock('@/store/settingsStore', () => {
 
 const ref = { definitionId: 'notes', runId: 'run' };
 const workItemId = 'run:writer';
-const agent = { agentId: 'writer', agentType: 'assistant' };
+const agent = { agentId: 'writer', agentType: 'assistant' } as const;
 const locator = (n: number): StandaloneItemLocator => ({
   ...ref, workItemId, itemId: `item-${String(n).repeat(64)}`, attemptId: `try-${n}`,
 });
@@ -37,7 +37,7 @@ const empty = (): Response => json({ status: 'unavailable' });
 const button = (name: string | RegExp): HTMLElement => screen.getByRole('button', { name });
 const tick = async (): Promise<void> => { await act(async () => { await vi.advanceTimersByTimeAsync(3000); }); };
 
-function mount(reminder?: number): {
+function mount(reminder?: number, stopped = false): {
   open: () => Promise<void>; advance: () => void; items: BoardItem[];
   state: { confirmed: boolean; stopped: boolean; newer: boolean; denied: boolean };
   read: Mock<[StandaloneItemLocator, (AbortSignal | null)?], Promise<Response>>;
@@ -52,13 +52,13 @@ function mount(reminder?: number): {
     source: 'standalone', id: workItemId, title: '逐项校对', status: 'running', description: '校对', createdAt: '2026-12-25',
     sessionId: ref.runId, runId: ref.runId, projectName: '便笺', assignedTo: agent.agentId, artifacts: [], dataChanges: [],
     standalone: { definitionId: ref.definitionId, requestId: 'request', runRevision: 21, workItemRevision: 2,
-      artifactName: '便笺', criteria: [], upstream: [], downstream: [], items },
+      artifactName: '便笺', criteria: [], upstream: [], downstream: [], agentType: agent.agentType, items },
   };
   const run: BoardRun = {
     ...ref, requestId: 'request', definitionVersion: 2, revision: 21, status: 'running', name: '校对',
     goal: '校对', taskTitle: '便笺', createdAt: task.createdAt, tasks: [task],
   };
-  const state = { confirmed: true, stopped: false, newer: false, denied: false };
+  const state = { confirmed: true, stopped, newer: false, denied: false };
   const read = vi.fn(async (query: StandaloneItemLocator, _signal?: AbortSignal | null) =>
     json(question(query.itemId === locator(1).itemId ? 1 : 2)));
   const send = vi.fn<[StandaloneItemAnswer], Promise<Response>>();
@@ -91,15 +91,11 @@ function mount(reminder?: number): {
           ],
         } satisfies ItemHistory);
       }
-      return json({
-        scope: { kind: 'agent-collaboration', definitionId: ref.definitionId }, runId: ref.runId, definitionVersion: 2,
-        revision: run.revision, workItems: [{ id: workItemId, assignedAgentId: agent.agentId,
-          agentType: agent.agentType, execution: { mode: 'forEach' } }],
-        ...(state.stopped ? { stopRequestedAt: new Date().toISOString(), unconfirmedItems: 1 } : {}),
-      });
+      return json({ status: 'unavailable' });
     }
     if (searchParams.has('view')) { return json([]); }
     if (state.denied) { return new Response(null, { status: 403 }); }
+    run.unconfirmedItems = state.stopped ? 1 : undefined;
     return Response.json({ projects: [], standaloneRuns: [run], taskCount: 1 });
   });
   render(<SupervisorTaskBoardWindow initialRun={ref} initialItem={reminder ? locator(reminder) : undefined} />);
@@ -245,9 +241,9 @@ describe('ACB.8 C8 原行应答', () => {
   });
 
   it.each(['stopped', 'newer', 'unconfirmed'] as const)('拒绝未确认、已取消或过期版本 %s', async condition => {
-    const { open, state, read } = mount();
+    const { open, state, read } = mount(undefined, condition === 'stopped');
     if (condition === 'unconfirmed') { state.confirmed = false; }
-    else { state[condition] = true; }
+    if (condition === 'newer') { state.newer = true; }
     await open();
     await tick();
     expect(read).not.toHaveBeenCalled();
@@ -290,7 +286,7 @@ describe('ACB.8 C8 原行应答', () => {
   });
 
   it('整批取消立即收起答题，不能根据迟到查询恢复或补料', async () => {
-    const { open, read, cancel, send, state } = mount();
+    const { open, read, cancel, send, state, advance } = mount();
     await open();
     await screen.findByText(question(1).question);
     const gate = Promise.withResolvers<Response>();
@@ -301,13 +297,16 @@ describe('ACB.8 C8 原行应答', () => {
     fireEvent.click(button('取消整批'));
     fireEvent.click(button('确认取消整批'));
     expect(screen.queryByText(question(1).question)).toBeNull();
-    state.stopped = true;
     await act(async () => {
       gate.resolve(json(question(1)));
       stop.resolve(json({ ...ref, revision: 22, stopRequestedAt: new Date().toISOString(), unconfirmedItems: 1 }));
     });
-    await screen.findByText(/尚未确认退出/);
+    expect(button('正在取消…')).toBeDisabled();
+    expect(screen.queryByText(question(1).question)).toBeNull();
+    state.stopped = true;
+    advance();
     await tick();
+    await screen.findByText(/尚未确认退出/);
     expect(screen.queryByRole('button', { name: /提交回答|补料|重试/ })).toBeNull();
     expect(send).not.toHaveBeenCalled();
     expect(cancel).toHaveBeenCalledOnce();

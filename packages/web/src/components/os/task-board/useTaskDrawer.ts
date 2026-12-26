@@ -23,6 +23,8 @@ export interface BatchDetail {
   definitionVersion: number;
   workItemId: string;
   agentId: string;
+  agentType: WorkerSessionSelection['agentType'];
+  unconfirmedItems?: number;
   revision: number;
   items: readonly BoardItem[];
   running: boolean;
@@ -44,17 +46,23 @@ function stillBound(task: BoardTask | undefined, opened: WorkerSessionSelection,
 function batchSessionBound(batch: BatchDetail, opened: WorkerSessionSelection): boolean {
   const row = batch.items.find(item => item.itemId === opened.itemId);
   return batch.definitionId === opened.definitionId && batch.runId === opened.runId
-    && batch.workItemId === opened.workItemId && batch.agentId === opened.agentId && !!row
+    && batch.workItemId === opened.workItemId && batch.agentId === opened.agentId && batch.agentType === opened.agentType && !!row
     && (row.attemptId === opened.attemptId || !!row.previousAttemptIds?.includes(opened.attemptId));
 }
 
-export function batchFor(run?: BoardRun, task?: BoardTask): BatchDetail | undefined {
+const validCount = (value: number, minimum = 0): boolean => Number.isSafeInteger(value) && value >= minimum;
+
+function batchFor(run?: BoardRun, task?: BoardTask): BatchDetail | undefined {
   const parent = task?.standalone;
   if (!run || task?.source !== 'standalone' || !task.assignedTo || !parent?.items?.length
+    || (parent.agentType !== 'assistant' && parent.agentType !== 'role-agent')
+    || !validCount(run.definitionVersion, 1) || !validCount(run.revision)
+    || (run.unconfirmedItems !== undefined && !validCount(run.unconfirmedItems))
     || !parent.requestId || parent.requestId !== run.requestId || parent.runRevision !== run.revision) { return; }
   return {
     definitionId: run.definitionId, runId: run.runId, definitionVersion: run.definitionVersion, revision: run.revision,
-    workItemId: task.id, agentId: task.assignedTo, items: parent.items,
+    workItemId: task.id, agentId: task.assignedTo, agentType: parent.agentType, items: parent.items,
+    unconfirmedItems: run.unconfirmedItems,
     reviewing: task.status === 'waiting_hitl', display: parent.artifactDisplay,
     running: run.status === 'running' && task.status === 'running',
   };
@@ -79,6 +87,7 @@ interface TaskDrawer {
 
 function delivery(run: BoardRun, card: Card): BoardTask | undefined {
   if (card.run?.definitionId !== run.definitionId || card.run.runId !== run.runId
+    || card.run.definitionVersion !== run.definitionVersion
     || card.task.runId !== run.runId || card.task.standalone?.definitionId !== run.definitionId) {return;}
   return run.tasks.find(item => item.id === card.task.id && item.runId === run.runId
     && item.standalone?.definitionId === run.definitionId);

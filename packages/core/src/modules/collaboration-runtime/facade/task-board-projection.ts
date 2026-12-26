@@ -15,8 +15,9 @@ import type {
   WorkItemStatus,
 } from "./contract-execution-types";
 import { availableItemAction, type StandaloneItemResumeRequest } from './standalone-item-resumption';
-import type { StandaloneBatchItem } from './standalone-work-item-plan';
+import type { StandaloneBatchItem, StandaloneWorkItemState } from './standalone-work-item-plan';
 import { canRetryBatchTask, hasStandaloneFileDelivery } from './standalone-batch-ledger';
+import { standaloneStopProgress } from './standalone-batch-stage';
 import { currentBatchRow } from './standalone-batch-progress';
 import { readContractWorkerProjection } from './contract-worker-output';
 
@@ -60,6 +61,7 @@ export interface SupervisorTaskBoardTask extends Omit<TaskItem, "status" | "fail
     leaseExpiresAt?: string;
     runRevision: number;
     workItemRevision: number;
+    agentType?: StandaloneWorkItemState['agentType'];
     /** Lookup keys only. Resolve sessions and revalidate file availability through the scoped readers. */
     items?: readonly StandaloneBoardItem[];
     artifactName: string;
@@ -123,6 +125,8 @@ export interface StandaloneTaskBoardRun {
   createdAt: string;
   status: 'prepared' | 'running' | 'completed';
   revision: number;
+  /** Detail only. Counts unconfirmed exits across all parents after a stop request. */
+  unconfirmedItems?: number;
   requestId?: string;
   message?: string;
   taskTitle?: string;
@@ -182,6 +186,7 @@ async function standaloneGroup(
   const store = standaloneQueryStore(dataRoot);
   const { binding, ledger: run } = await store.inspectStandaloneRunWithBinding(definitionId, runId);
   const request = binding.boardRequest;
+  const stop = detail && standaloneStopProgress(run);
   const batchRun = run.workItems.some(entry => entry.execution?.mode === 'forEach');
   const definition = await getPublishedAgentCollaboration(definitionId, run.definitionVersion, dataRoot);
   if (!definition) throw new Error('已发布的协作版本不存在');
@@ -214,6 +219,7 @@ async function standaloneGroup(
       agentName: item.assignedAgentId, source: 'standalone' as const, runId,
       ...(executionSession ? { executionSession } : {}),
       standalone: { definitionId, runRevision: run.revision, workItemRevision: item.revision,
+        ...(detail && item.execution?.mode === 'forEach' ? { agentType: item.agentType } : {}),
         ...(detail && item.batch ? { items: item.batch.items.map(row => {
           const latest = row.status === 'pending' ? undefined : row.workerAttempts?.at(-1);
           const resumeAction = availableItemAction(run, row);
@@ -250,6 +256,7 @@ async function standaloneGroup(
   return {
     definitionId, runId, definitionVersion: run.definitionVersion, name, goal: definition.goal,
     createdAt: run.createdAt, status: run.status, revision: run.revision, tasks,
+    ...(stop ? { unconfirmedItems: stop.unconfirmedItems } : {}),
     taskTitle: deriveTaskTitle(request?.message ?? definition.goal),
     ...(request ? { requestId: request.requestId } : {}),
     ...(request && detail ? { message: request.message } : {}),

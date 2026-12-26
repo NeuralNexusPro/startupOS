@@ -197,34 +197,3 @@ function controlMatches(
   const result = reconcileReceipt.parse(value);
   return sameRun(result) && result.itemRevision >= input.expectedItemRevision;
 }
-
-// The board projection omits the frozen Agent type and the run-wide stop count.
-// Read them from the existing public run view, independently of any command acknowledgement.
-const parent = z.object({
-  id: operation, assignedAgentId: z.string(), agentType: z.enum(['assistant', 'role-agent']),
-  execution: z.object({ mode: z.literal('forEach') }),
-});
-const snapshot = z.object({
-  scope: z.object({ kind: z.literal('agent-collaboration'), definitionId: id }), runId: id,
-  revision, definitionVersion: revision.positive(), workItems: z.array(z.unknown()), ...stop,
-});
-export type BatchParent = {
-  agentType: z.infer<typeof parent>['agentType']; revision: number; unconfirmedItems?: number;
-};
-export async function batchParent(
-  input: Omit<ItemQuery, 'itemId'>, definitionVersion: number, agentId: string, signal: AbortSignal,
-): Promise<BatchParent | undefined> {
-  const { definitionId, runId, workItemId } = input;
-  const response = await fetch(`${boardRunsUrl}?${new URLSearchParams({ definitionId, runId })}`, {
-    cache: 'no-store', redirect: 'error', signal,
-  });
-  if (!response.ok) { return; }
-  const { data } = z.object({ data: snapshot }).strict().parse(await response.json());
-  if (data.scope.definitionId !== definitionId || data.runId !== runId || data.definitionVersion !== definitionVersion
-    || !!data.stopRequestedAt !== (data.unconfirmedItems !== undefined)) { return; }
-  const found = data.workItems.map(row => parent.safeParse(row)).find(row => row.success && row.data.id === workItemId);
-  if (found?.success && found.data.assignedAgentId === agentId) {
-    return { agentType: found.data.agentType, revision: data.revision, unconfirmedItems: data.unconfirmedItems };
-  }
-  return undefined;
-}

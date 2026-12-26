@@ -36,14 +36,14 @@ import { MarkdownContent, AskUserQuestionComponent, parseAskUserQuestion, remove
 import { DeliverableFiles } from '@/components/workbench/DeliverableFiles';
 import { ReadOnlyMarkdown } from '@/components/workbench/DeliverableWorkbench';
 
-import { BatchItems, useBatchParent } from './BatchItems';
+import { BatchItems } from './BatchItems';
 import { boardTasks, canRetryTask, deliveryCards, type MainTask } from './boardTasks';
 import { RunReceipt } from './RunReceipt';
 import { TaskConversation } from './TaskConversation';
 import { BatchCounts, TaskKanban, formatTime, runLabel, taskStatus } from './TaskKanban';
 import { useBoardRuns, runKey, problem, lostRunAccess } from './useBoardRuns';
 import { collaborationKey, useCollaborationCatalog, useCollaborationHistory } from './useCollaborationCatalog';
-import { batchFor, useTaskDrawer } from './useTaskDrawer';
+import { useTaskDrawer } from './useTaskDrawer';
 import { WorkerSessionEntry, WorkerSessionPanel } from './WorkerSession';
 
 import type { BatchIssueTarget } from '@/services/agent-collaboration/batch-notification';
@@ -273,9 +273,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
   const denied = runs.selected ? runs.accessLost : accessLost;
   const drawer = useTaskDrawer(selectedRun, projection, denied);
   const selectedTask = drawer.task;
-  const activeBatch = selectedRun?.tasks.find(task => task.status === 'running' && task.standalone?.items?.length);
-  const batchParent = useBatchParent(denied ? undefined : drawer.batchDetail ?? batchFor(selectedRun, activeBatch));
-  const unconfirmed = batchParent.state?.parent?.unconfirmedItems;
+  const unconfirmed = denied ? undefined : selectedRun?.unconfirmedItems;
   const catalog = useMemo(() => {
     const converted = new Set(projection?.projects.flatMap(project => project.standaloneRun ? [runKey(project.standaloneRun)] : []));
     return [...(projection?.standaloneRuns ?? []), ...history].filter(run => {
@@ -478,7 +476,7 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
       <h2 className="truncate font-medium">{parent.title}</h2>
       <span className="shrink-0 text-xs text-muted-foreground">子任务 {parent.children.filter(child => child.task.status === 'completed').length}/{parent.children.length}</span>
     </div>}
-    <TaskKanban unconfirmed={selectedRun ? unconfirmed : undefined} items={items} onOpen={openParent} query={query}
+    <TaskKanban unconfirmed={unconfirmed} items={items} onOpen={openParent} query={query}
       selected={drawer.selection?.key} selectedRef={drawer.origin} onSelect={drawer.open} />
   </>;
 
@@ -605,13 +603,13 @@ export const SupervisorTaskBoardWindow = ({ initialProjectId, initialProjectName
           key={drawer.selection?.key}
           task={selectedTask}
           run={drawer.selection?.run}
-          unconfirmed={unconfirmed}
+          unconfirmed={drawer.batchDetail?.unconfirmedItems}
           readable={Boolean(drawer.sessionTask && !drawer.reviewChanged)}
           workerEntry={selectedTask.source === 'standalone' && <div className="space-y-3">
             {drawer.batchDetail
-              ? <BatchItems batch={drawer.batchDetail} parentState={batchParent.state} viewing={Boolean(drawer.viewer)} onView={drawer.showSession}
+              ? <BatchItems batch={drawer.batchDetail} viewing={Boolean(drawer.viewer)} onView={drawer.showSession}
                 initialItemId={drawer.initialItemId}
-                onRefresh={() => { batchParent.reload(); void runs.refresh(); void load(); }} />
+                onRefresh={runs.selected ? runs.refresh : load} />
               : !selectedTask.standalone?.items && selectedTask.status !== 'planned' &&
                 <WorkerSessionEntry task={drawer.sessionTask} viewing={Boolean(drawer.viewer)} onView={drawer.showSession} />}
             {drawer.reviewChanged && <p role="status" className="text-xs text-yellow-600">结果已更新，请关闭详情并重新打开核对。</p>}

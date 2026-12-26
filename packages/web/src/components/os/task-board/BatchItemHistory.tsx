@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { DeliverableFiles } from '@/components/workbench/DeliverableFiles';
 
 import type { BatchDetail, SessionView } from './useTaskDrawer';
-import type { BatchParent, BoardItem, ItemCommand, ItemHistory } from '@/services/agent-collaboration/board';
+import type { BoardItem, ItemCommand, ItemHistory } from '@/services/agent-collaboration/board';
 
 export const itemLabels = {
   pending: '排队中', running: '执行中', failed: '已失败', needs_input: '待补料',
@@ -15,7 +15,6 @@ interface Props {
   batch: BatchDetail;
   row: BoardItem;
   history: ItemHistory;
-  parent?: BatchParent;
   disabled: boolean;
   selected?: string;
   onSelect: (id: string) => void;
@@ -26,7 +25,7 @@ interface Props {
 const resumedLabels = { retryItem: ' · 已重试', supplementItem: ' · 已补料' };
 
 export const BatchItemHistory = (props: Props): React.ReactElement => {
-  const { batch, row, history, parent, onView, selected, onSelect } = props;
+  const { batch, row, history, onView, selected, onSelect } = props;
   const { definitionId, runId, workItemId, itemId, ordinal, attempts, attemptId } = history;
   const entry = selected ? attempts.find(item => item.attemptId === selected) : attempts.at(-1);
   if (selected && !entry) { return <p role="alert">选中的历史记录已不可用。</p>; }
@@ -34,7 +33,7 @@ export const BatchItemHistory = (props: Props): React.ReactElement => {
   const current = entry.attemptId === attemptId;
   const label = `第 ${ordinal} 项`;
   const scope = { definitionId, runId, workItemId, itemId };
-  const canView = entry.confirmed && parent && (entry.attemptId === row.attemptId || row.previousAttemptIds?.includes(entry.attemptId));
+  const canView = entry.confirmed && (entry.attemptId === row.attemptId || row.previousAttemptIds?.includes(entry.attemptId));
   return <div className="space-y-3 leading-5">
     <label className="flex flex-wrap items-center gap-2 text-muted-foreground">
       历史尝试
@@ -54,11 +53,11 @@ export const BatchItemHistory = (props: Props): React.ReactElement => {
     <Button variant="outline" size="sm" aria-label={`查看${label}第 ${attempts.indexOf(entry) + 1} 次执行会话（只读）`}
       disabled={!canView}
       onClick={() => {
-        if (!canView || !parent) { return; }
+        if (!canView) { return; }
         onView({
           title: `${label} · ${row.displayName} · 第 ${attempts.indexOf(entry) + 1} 次执行`,
           item: { name: row.displayName, status: entry.status, reason: entry.reason },
-          selection: { ...scope, attemptId: entry.attemptId, agentId: batch.agentId, agentType: parent.agentType },
+          selection: { ...scope, attemptId: entry.attemptId, agentId: batch.agentId, agentType: batch.agentType },
         });
       }}>查看执行会话（只读）</Button>
     {current && <CurrentFiles {...props} />}
@@ -66,16 +65,16 @@ export const BatchItemHistory = (props: Props): React.ReactElement => {
   </div>;
 };
 
-const CurrentFiles = ({ history, row, batch, parent }: Props): React.ReactElement | null => {
+const CurrentFiles = ({ history, row, batch }: Props): React.ReactElement | null => {
   const { definitionId, runId, workItemId, itemId, attemptId } = history;
   if (!history.attempts.at(-1)?.confirmed || history.itemStatus !== 'submitted' || row.status !== 'submitted'
     || row.attemptId !== attemptId || row.revision !== history.itemRevision || !row.artifactRefs.length
-    || history.stopped || parent?.unconfirmedItems !== undefined) { return null; }
+    || history.stopped || batch.unconfirmedItems !== undefined) { return null; }
   return <DeliverableFiles query={{ definitionId, runId, workItemId, itemId }} revision={row.revision}
     display={batch.display ?? 'default'} state={batch.reviewing ? 'pending_hitl' : 'candidate'} />;
 };
 
-const ItemActions = ({ history, parent, batch, disabled, onSubmit }: Props): React.ReactElement | null => {
+const ItemActions = ({ history, batch, disabled, onSubmit }: Props): React.ReactElement | null => {
   const [note, setNote] = useState('');
   const [reference, setReference] = useState('');
   const { definitionId, runId, workItemId, itemId, ordinal, attemptId, resumeAction, itemStatus } = history;
@@ -85,7 +84,7 @@ const ItemActions = ({ history, parent, batch, disabled, onSubmit }: Props): Rea
     </p>;
   }
   if (!attemptId) { return null; }
-  const stopped = history.stopped || parent?.unconfirmedItems !== undefined;
+  const stopped = history.stopped || batch.unconfirmedItems !== undefined;
   const label = `第 ${ordinal} 项`;
   const target = (): Omit<Extract<ItemCommand, { action: 'retryItem' }>, 'action'> => ({
     definitionId, runId, workItemId, itemId, attemptId, expectedItemRevision: history.itemRevision, operationId: crypto.randomUUID(),

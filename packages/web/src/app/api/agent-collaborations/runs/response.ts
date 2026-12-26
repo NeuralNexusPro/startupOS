@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 
+import { standaloneStopProgress, type StandaloneRunLedger, type StandaloneWorkItemState } from '@originos/core/modules/collaboration-runtime/facade';
+
 import { publicWorkerError } from '@/services/agent-collaboration/worker-error';
 
 import type { BoardBatchResult } from '@/services/agent-collaboration/board-host';
-import type { StandaloneRunLedger, StandaloneWorkItemState } from '@originos/core/modules/collaboration-runtime/facade';
 
 // Parser diagnostics may quote ledger bytes. Filesystem errors include private paths.
 export function runError(error: unknown, fallback: string): string {
@@ -21,18 +22,11 @@ function staticExecution(value?: StaticExecution): StaticExecution | undefined {
   return undefined;
 }
 
-function stopProgress(run: StandaloneRunLedger): { stopRequestedAt: string; unconfirmedItems: number } | undefined {
-  if (!run.stopRequestedAt) { return; }
-  const unconfirmedItems = run.workItems.reduce((count, parent) => count
-    + (parent.batch?.items.filter(row => row.status === 'running' || row.status === 'unknown').length ?? 0), 0);
-  return { stopRequestedAt: run.stopRequestedAt, unconfirmedItems };
-}
-
 /** Return committed public state only. A stop marker does not prove that a tool exited. */
 export function batchResponse({ ledger, item }: BoardBatchResult): NextResponse {
   return NextResponse.json({ data: {
     definitionId: ledger.scope.definitionId, runId: ledger.runId, revision: ledger.revision,
-    ...stopProgress(ledger),
+    ...standaloneStopProgress(ledger),
     itemStatus: item?.status, itemRevision: item?.revision,
   } }, { headers: { 'Cache-Control': 'private, no-store' } });
 }
@@ -45,7 +39,7 @@ export function runResponse(value: StandaloneRunLedger | StandaloneRunLedger[], 
     scope: { kind: run.scope.kind, definitionId: run.scope.definitionId },
     definitionVersion: run.definitionVersion,
     status: run.status,
-    ...stopProgress(run),
+    ...standaloneStopProgress(run),
     revision: run.revision,
     createdAt: run.createdAt,
     // Keep the legacy array shape. Even claim and submit IDs identify historical attempts.

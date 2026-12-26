@@ -4,16 +4,12 @@ import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { hashJson, type StandaloneItemFile, type StandaloneItemOutput, type StandaloneItemScope } from './standalone-item-receipt';
 import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
 import { managedFileVersion } from '../../../lib/integrations/pi-agent/tools/managed-file';
-import type { StandaloneItemFile, StandaloneItemOutput, StandaloneItemScope } from './standalone-item-receipt';
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项文件缺失、越界或已变更');
-}
-
-function hash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
 /** Never normalize a supplied component away or follow a directory link, even within the grant. */
@@ -47,16 +43,16 @@ export async function itemOutputDirectory(
   const { definitionId, runId, workItemId, itemId, attemptId, claimOperationId } = source;
   const run = getAgentCollaborationRunDirectory(definitionId, runId, base);
   const parent = await directory(base, [
-    ...path.relative(base, run).split(path.sep), 'artifacts', '.items', hash(workItemId), itemId,
+    ...path.relative(base, run).split(path.sep), 'artifacts', '.items', hashJson(workItemId), itemId,
   ], create);
-  const leaf = hash([attemptId, claimOperationId]);
+  const leaf = hashJson([attemptId, claimOperationId]);
   if (create) await fs.mkdir(path.join(parent, leaf), { mode: 0o700 });
   return directory(parent, [leaf]);
 }
 
 function version(file: string, stat: BigIntStats): string {
   check(stat.isFile() && stat.nlink === 1n && stat.size <= BigInt(Number.MAX_SAFE_INTEGER));
-  return hash([file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
+  return hashJson([file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
 }
 
 /**
@@ -71,12 +67,12 @@ export async function acceptedOutputPin(root: string, file: string, output: Stan
   if (current === output.version) return output;
   check(path.basename(file) === output.ref && /^[a-f0-9]{64}$/.test(output.version)
     && stat.ctimeNs > stat.mtimeNs && stat.size === BigInt(output.bytes)
-    && hash([file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mtimeNs].map(String)) === output.version);
+    && hashJson([file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mtimeNs].map(String)) === output.version);
   const folder = await directory(await fs.realpath(root), ['.collaboration-file-repairs']);
   const owner = await fs.lstat(folder, { bigint: true });
   check(owner.isDirectory() && owner.uid === stat.uid && (owner.mode & 0o077n) === 0n);
   const pin = path.join(folder, output.version);
-  const proof = hash(['detached-export-v1', output.version, current, output.digest]);
+  const proof = hashJson(['detached-export-v1', output.version, current, output.digest]);
   check(constants.O_NOFOLLOW && (await fs.lstat(pin)).isFile() && await fs.realpath(pin) === pin);
   const handle = await fs.open(pin, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

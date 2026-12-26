@@ -106,6 +106,7 @@ export {
   type StandaloneDeliverableFileQuery, type StandaloneDeliverableFileResult,
 } from './standalone-deliverables';
 export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
+export { standaloneStopProgress } from './standalone-batch-stage';
 export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
 export { resolveStandaloneWorkerIdentity } from './standalone-worker-identity';
 export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';

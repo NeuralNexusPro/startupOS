@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
 import {
-  boardApi, type BatchParent, type BoardItem, type ItemCommand, type ItemHistory,
+  boardApi, type BoardItem, type ItemCommand, type ItemHistory,
 } from '@/services/agent-collaboration/board';
 
 import { Button } from '@/components/ui/button';
@@ -13,7 +13,6 @@ import type { BatchDetail, SessionView } from './useTaskDrawer';
 
 interface Props {
   batch: BatchDetail;
-  parentState?: ParentState;
   initialItemId?: string;
   viewing: boolean;
   onView: (session: SessionView) => void;
@@ -77,46 +76,22 @@ function useBatchCommands(onRefresh: () => void, version: number): {
   return { feedback, submit };
 }
 
-type ParentState = { parent?: BatchParent; check: number; key: string };
-
-// Read the stop count once for the scoped board and its open row. A stop request alone does not prove exit.
-export function useBatchParent(batch?: BatchDetail): { state?: ParentState; reload: () => void } {
-  const { definitionId, runId, workItemId, definitionVersion, agentId, revision } = batch ?? {};
-  const key = JSON.stringify([definitionId, runId, workItemId, definitionVersion, agentId]);
-  const [check, setCheck] = useState(0);
-  const [state, setState] = useState<ParentState>();
-  useEffect(() => {
-    if (!definitionId || !runId || !workItemId || !definitionVersion || !agentId || revision === undefined) { return; }
-    const controller = new AbortController();
-    const timer = setTimeout(() => { controller.abort(); setState({ check, key }); }, 15000);
-    void boardApi.batchParent({ definitionId, runId, workItemId }, definitionVersion, agentId, controller.signal)
-      .catch(() => undefined).then(parent => {
-        clearTimeout(timer);
-        if (!controller.signal.aborted) { setState({ parent: parent && parent.revision >= revision ? parent : undefined, check, key }); }
-      });
-    return (): void => { clearTimeout(timer); controller.abort(); };
-  }, [definitionId, runId, workItemId, definitionVersion, agentId, revision, check, key]);
-  return { state: state?.key === key && state.check === check ? state : undefined, reload: () => setCheck(n => n + 1) };
-}
-
 const issue = (row: BoardItem): boolean => row.status === 'failed' || row.status === 'needs_input' || row.status === 'unknown';
 const pageSize = 6;
 
 export const BatchItems = (props: Props): React.ReactElement => {
-  const { definitionId, definitionVersion, runId, workItemId, agentId } = props.batch;
-  return <BatchRows key={JSON.stringify([definitionId, definitionVersion, runId, workItemId, agentId])} {...props} />;
+  const { definitionId, definitionVersion, runId, workItemId, agentId, agentType } = props.batch;
+  return <BatchRows key={JSON.stringify([definitionId, definitionVersion, runId, workItemId, agentId, agentType])} {...props} />;
 };
 
-const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
-  const { items, revision, definitionId, runId, definitionVersion } = batch;
+const BatchRows = ({ batch, initialItemId, viewing, onView, onRefresh }: Props): React.ReactElement => {
+  const { items, definitionId, runId, definitionVersion, unconfirmedItems: unconfirmed } = batch;
   const [chosen, setChosen] = useState(() => initialItemId ?? (items.find(issue) ?? items[0])?.itemId);
   const [filter, setFilter] = useState('all');
   const [refresh, setRefresh] = useState(0);
   const { feedback, submit } = useBatchCommands(onRefresh, definitionVersion);
   const pendingAnswers = useRef(new Set<string>());
   const cancel = feedback['batch'];
-  const parent = parentState?.parent;
-  const unconfirmed = parent?.unconfirmedItems;
   const result = feedback[chosen ?? ''];
   const detailId = useId();
   const selected = useRef<HTMLButtonElement>(null);
@@ -142,8 +117,9 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
   const filtered = filter === 'all' ? items : items.filter(row => row.itemId === chosen || issue(row));
   const page = Math.max(0, Math.floor(filtered.findIndex(row => row.itemId === chosen) / pageSize));
   const start = page * pageSize;
-  const ready = !!parent && parent.revision >= revision && !cancel?.pending;
-  const blocked = viewing || !!cancel?.pending;
+  // A cancellation receipt can arrive before the board reflects the stop.
+  const canceling = !!cancel?.pending || (!!cancel?.message && unconfirmed === undefined);
+  const blocked = viewing || canceling;
   const reload = (): void => { setRefresh(n => n + 1); onRefresh(); };
   return <section ref={section} tabIndex={-1} aria-label="批次子项" className="space-y-3 text-xs">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -161,7 +137,9 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
         <Button size="sm" variant="outline" onClick={reload}>刷新状态</Button>
       </div>
     </div>
-    <BatchStatus state={parentState} />
+    {unconfirmed !== undefined && <p role="status" className="text-muted-foreground">
+      {unconfirmed > 0 ? `取消中，仍有 ${unconfirmed} 项尚未确认退出` : '整批已取消，已完成的产物会保留。'}
+    </p>}
     <ul className="divide-y rounded-lg border">
       {filtered.slice(start, start + pageSize).map(row => {
         const active = row.itemId === chosen;
@@ -180,7 +158,7 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
           {active && <div id={detailId} className="space-y-2 px-3 py-3">
             {result?.error && <p role="alert" className="text-destructive">{result.error}</p>}
             {result?.message && <p role="status" className="text-green-700">{result.message}</p>}
-            <ItemDetail batch={batch} row={row} parent={parent} check={refresh + (result?.check ?? 0) + (cancel?.check ?? 0)}
+            <ItemDetail batch={batch} row={row} check={refresh + (result?.check ?? 0) + (cancel?.check ?? 0)}
               reconciled={result?.reconciled}
               disabled={blocked || !!result?.pending || queued} pendingAnswers={pendingAnswers.current}
               onView={onView} onSubmit={command => { focusAfter.current = row.itemId; void submit(command); }} />
@@ -197,7 +175,7 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
     </div>}
     {cancel?.error && <p role="alert" className="text-destructive">{cancel.error}</p>}
     {cancel?.message && unconfirmed === undefined && <p role="status">{cancel.message}</p>}
-    {batch.running && unconfirmed === undefined && <BatchCancel batch={batch} disabled={!ready} pending={!!cancel?.pending}
+    {batch.running && unconfirmed === undefined && <BatchCancel batch={batch} pending={canceling}
       onConfirm={expectedRunRevision => {
         section.current?.focus({ preventScroll: true });
         void submit({ action: 'cancel', definitionId, runId, expectedRunRevision, operationId: crypto.randomUUID() });
@@ -205,27 +183,17 @@ const BatchRows = ({ batch, parentState, initialItemId, viewing, onView, onRefre
   </section>;
 };
 
-const BatchStatus = ({ state }: { state?: ParentState }): React.ReactElement | null => {
-  if (!state) { return null; }
-  if (!state.parent) { return <p role="alert" className="text-destructive">无法核对批次，请刷新状态。</p>; }
-  const { unconfirmedItems } = state.parent;
-  if (unconfirmedItems === undefined) { return null; }
-  return <p role="status" className="text-muted-foreground">
-    {unconfirmedItems > 0 ? `取消中，仍有 ${unconfirmedItems} 项尚未确认退出` : '整批已取消，已完成的产物会保留。'}
-  </p>;
-};
-
 function rowLabel(status: BoardItem['status'], unconfirmed?: number): string {
   if (unconfirmed !== undefined && (!status || status === 'pending')) { return '已停止派发'; }
   return itemLabels[status ?? 'pending'];
 }
 
-const BatchCancel = ({ batch, disabled, pending, onConfirm }: {
-  batch: BatchDetail; disabled: boolean; pending: boolean; onConfirm: (revision: number) => void;
+const BatchCancel = ({ batch, pending, onConfirm }: {
+  batch: BatchDetail; pending: boolean; onConfirm: (revision: number) => void;
 }): React.ReactElement => {
   const [confirm, setConfirm] = useState<number>();
   if (confirm === undefined) {
-    return <Button variant="outline" size="sm" disabled={disabled} onClick={() => setConfirm(batch.revision)}>
+    return <Button variant="outline" size="sm" disabled={pending} onClick={() => setConfirm(batch.revision)}>
       {pending ? '正在取消…' : '取消整批'}
     </Button>;
   }
@@ -233,7 +201,7 @@ const BatchCancel = ({ batch, disabled, pending, onConfirm }: {
     <p>将停止本次运行中所有批次的派发，并请求停止执行中的任务。当前节点共 {batch.items.length} 项，已完成的产物会保留。</p>
     <div className="flex flex-wrap gap-2">
       <Button autoFocus size="sm" variant="outline" onClick={() => setConfirm(undefined)}>继续执行</Button>
-      <Button size="sm" variant="destructive" disabled={disabled}
+      <Button size="sm" variant="destructive" disabled={pending}
         onClick={() => { setConfirm(undefined); onConfirm(confirm); }}>确认取消整批</Button>
     </div>
   </div>;
@@ -242,7 +210,6 @@ const BatchCancel = ({ batch, disabled, pending, onConfirm }: {
 interface DetailProps {
   batch: BatchDetail;
   row: BoardItem;
-  parent?: BatchParent;
   disabled: boolean;
   pendingAnswers: Set<string>;
   check: number;
@@ -256,19 +223,19 @@ function sameVersion(history: ItemHistory, row: BoardItem): boolean {
     && history.itemStatus === (row.status ?? 'pending') && history.resumeAction === row.resumeAction;
 }
 
-function liveAttempt({ batch, row, parent, disabled }: DetailProps, history: ItemHistory, selected?: string): string | undefined {
-  if (disabled || !batch.running || !parent || parent.revision > batch.revision || parent.unconfirmedItems !== undefined
+function liveAttempt({ batch, row, disabled }: DetailProps, history: ItemHistory, selected?: string): string | undefined {
+  if (disabled || !batch.running || batch.unconfirmedItems !== undefined
     || history.executorMismatch || history.stopped || row.status !== 'running' || (selected && selected !== row.attemptId)) { return; }
   const current = history.attempts.at(-1);
   return current?.confirmed && current.attemptId === row.attemptId ? row.attemptId : undefined;
 }
 
 const ItemDetail = (props: DetailProps): React.ReactElement => {
-  const { batch, row, parent, disabled, pendingAnswers, check, onView, onSubmit } = props;
+  const { batch, row, disabled, pendingAnswers, check, onView, onSubmit } = props;
   const { definitionId, runId, workItemId } = batch;
   const { itemId, revision, ordinal } = row;
   const [selected, setSelected] = useState<string>();
-  const [read, setRead] = useState<{ history?: ItemHistory; check: number; revision: number }>();
+  const [read, setRead] = useState<{ history?: ItemHistory; check: number; revision: number; confirmationRevision?: number }>();
   // Confirming the current attempt advances the run but keeps the claimed item revision.
   const confirmationRevision = row.status === 'running' ? batch.revision : undefined;
   useEffect(() => {
@@ -276,7 +243,7 @@ const ItemDetail = (props: DetailProps): React.ReactElement => {
     void boardApi.itemHistory({ definitionId, runId, workItemId, itemId }).then(reply => {
       if (!active) { return; }
       const history = reply.status === 'available' && reply.ordinal === ordinal && reply.itemRevision >= revision ? reply : undefined;
-      setRead({ history, revision, check });
+      setRead({ history, revision, check, confirmationRevision });
     });
     return (): void => { active = false; };
   }, [definitionId, runId, workItemId, itemId, ordinal, revision, check, row.resumeAction, row.status, row.attemptId, confirmationRevision]);
@@ -285,7 +252,7 @@ const ItemDetail = (props: DetailProps): React.ReactElement => {
   const history = read.history;
   const matches = sameVersion(history, row);
   const attemptId = matches && liveAttempt(props, history, selected);
-  const checking = !parent || parent.revision < batch.revision;
+  const checking = read.confirmationRevision !== confirmationRevision;
   return <>
     {!matches && <p role="status">任务状态已变化，请刷新状态。</p>}
     {matches && history.itemStatus === 'unknown' && props.reconciled === history.attemptId
@@ -293,7 +260,7 @@ const ItemDetail = (props: DetailProps): React.ReactElement => {
     {attemptId && <BatchItemQuestion key={JSON.stringify([attemptId, revision])}
       locator={{ definitionId, runId, workItemId, itemId, attemptId }}
       ordinal={ordinal} name={row.displayName} pending={pendingAnswers} checking={checking} />}
-    <BatchItemHistory key={history.itemRevision} row={row} history={history} batch={batch} parent={parent}
+    <BatchItemHistory key={history.itemRevision} row={row} history={history} batch={batch}
       selected={selected} onSelect={setSelected} disabled={disabled || checking || !matches} onView={onView}
       onSubmit={command => { setSelected(undefined); onSubmit(command); }} />
   </>;

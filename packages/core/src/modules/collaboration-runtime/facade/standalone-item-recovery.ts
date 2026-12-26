@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 
 import { CollaborationMutationConflictError } from './contract-execution-shared';
+import { hashJson } from './standalone-item-receipt';
 import {
   claimSchema, observationSchema, type StandaloneItemAttempt, type StandaloneItemObservation, type StandaloneItemReceipt,
 } from './standalone-item-schema';
@@ -57,10 +57,6 @@ function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项租约、停止记录或核对凭据不一致');
 }
 
-function hash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
 export function initialExpiry(entry: StandaloneBatchItemAttempt): string {
   return entry.renewals?.[0]?.previousExpiresAt ?? entry.leaseExpiresAt;
 }
@@ -76,7 +72,7 @@ export function extendLease(
   const renewedAt = now.toISOString();
   const renewal = {
     operationId: id, previousExpiresAt, renewedAt,
-    payloadHash: hash([attempt, entry.ownerId, id, previousExpiresAt, renewedAt, leaseExpiresAt]),
+    payloadHash: hashJson([attempt, entry.ownerId, id, previousExpiresAt, renewedAt, leaseExpiresAt]),
   };
   return { leaseExpiresAt, renewal };
 }
@@ -122,7 +118,7 @@ export function reconciliationOperation(
     kind: 'item-reconcile', operationId, workItemId: attempt.workItemId, itemId: attempt.itemId,
     workerAttemptId: attempt.attemptId, recordedAt,
     reconciliation: { expectedItemRevision, reconcilerId, observation: proof },
-    payloadHash: hash([attempt, ownerId, leaseExpiresAt, confirmedAt, expectedItemRevision, stopRequestedAt,
+    payloadHash: hashJson([attempt, ownerId, leaseExpiresAt, confirmedAt, expectedItemRevision, stopRequestedAt,
       operationId, reconcilerId, recordedAt, proof]),
   };
 }
@@ -145,7 +141,7 @@ function stopOperation(
   check(parent && typeof userId === 'string' && userId.trim());
   return {
     kind: 'batch-stop', workItemId: parent.id, operationId: operationId.parse(id), recordedAt, stopUserId: userId,
-    payloadHash: hash([ledger.scope.definitionId, ledger.runId, ledger.definitionVersion, parent.id,
+    payloadHash: hashJson([ledger.scope.definitionId, ledger.runId, ledger.definitionVersion, parent.id,
       id, expectedRunRevision, userId, recordedAt]),
   };
 }
