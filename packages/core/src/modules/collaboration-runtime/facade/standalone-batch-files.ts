@@ -1,8 +1,9 @@
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { checkSubmittedDelivery, getAgentCollaborationRunDirectory, type DeliveryCheckResult } from '../../../lib/features/agent-collaboration';
+import { readVerifiedFile, sameFileVersion, statCanonicalFile } from '../../../lib/storage';
 import type { BatchDelivery } from './standalone-batch-ledger';
 import { batchWorkerReceipt, standaloneBatchEvidence } from './standalone-batch-manifest';
 import type { StandaloneBatchCollection } from './standalone-batch-collection';
@@ -14,11 +15,6 @@ type BatchFileCheck = () => Promise<void>;
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new Error('分发清单交付路径或文件内容已变更');
-}
-
-function sameFile(a: BigIntStats, b: BigIntStats): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size
-    && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 /** Start at the trusted data root. Never traverse even an in-tree directory symlink. */
@@ -49,20 +45,13 @@ async function writeOnce(target: string, content: string): Promise<void> {
 
 async function verifyFile(target: string, content: string, create: boolean, exclusive = false): Promise<BatchFileCheck> {
   if (create) await writeOnce(target, content);
-  check((await fs.lstat(target)).isFile());
-  const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const version = await handle.stat({ bigint: true });
-    check(version.isFile() && (!exclusive || version.nlink === 1n) && version.size === BigInt(Buffer.byteLength(content))
-      && (await handle.readFile()).equals(Buffer.from(content)));
-    const recheck = async (): Promise<void> => {
-      check(await fs.realpath(target) === target && sameFile(version, await fs.lstat(target, { bigint: true })));
-    };
-    await recheck();
-    return recheck;
-  } finally {
-    await handle.close();
-  }
+  const version = await statCanonicalFile(target);
+  const size = Buffer.byteLength(content);
+  check((!exclusive || version.nlink === 1n) && version.size === BigInt(size)
+    && (await readVerifiedFile(target, version, size)).equals(Buffer.from(content)));
+  return async () => {
+    check(sameFileVersion(version, await statCanonicalFile(target)));
+  };
 }
 
 /** Share the same write-once and path checks with single-file deliveries. */
@@ -165,27 +154,26 @@ async function checkFrozenManifest(
     if (collection && committed) {
       // A copy with identical bytes is not the inode published by this round.
       const staged = path.join(root, '.batch', file.folder, relative);
-      const version = await fs.lstat(manifest, { bigint: true });
-      check(version.nlink === 2n && await fs.realpath(staged) === staged
-        && sameFile(version, await fs.lstat(staged, { bigint: true })));
+      const version = await statCanonicalFile(manifest);
+      check(version.nlink === 2n && sameFileVersion(version, await statCanonicalFile(staged)));
     }
     const result = await gate(location);
     const publish = async (): Promise<DeliveryCheckResult> => {
       if (parent !== '.') await directory(root, parent, true);
       const target = path.join(root, relative);
       await recheck();
-      const version = await fs.lstat(manifest, { bigint: true });
+      const version = await statCanonicalFile(manifest);
       // Link the verified bytes; a crash after linking can only resume with the same inode.
       try { await fs.link(manifest, target); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST'
-          || !sameFile(await fs.lstat(manifest, { bigint: true }), await fs.lstat(target, { bigint: true }))) {
+          || !sameFileVersion(await statCanonicalFile(manifest), await statCanonicalFile(target))) {
           throw new Error('分发清单交付路径已被占用');
         }
       }
-      const published = await fs.lstat(target, { bigint: true });
+      const published = await statCanonicalFile(target);
       // link() changes ctime, but must never change the file identity, length or content version.
-      check(await fs.realpath(target) === target && published.isFile() && (!collection || published.nlink === 2n)
+      check((!collection || published.nlink === 2n)
         && published.ino === version.ino
         && published.dev === version.dev && published.size === version.size && published.mtimeNs === version.mtimeNs);
       return gate(root);

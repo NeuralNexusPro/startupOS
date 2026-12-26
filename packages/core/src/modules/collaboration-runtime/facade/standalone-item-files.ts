@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import { promises as fs, type BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import path from 'node:path';
 import { hashJson, type StandaloneItemFile, type StandaloneItemOutput, type StandaloneItemScope } from './standalone-item-receipt';
 import { getAgentCollaborationRunDirectory } from '../../../lib/features/agent-collaboration';
 import { managedFileVersion } from '../../../lib/integrations/pi-agent/tools/managed-file';
+import { checkFileWriter, readVerifiedFile, readVerifiedFileChunks, statCanonicalFile, verifyWrittenFile } from '../../../lib/storage';
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项文件缺失、越界或已变更');
@@ -62,7 +63,7 @@ function version(file: string, stat: BigIntStats): string {
  * No pins are written during execution, reads or replay. Inputs and submissions never use it.
  */
 export async function acceptedOutputPin(root: string, file: string, output: StandaloneItemOutput) {
-  const stat = await fs.lstat(file, { bigint: true });
+  const stat = await statCanonicalFile(file);
   const current = version(file, stat);
   if (current === output.version) return output;
   check(path.basename(file) === output.ref && /^[a-f0-9]{64}$/.test(output.version)
@@ -73,21 +74,14 @@ export async function acceptedOutputPin(root: string, file: string, output: Stan
   check(owner.isDirectory() && owner.uid === stat.uid && (owner.mode & 0o077n) === 0n);
   const pin = path.join(folder, output.version);
   const proof = hashJson(['detached-export-v1', output.version, current, output.digest]);
-  check(constants.O_NOFOLLOW && (await fs.lstat(pin)).isFile() && await fs.realpath(pin) === pin);
-  const handle = await fs.open(pin, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stamp = await handle.stat({ bigint: true });
-    check(stamp.isFile() && stamp.nlink === 1n && stamp.size === BigInt(proof.length)
-      && stamp.uid === stat.uid && (stamp.mode & 0o077n) === 0n);
-    const bytes = Buffer.alloc(proof.length);
-    check((await handle.read(bytes)).bytesRead === proof.length && bytes.toString() === proof);
-    check(version(pin, stamp) === version(pin, await fs.lstat(pin, { bigint: true })));
-  } finally { await handle.close(); }
+  const stamp = await statCanonicalFile(pin);
+  check(stamp.nlink === 1n && stamp.size === BigInt(proof.length) && stamp.uid === stat.uid && (stamp.mode & 0o077n) === 0n);
+  check((await readVerifiedFile(pin, stamp, proof.length)).toString() === proof);
   return { ...output, version: current };
 }
 
 export async function recheckItemFile(file: string, expected: Pick<StandaloneItemFile, 'version'>): Promise<void> {
-  check(await fs.realpath(file) === file && version(file, await fs.lstat(file, { bigint: true })) === expected.version);
+  check(version(file, await statCanonicalFile(file)) === expected.version);
 }
 
 async function* chunks(handle: FileHandle, bytes: number, signal: AbortSignal): AsyncGenerator<Buffer> {
@@ -109,37 +103,22 @@ type ExpectedFile = Pick<StandaloneItemFile, 'bytes' | 'digest'> & {
 };
 
 /** Digest the opened inode, check both sides of the read and optionally spool exactly those bytes. */
-async function inspect(
-  file: string, handle: FileHandle, expected: ExpectedFile,
-  signal: AbortSignal, snapshot?: FileHandle,
-): Promise<StandaloneItemFile> {
-  const stat = await handle.stat({ bigint: true });
-  const identity = version(file, stat);
-  check(expected.managedVersion === undefined || managedFileVersion(stat) === expected.managedVersion);
-  check(stat.size === BigInt(expected.bytes) && (expected.version === undefined || identity === expected.version));
-  const metadata = Object.freeze({ bytes: expected.bytes, digest: expected.digest, version: identity });
-  await recheckItemFile(file, metadata);
-  const sha = createHash('sha256');
-  for await (const part of chunks(handle, metadata.bytes, signal)) {
-    sha.update(part);
-    if (snapshot) await snapshot.writeFile(part);
-  }
-  check(sha.digest('hex') === metadata.digest && version(file, await handle.stat({ bigint: true })) === identity);
-  await recheckItemFile(file, metadata);
-  return metadata;
-}
-
 export async function inspectItemFile(
   file: string, expected: ExpectedFile,
   signal: AbortSignal, snapshot?: FileHandle,
 ): Promise<StandaloneItemFile> {
-  check(constants.O_NOFOLLOW && (await fs.lstat(file)).isFile() && await fs.realpath(file) === file);
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    return await inspect(file, handle, expected, signal, snapshot);
-  } finally {
-    await handle.close();
+  const stat = await statCanonicalFile(file);
+  const identity = version(file, stat);
+  check(expected.managedVersion === undefined || managedFileVersion(stat) === expected.managedVersion);
+  check(stat.size === BigInt(expected.bytes) && (expected.version === undefined || identity === expected.version));
+  const metadata = Object.freeze({ bytes: expected.bytes, digest: expected.digest, version: identity });
+  const sha = createHash('sha256');
+  for await (const part of readVerifiedFileChunks(file, stat, signal)) {
+    sha.update(part);
+    if (snapshot) await snapshot.writeFile(part);
   }
+  check(sha.digest('hex') === metadata.digest);
+  return metadata;
 }
 
 /** Only the descriptor survives. No mutable path or writable handle reaches a consumer. */
@@ -166,25 +145,31 @@ export async function writeItemFile(
 ): Promise<StandaloneItemFile> {
   check(/^file-[a-f0-9]{64}$/.test(ref) && await fs.realpath(folder) === folder);
   const file = path.join(folder, ref);
-  const handle = await fs.open(file, 'wx+', 0o600);
+  const handle = await fs.open(file, 'wx', 0o600);
+  const sha = createHash('sha256');
+  let bytes = 0;
+  let written: BigIntStats;
   try {
-    const sha = createHash('sha256');
-    let bytes = 0;
     for await (const part of data) {
       signal.throwIfAborted();
       check(part instanceof Uint8Array);
       // The producer can suspend between chunks. Recheck the open inode after it resumes,
       // before writing any bytes, including when a parent was exchanged during open().
-      const current = version(file, await handle.stat({ bigint: true }));
-      await recheckItemFile(file, { version: current });
+      const current = await handle.stat({ bigint: true });
+      check(current.size === BigInt(bytes));
+      await checkFileWriter(file, current);
       signal.throwIfAborted();
       sha.update(part);
       bytes += part.byteLength;
       await handle.writeFile(part);
     }
     signal.throwIfAborted();
-    return await inspect(file, handle, { bytes, digest: sha.digest('hex') }, signal);
+    written = await handle.stat({ bigint: true });
+    check(written.size === BigInt(bytes));
   } finally {
     await handle.close();
   }
+  const digest = sha.digest('hex');
+  const stat = await verifyWrittenFile(file, written, digest, signal);
+  return Object.freeze({ bytes, digest, version: version(file, stat) });
 }

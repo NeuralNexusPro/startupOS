@@ -5,3 +5,4 @@
  */
 
 export * from './json-store';
+export * from './verified-file';

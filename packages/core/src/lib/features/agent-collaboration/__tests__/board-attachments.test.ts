@@ -45,6 +45,7 @@ beforeEach(async () => {
   }
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
   await rm(root, { recursive: true, force: true });
@@ -132,6 +133,30 @@ describe('ACB5-T2 F3 看板受控上传', () => {
 });
 
 describe('ACB5-T2 F4 冻结资料与恢复', () => {
+  it('Windows 暂存和冻结都以写句柄关闭后确定的时间戳为准', async () => {
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }));
+    const open = fs.open;
+    let finalized = 0;
+    vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+      const handle = await open(file, flags, mode);
+      if (flags === 'wx' && String(file).endsWith('.pdf')) {
+        const close = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+          await close();
+          const stamp = new Date(Date.now() + 10_000);
+          await fs.utimes(file, stamp, stamp);
+          finalized++;
+        });
+      }
+      return handle;
+    });
+    const receipt = await stage();
+    const { binding: { runId } } = await prepare({ ...request, attachments: [receipt] });
+    const reader = await openBoardWorkerInputs('writing', runId, 'first', root);
+    expect((await reader!.read(receipt.id)).toString()).toBe('%PDF-1');
+    expect(finalized).toBe(2);
+  });
+
   it('绑定发布失败会释放新预留，重试可复用已完整复制的输入', async () => {
     const input = { ...request, attachments: [await stage()] };
     const publish = fs.link;

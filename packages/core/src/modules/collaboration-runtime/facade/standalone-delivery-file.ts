@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import { promises as fs, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 
 import { getAgentCollaborationRunDirectory, isDeliveryArtifactPath } from '../../../lib/features/agent-collaboration';
+import { readVerifiedFileChunks, statCanonicalFile } from '../../../lib/storage';
 import type { StandaloneRunLedger, StandaloneRunOperation, StandaloneWorkItemState } from './standalone-work-item-plan';
 
 type Receipt = NonNullable<StandaloneRunOperation['artifact']>;
@@ -47,45 +48,38 @@ function identity(target: string, stat: BigIntStats): string {
 
 /** Metadata reads check the pinned inode without reading the body. Never follow path aliases. */
 async function checkVersion(target: string, expected: Identity) {
-  const stat = await fs.lstat(target, { bigint: true });
-  check(await fs.realpath(target) === target && stat.size === BigInt(expected.bytes)
-    && identity(target, stat) === expected.version);
+  const stat = await statCanonicalFile(target);
+  check(stat.size === BigInt(expected.bytes) && identity(target, stat) === expected.version);
 }
 
 /** Hash only the opened file, using a bounded buffer. Retain bytes only for an authorized read. */
 async function inspect(target: string, expected?: Identity, retain = false, signal?: AbortSignal, maxBytes = Number.MAX_SAFE_INTEGER) {
-  check(constants.O_NOFOLLOW && (await fs.lstat(target)).isFile() && await fs.realpath(target) === target);
-  const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const stat = await statCanonicalFile(target);
+  const version = identity(target, stat);
+  const bytes = Number(stat.size);
+  check(bytes <= maxBytes && (!expected || expected.version === version && expected.bytes === bytes));
+  check(!retain || expected);
+  const data = retain ? new Uint8Array(bytes) : undefined;
+  const hash = createHash('sha256');
+  let offset = 0;
   try {
-    const stat = await handle.stat({ bigint: true });
-    const version = identity(target, stat);
-    const bytes = Number(stat.size);
-    check(bytes <= maxBytes && (!expected || expected.version === version && expected.bytes === bytes));
-    check(!retain || expected);
-    const data = retain ? new Uint8Array(bytes) : undefined;
-    const buffer = Buffer.alloc(Math.min(bytes, 128 * 1024));
-    const hash = createHash('sha256');
-    for (let offset = 0; offset < bytes;) {
-      signal?.throwIfAborted();
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, bytes - offset), offset);
-      check(bytesRead);
-      const chunk = buffer.subarray(0, bytesRead);
+    for await (const chunk of readVerifiedFileChunks(target, stat, signal)) {
       hash.update(chunk);
       data?.set(chunk, offset);
-      offset += bytesRead;
+      offset += chunk.length;
     }
-    const digest = hash.digest('hex');
-    check(!expected || digest === expected.digest);
-    const file = { bytes, digest, version };
-    const recheck = async () => {
-      try { await checkVersion(target, file); }
-      catch { throw new Error(changed); }
-    };
-    await recheck();
-    return { file, data, recheck };
-  } finally {
-    await handle.close();
+  } catch {
+    // Once the file has been seen, a lost path must not be treated as an absent submission.
+    throw new Error(changed);
   }
+  const digest = hash.digest('hex');
+  check(!expected || digest === expected.digest);
+  const file = { bytes, digest, version };
+  const recheck = async () => {
+    try { await checkVersion(target, file); }
+    catch { throw new Error(changed); }
+  };
+  return { file, data, recheck };
 }
 
 export async function captureDeliveryFile(root: string, ledger: StandaloneRunLedger, item: StandaloneWorkItemState) {
