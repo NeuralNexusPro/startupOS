@@ -1721,6 +1721,7 @@ describe('ACB8-T4 主进程自动安装', () => {
     }, root);
     expect(await desktop.dispatch({ action: 'publish', id })).toMatchObject({ status: 'published', data: { id, version: 1 } });
     expect(await readdir(base)).not.toContain('Tool.md');
+    return base;
   }
 
   async function documents() {
@@ -1734,7 +1735,7 @@ describe('ACB8-T4 主进程自动安装', () => {
   }
 
   // Stub only the model stream. Pi executes the real manifest, isolated file tools and downstream reader.
-  async function noteModel() {
+  async function noteModel({ stopAfterFirstRead = false } = {}) {
     const { agentManager } = await import('@originos/core/lib/features/agent/server');
     const { getModel, streamSimple } = await import('@originos/pi-agent-adapter/ai');
     cleanup.push(async () => { agentManager.destroyAll(); });
@@ -1742,7 +1743,8 @@ describe('ACB8-T4 主进程自动安装', () => {
     vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
     const calls: string[] = [];
     const collections: unknown[] = [];
-    const results: string[] = [];
+    const results: unknown[] = [];
+    const items: { prompt: string; tools: Set<string> }[] = [];
     vi.mocked(streamSimple).mockImplementation((model, context) => {
       const prior = context.messages.filter(message => message.role === 'toolResult');
       const tools = new Set(context.tools?.map(tool => tool.name));
@@ -1758,8 +1760,12 @@ describe('ACB8-T4 主进程自动安装', () => {
           { name: 'write_file', arguments: { filePath, content: input + ' 初稿' } },
           { name: 'edit_file', arguments: { filePath, oldString: '初稿', newString: '终稿' } },
         ];
-      const next = script[prior.length];
-      if (prior.length) results.push(JSON.stringify(prior.at(-1)?.content));
+      const previous = prior.at(-1);
+      const stop = stopAfterFirstRead && previous?.toolName === 'read_file';
+      if (stop) stopAfterFirstRead = false;
+      const next = stop ? undefined : script[prior.length];
+      if (next?.name === 'read_file') items.push({ prompt: JSON.stringify([context.systemPrompt, context.messages]), tools });
+      if (previous?.toolName.endsWith('_file')) results.push(previous.details);
       if (prior[0]?.toolName === collection) collections.push(prior[0].details);
       if (next) calls.push(next.name);
       const message = {
@@ -1775,8 +1781,94 @@ describe('ACB8-T4 主进程自动安装', () => {
         result: async () => message,
       } as unknown as AssistantMessageEventStream;
     });
-    return { calls, results, collections };
+    return { calls, results, collections, items };
   }
+
+  async function runNotes(id: string, message: string, prepare?: (base: string) => Promise<void>) {
+    const options = await localOptions();
+    const grant = await restart(options);
+    const base = await publishNotes(id, false);
+    await prepare?.(base);
+    const request = { ...launch(id), message };
+    expect(await desktop.dispatch(request)).toMatchObject({ status: 'accepted' });
+    await grant.drain();
+    const read = () => reader.inspectStandaloneRun(id, 'run-board-' + request.requestId);
+    return { ledger: await read(), capacity: options.capacity, read };
+  }
+
+  const editCalls = ['read_file', 'write_file', 'edit_file'];
+
+  it('C10/C12 首项只读后正常结束可重试，自动补位，重启后仅重试首项', async () => {
+    const { calls, results } = await noteModel({ stopAfterFirstRead: true });
+    const { ledger, capacity, read } = await runNotes('notes-retry', await documents());
+    expect(ledger.workItems[1]!.execution).toEqual({ mode: 'forEach', maxConcurrency: 1 });
+    expect(results[0]).toMatchObject({ success: true, content: expect.stringContaining('原文A') });
+    expect.soft(rows(ledger).map(row => row.status)).toEqual(['failed', 'submitted']);
+    expect(capacity.available).toBe(8);
+    const beforeRestart = ['submit_flow_manifest_v1', 'read_file', ...editCalls];
+    expect(calls).toEqual(beforeRestart);
+
+    const options = await localOptions();
+    const fresh = await restart(options);
+    await fresh.drain();
+    expect(await read()).toEqual(ledger);
+    expect(calls).toEqual(beforeRestart);
+    expect(options.capacity.available).toBe(8);
+    const retry = { ...reconcile(ledger), action: 'retryItem' } satisfies StandaloneBatchCommand;
+    const { definitionId, runId, workItemId, itemId } = retry;
+    expect(await desktop.dispatch({ action: 'itemHistory', definitionId, runId, workItemId, itemId }))
+      .toMatchObject({ status: 'available', resumeAction: 'retryItem' });
+    expect(await desktop.dispatch(retry)).toMatchObject({ status: 'queued', itemId });
+    await fresh.drain();
+    const done = await read();
+    expect(done.status).toBe('completed');
+    expect(rows(done)[0]!.workerAttempts).toHaveLength(2);
+    expect(rows(done)[1]).toEqual(rows(ledger)[1]);
+    expect(calls).toEqual([...beforeRestart, ...editCalls]);
+    expect(options.capacity.available).toBe(8);
+  }, 30000);
+
+  it('C11 两个子项均收到含斜杠的单次要求，不接收本次输入目录', async () => {
+    const { items } = await noteModel();
+    const directory = await documents();
+    const lines = ['保留原有编号', '请按 A/B 分组，速度统一为 km/h'];
+    const { ledger } = await runNotes('notes-instructions', [directory, ...lines].join('\n'));
+    expect(ledger.status).toBe('completed');
+    expect(items).toHaveLength(2);
+    for (const { prompt } of items) {
+      expect(prompt).not.toContain(directory);
+      for (const line of lines) expect.soft(prompt).toContain(line);
+    }
+  }, 30000);
+
+  it('C10/C11 未调用已允许的私有工具时，逐项提交真实编辑的终稿并释放容量', async () => {
+    const { calls, results, items } = await noteModel();
+    const { ledger, capacity } = await runNotes('notes-private', await documents(), async base => {
+      const config = path.join(base, 'Tool.md');
+      const entry = path.join(base, 'units.cjs');
+      cleanup.push(() => rm(config, { force: true }), () => rm(entry, { force: true }));
+      await writeFile(config, '---\nruntimeModule: units.cjs\nallowedTools: [lookup_units]\n---\n');
+      await writeFile(entry, `
+        exports.createTools = async () => [{
+          name: 'lookup_units', label: '单位', description: '查询速度单位', category: 'system', enabled: true,
+          parameters: { type: 'object', properties: {} },
+          async execute() { return { content: [{ type: 'text', text: 'km/h' }], details: {} }; }
+        }];`);
+    });
+    expect(items[0]?.tools.has('lookup_units')).toBe(true);
+    expect(calls).not.toContain('lookup_units');
+    expect(calls.slice(1, 4)).toEqual(editCalls);
+    expect(results.slice(0, 3)).toMatchObject([{ success: true }, { success: true }, { success: true }]);
+    expect.soft(rows(ledger).map(row => row.status)).toEqual(['submitted', 'submitted']);
+    expect(capacity.available).toBe(8);
+    expect(ledger.status).toBe('completed');
+    for (const [index, row] of rows(ledger).entries()) {
+      const digest = createHash('sha256').update((index ? 'B' : 'A') + ' 终稿').digest('hex');
+      expect(row.workerAttempts![0]!.submission?.receipt).toMatchObject({
+        source: { sessionResult: { toolName: 'edit_file' } }, outputs: [{ displayName: 'notes.md', digest }],
+      });
+    }
+  }, 30000);
 
   it('C10/C11 同一服务发布两个流程，复用无私有工具助手，逐项真实编辑并交付给看板和普通下游', async () => {
     const confirmDirectory = vi.fn(async () => true);

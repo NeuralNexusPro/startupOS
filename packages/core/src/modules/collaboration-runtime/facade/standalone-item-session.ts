@@ -4,7 +4,7 @@ import type { AgentEvent } from '@originos/pi-agent-adapter';
 
 import type { ItemAgentSession } from '../../../lib/features/services/launcher';
 import { getDataRoot } from '../../../lib/paths';
-import { managedItemPath, managedItemResult } from './standalone-item-managed';
+import { isManagedItemTool, managedItemPath, managedItemResult, missingManagedDelivery } from './standalone-item-managed';
 import { type ItemQuestions, nativeQuestion, type StandaloneItemQuestion } from './standalone-item-questions';
 import { standaloneItemScope, type StandaloneItemAttempt, type StandaloneItemReceipt } from './standalone-item-receipt';
 import { toolId } from './standalone-item-schema';
@@ -13,7 +13,7 @@ import {
   type StandaloneItemSessionHost, type StandaloneItemSessionReader,
 } from './standalone-item-session-result';
 import { prepareSessionInputs } from './standalone-item-tool';
-import type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { StandaloneItemIssue, StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项会话归属、执行权或调用记录不一致');
@@ -72,7 +72,9 @@ export async function releaseItemSessions(root: string, ledger: StandaloneRunLed
 
 function captureCalls(session: ItemAgentSession, artifactPath?: string) {
   const tools = new Set(session.agent.getTools().map(tool => tool.name));
-  const output = managedItemPath(tools, artifactPath);
+  const output = managedItemPath(artifactPath);
+  // Don't prescribe a placeholder file to an Agent that may use a native exporter.
+  const promptOutput = [...tools].every(isManagedItemTool) ? output : undefined;
   const started = new Map<string, string>();
   const completed = new Map<string, StandaloneItemSessionCall>();
   let pending: StandaloneItemQuestion | undefined;
@@ -113,7 +115,7 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
         if (control && typeof control === 'object' && 'requires_new_request' in control
           && control.requires_new_request === true) requestedInput = true;
       }
-      if (output && details && typeof details === 'object') Object.freeze(details);
+      if (isManagedItemTool(toolName) && details && typeof details === 'object') Object.freeze(details);
       const isError = event.isError !== false;
       completed.set(callId, Object.freeze({ toolName, callId, details, isError }));
       if (!isError && toolName === 'ask_user_question') {
@@ -124,12 +126,19 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
   };
   return {
     unsubscribe: session.agent.subscribe(observe),
-    output,
-    get stopped() { return stopped; },
+    promptOutput,
+    get managedOutput() {
+      if (!stopped) return;
+      // All turns count, including failed calls before a question. Without a call we can
+      // only attest a session whose entire installed toolset is controlled locally.
+      if (!started.size) return promptOutput;
+      return [...started.values()].every(isManagedItemTool) ? output : undefined;
+    },
+    get drained() { return !invalid && !accepting && started.size === completed.size; },
     get accepting() { return accepting; },
     startTurn() {
       check(!invalid && !accepting);
-      requestedInput = interrupted = truncated = false;
+      stopped = requestedInput = interrupted = truncated = false;
       accepting = true;
     },
     interruption(): StandaloneItemQuestion | undefined {
@@ -144,7 +153,7 @@ function captureCalls(session: ItemAgentSession, artifactPath?: string) {
       };
     },
     finishTurn() {
-      check(!invalid && !accepting && started.size === completed.size && !session.agent.isBusy());
+      check(this.drained && !session.agent.isBusy());
       const question = pending;
       pending = undefined;
       return question;
@@ -169,7 +178,7 @@ export async function runItemSession(request: {
   item: Pick<StandaloneWorkItemState, 'agentType'>;
   confirmSession(sessionId: string): Promise<void>;
   assertCurrent(): Promise<void>;
-}, host: StandaloneItemSessionHost, task: ItemSessionTask) {
+}, host: StandaloneItemSessionHost, task: ItemSessionTask, inspectIssue: () => Promise<StandaloneItemIssue | undefined>) {
   const { attempt, item, root } = request;
   const { signal, questions } = task;
   const { sessionId, assignedAgentId: agentId, userId } = attempt;
@@ -199,7 +208,7 @@ export async function runItemSession(request: {
   });
   const checkIdleSession = async () => {
     await assertCurrent();
-    check(agentManager.getAgent(sessionId) === session.agent && !session.agent.isBusy());
+    check(events?.drained && agentManager.getAgent(sessionId) === session.agent && !session.agent.isBusy());
   };
   const runtime: Runtime = { root, session, active: true };
   retained.set(sessionId, runtime);
@@ -220,8 +229,8 @@ export async function runItemSession(request: {
       task.shutdown.throwIfAborted();
       events.startTurn();
       dispatched = true;
-      const prompt = events.output
-        ? `${task.text}\n请将本项的最终交付文件保存到当前工作区的 ${events.output}。草稿和中间文件请另存。`
+      const prompt = events.promptOutput
+        ? `${task.text}\n请将本项的最终交付文件保存到当前工作区的 ${events.promptOutput}。草稿和中间文件请另存。`
         : task.text;
       await session.dispatch(prompt, inputs.attachments);
       for (;;) {
@@ -233,16 +242,28 @@ export async function runItemSession(request: {
             attempt, input: inputs.input, calls: events.calls(), signal,
             agentBaseDir: session.agentBaseDir, dataRoot: session.dataRoot,
           };
-          if (events.output && events.stopped) {
-            runtime.managed = { request: result, output: events.output, assertCurrent: checkIdleSession };
+          const output = events.managedOutput;
+          if (output) {
+            runtime.managed = { request: result, output, assertCurrent: checkIdleSession };
           }
           const receipt = await captureSessionFiles(root, host, result, checkIdleSession);
           if (receipt) await runtime.managed?.recheck?.(receipt);
           runtime.managed = undefined;
           signal.throwIfAborted();
           // An already verified delivery wins even if the final explanation was cut off.
+          if (receipt) return receipt;
           next = events.interruption();
-          if (receipt || !next) return receipt;
+          if (!next) {
+            const issue = await inspectIssue();
+            if (issue) return issue;
+            if (!output) return null;
+            await checkIdleSession();
+            if (!await missingManagedDelivery(result, output)) return null;
+            // dispatch has drained the bound tools. Recheck ownership, grants and cancellation
+            // after the reader and host inspection, before attesting a local exit.
+            await checkIdleSession();
+            return { status: 'failed', stopped: true, reason: '会话已结束，未生成有效的交付文件' } as const;
+          }
           await checkIdleSession();
           task.shutdown.throwIfAborted();
           await task.notifyInterruption(next);

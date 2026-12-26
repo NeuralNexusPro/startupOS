@@ -26,8 +26,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setup(count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' | 'length' | 'toolStop' = 'normal') {
-  const f = await fixture(count, count, false, 'parent');
+async function setup(
+  count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' | 'length' | 'toolStop' = 'normal',
+  boardMessage?: (inputRoot: string) => string,
+) {
+  const f = await fixture(count, count, false, 'parent', undefined, boardMessage);
   const { root } = f;
   // Remove the dispatcher fixture's session spies. Use the real Agent manager, launcher and Pi tool loop.
   vi.restoreAllMocks();
@@ -133,6 +136,27 @@ async function setup(count = 1, question = false, variant: 'normal' | 'preview' 
 }
 
 describe('ACB.8 原生会话逐项交付', () => {
+  it('C7 两个原生会话收到完整的共同要求，目录和引用只留在原看板请求', async () => {
+    const instructions = ['保留原有编号', '请按 A/B 分组，速度统一为 km/h', '比例 1/2，日期 2026/12/26'];
+    const message = (dir: string) => [
+      `输入目录：“${dir}”`, ...instructions, '授权 grant-1', '批次 drawings', '输入 drawing-0 和 drawing-1',
+      '请参照/Users/private/notes.txt处理', '会话 acb-' + 'f'.repeat(32), '旧批次 bm-' + 'a'.repeat(24),
+    ].join('\r\n');
+    const f = await setup(2, false, 'normal', message);
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    const { binding, ledger } = await f.store.inspectStandaloneRunWithBinding(f.target.definitionId, f.target.runId);
+    expect(binding.boardRequest?.message).toBe(message(f.inputRoot));
+    expect(rows(ledger).map(row => row.status)).toEqual(['submitted', 'submitted']);
+    expect(f.prompts).toHaveLength(2);
+    for (const text of f.prompts) {
+      expect(text).toContain(instructions.join('\\n'));
+      expect(text).not.toContain(f.inputRoot);
+      expect(text).not.toMatch(/输入目录|grant-1|drawings|drawing-[01]|private\/notes|acb-[a-f0-9]{32}|bm-[a-f0-9]{24}/);
+    }
+  });
+
   it('历史预览只读取当前尝试的原提交版本，其他尝试或构建不能复用引用', async () => {
     const f = await setup();
     const host = f.create();

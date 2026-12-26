@@ -80,6 +80,7 @@ async function* bytes(value: Buffer) {
 async function fixture(
   count = 20, maxConcurrency = 4, parallelReview = false, review?: 'parent' | 'sibling' | 'html',
   rowDelivery?: { display?: ArtifactDisplay; files: Record<string, string>; path?: string; documents?: boolean },
+  boardMessage = (inputRoot: string) => `处理目录 ${inputRoot}`,
 ) {
   const rowFiles = rowDelivery?.files;
   const definitionId = maxConcurrency === 4 && !parallelReview && !review && !rowDelivery?.display ? 'flow' : `flow-${randomUUID()}`;
@@ -108,7 +109,7 @@ async function fixture(
     }, ...deps }, shutdown);
   const store = restart();
   const { ledger } = await launchStandaloneBoardRun(store, {
-    definitionId, requestId: randomUUID(), version: 1, message: `处理目录 ${inputRoot}`,
+    definitionId, requestId: randomUUID(), version: 1, message: boardMessage(inputRoot),
   }, root, agents, capabilities);
   const { runId } = ledger;
   const item = ledger.workItems[0]!;

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SolutionExecutionContractStore } from '../../../../lib/features/solution';
 import { readManagedItemSessionResult, StandaloneBoardHost, StandaloneItemCapacity,
-  type StandaloneItemSessionReader } from '../index';
+  type StandaloneBoardHostOptions, type StandaloneItemSessionReader } from '../index';
 import { standaloneWorkerSessionId } from '../standalone-agent-worker';
 import { toolName } from './standalone-batch-fixture';
 import { bytes, collect, fixture, sha, userId } from './standalone-item-fixture';
@@ -27,10 +27,13 @@ const write = (filePath = output, content = '初稿') => ({ name: 'write_file', 
 const edit = (oldString = '初稿') => ({
   name: 'edit_file', arguments: { filePath: output, oldString, newString: '终稿 ✓' },
 });
-type Call = { name: string; arguments: Record<string, string> };
+type Call = { name: string; arguments: Record<string, unknown> };
 
-async function setup(script: (input: string) => Call[], count = 1, artifactPath = output, handoff = false) {
-  const f = await fixture(count, count, false, handoff ? undefined : 'parent', {
+async function setup(script: (input: string) => Call[], count = 1, options: {
+  artifactPath?: string; handoff?: boolean; maxConcurrency?: number; inspectIssue?: StandaloneBoardHostOptions['inspectIssue'];
+} = {}) {
+  const { artifactPath = output, handoff, maxConcurrency = count, inspectIssue } = options;
+  const f = await fixture(count, maxConcurrency, false, handoff ? undefined : 'parent', {
     display: 'markdown', documents: true, path: artifactPath, files: {},
   });
   const { root, materialized } = f;
@@ -41,8 +44,10 @@ async function setup(script: (input: string) => Call[], count = 1, artifactPath 
   vi.stubEnv('ANTHROPIC_API_KEY', 'fixture');
   vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
   const prompts: string[] = [];
+  const tools = new Set<string>();
   const results: string[] = [];
   vi.mocked(streamSimple).mockImplementation((model, context) => {
+    for (const tool of context.tools ?? []) tools.add(tool.name);
     const calls = context.messages.filter(m => m.role === 'toolResult');
     if (!calls.length) prompts.push(JSON.stringify(context.messages));
     else results.push(JSON.stringify(calls.at(-1)?.content));
@@ -63,14 +68,14 @@ async function setup(script: (input: string) => Call[], count = 1, artifactPath 
   });
   const target = { definitionId: materialized.scope.definitionId, runId: materialized.runId };
   const contracts = new SolutionExecutionContractStore(root);
-  const capacity = new StandaloneItemCapacity(count);
+  const capacity = new StandaloneItemCapacity(maxConcurrency);
   const reader = vi.fn(readManagedItemSessionResult);
   const record = vi.fn(async () => {});
   const onError = vi.fn();
   const host = new StandaloneBoardHost({
     load: input => contracts.load(input), verifyIntegrity: async value => contracts.verifyIntegrity(value),
   }, {
-    root, capabilities: { supportsForEach: true }, capacity, recordItemCompletion: record, onError,
+    root, capabilities: { supportsForEach: true }, capacity, recordItemCompletion: record, onError, inspectIssue,
     ports: { resolveIdentity: f.ports.resolveIdentity!, worker: {
       async execute(request) {
         const sessionId = standaloneWorkerSessionId(request);
@@ -106,7 +111,7 @@ async function setup(script: (input: string) => Call[], count = 1, artifactPath 
   };
   return {
     inputs: f.inputs, inputFile: path.join(f.inputRoot, f.names[0]!), definition,
-    downstream, host, run, current, target, capacity, reader, record, prompts, results,
+    downstream, host, run, current, target, capacity, reader, record, prompts, results, tools, authorize: f.authorize,
   };
 }
 
@@ -120,9 +125,26 @@ async function expectUnconfirmed(f: Awaited<ReturnType<typeof setup>>) {
   expect(f.capacity.available).toBe(rows.length);
 }
 
+async function withPrivateTool(dir: string, name: 'lookup_units' | 'export_note', run: () => Promise<void>) {
+  await mkdir(path.join(dir, 'runtime'));
+  try {
+    await writeFile(path.join(dir, 'Tool.md'), `---\nruntimeModule: runtime/${name}.cjs\nallowedTools: [${name}]\n---\n`);
+    await writeFile(path.join(dir, 'runtime', name + '.cjs'), `
+      exports.createTools = async () => [{
+        name:'${name}', label:'Test', description:'Test', category:'system', enabled:true,
+        parameters:{type:'object',properties:{}},
+        async execute() { return {content:[], details:{success:${name === 'lookup_units'}}}; }
+      }];`);
+    await run();
+  } finally {
+    await rm(path.join(dir, 'Tool.md'));
+    await rm(path.join(dir, 'runtime'), { recursive: true });
+  }
+}
+
 describe('ACB.8 C11 普通助手逐项文件交付', () => {
   it('无 Tool.md，按冻结的相对路径在隔离目录创建交付并回读', async () => {
-    const f = await setup(() => [write('output/notes/result.md', '中文交付')], 1, 'notes/result.md');
+    const f = await setup(() => [write('output/notes/result.md', '中文交付')], 1, { artifactPath: 'notes/result.md' });
     const [row] = await f.run();
     expect(f.prompts[0]).toContain('output/notes/result.md');
     expect(f.prompts[0]).not.toMatch(/write_file|edit_file|managed-files-v1/);
@@ -159,7 +181,7 @@ describe('ACB.8 C11 普通助手逐项文件交付', () => {
   });
 
   it('同一路径覆盖后，普通下游从已验收集合读到最后写入的字节', async () => {
-    const f = await setup(() => [write(), write(output, '最终文件')], 1, output, true);
+    const f = await setup(() => [write(), write(output, '最终文件')], 1, { handoff: true });
     const [row] = await f.run();
     expect(row!.workerAttempts![0]!.submission!.receipt.source.toolCallId).toBe('call-1');
     expect(f.downstream).toEqual([Buffer.from('最终文件')]);
@@ -173,15 +195,84 @@ describe('ACB.8 C11 普通助手逐项文件交付', () => {
     ['空文件', [write(output, '')]],
     ['最后编辑失败', [write(), edit('不存在')]],
     ['删除', [write(), { name: 'delete_file', arguments: { filePath: output } }]],
-  ] as const)('%s 不提交旧文件、不提前释放名额', async (_case, calls) => {
+  ] as const)('%s 仅内置工具正常退出后可重试，不提交旧文件', async (_case, calls) => {
     const f = await setup(() => [...calls]);
+    const [row] = await f.run();
+    expect(row!.status).toBe('failed');
+    expect(row!.workerAttempts![0]!.issue).toMatchObject({ status: 'failed', stopped: true });
+    expect(f.record).not.toHaveBeenCalled();
+    expect(f.capacity.available).toBe(1);
+  });
+
+  it('仅阅读后正常结束，释放唯一名额让后项补位，重试只重开原失败项', async () => {
+    let retry = false;
+    const f = await setup(input => input === '甲' && !retry ? [read] : [read, write(output, input)],
+      2, { maxConcurrency: 1 });
+    const [first, second] = await f.run();
+    expect([first!.status, second!.status]).toEqual(['failed', 'submitted']);
+    const prior = first!.workerAttempts![0]!;
+    expect(prior.issue).toMatchObject({ status: 'failed', stopped: true });
+    expect(f.reader.mock.calls[0]![0].calls.map(call => call.toolName)).toEqual(['read_file']);
+    expect(f.capacity.available).toBe(1);
+    expect(f.record).toHaveBeenCalledOnce();
+    retry = true;
+    await f.host.resumeItem({ ...f.target, userId }, {
+      ...f.target, workItemId: first!.workItemId, itemId: first!.itemId, action: 'retryItem',
+      expectedItemRevision: first!.revision, attemptId: prior.attemptId, operationId: 'retry-first',
+    });
+    await f.host.drain();
+    const after = (await f.current()).workItems[1]!.batch!.items;
+    expect(after.map(row => row.status)).toEqual(['submitted', 'submitted']);
+    expect(after[0]!.workerAttempts).toHaveLength(2);
+    expect(after[0]!.workerAttempts![1]!.expectedSessionId).not.toBe(prior.expectedSessionId);
+    expect(after[1]!.workerAttempts).toEqual(second!.workerAttempts);
+    expect(f.record).toHaveBeenCalledTimes(2);
+  });
+
+  it('仅阅读后受信宿主的缺料报告优先于本地失败', async () => {
+    const issue = { status: 'needs_input', stopped: true, reason: '需补充资料' } as const;
+    const f = await setup(() => [read], 1, { inspectIssue: async attempt => ({ attempt, issue }) });
+    const [row] = await f.run();
+    expect(row!.workerAttempts![0]!.issue).toMatchObject(issue);
+    expect(f.capacity.available).toBe(1);
+  });
+
+  it('退出报告引用其他尝试时不能用本地失败覆盖', async () => {
+    const f = await setup(() => [read], 1, { inspectIssue: async attempt => ({
+      attempt: { ...attempt, attemptId: 'foreign' }, issue: { status: 'failed', stopped: true, reason: '执行失败' },
+    }) });
     await expectUnconfirmed(f);
+  });
+
+  it.each(['reject', 'discard', 'throw', 'revoke'] as const)('读取器 %s 不能推定交付安全失败', async fault => {
+    const f = await setup(() => fault === 'throw' || fault === 'revoke' ? [read] : [write()]);
+    f.reader.mockImplementation(async request => {
+      if (fault === 'reject') return null;
+      if (fault === 'throw') throw new Error('读取异常');
+      const group = await readManagedItemSessionResult(request);
+      if (fault === 'revoke') f.authorize.mockRejectedValueOnce(new Error('授权失效'));
+      return fault === 'discard' ? null : group;
+    });
+    await expectUnconfirmed(f);
+    expect(f.reader).toHaveBeenCalledOnce();
   });
 
   it('中间文件回执和同名残留文件不能拼成交付', async () => {
     const f = await setup(() => [write('output/draft.md')]);
     f.reader.mockImplementation(async request => {
       await writeFile(path.join(request.agentBaseDir, output), '初稿');
+      return readManagedItemSessionResult(request);
+    });
+    await expectUnconfirmed(f);
+    expect(f.reader).toHaveBeenCalledOnce();
+  });
+
+  it.each(['empty', 'failed-edit'] as const)('%s 遗留版本被替换时不认定为已核验的失败', async fault => {
+    const f = await setup(() => fault === 'empty' ? [write(output, '')] : [write(), edit('不存在')]);
+    f.reader.mockImplementation(async request => {
+      const file = path.join(request.agentBaseDir, output);
+      await writeFile(file + '.new', await readFile(file));
+      await rename(file + '.new', file);
       return readManagedItemSessionResult(request);
     });
     await expectUnconfirmed(f);
@@ -278,34 +369,66 @@ describe('ACB.8 C11 普通助手逐项文件交付', () => {
     expect(await Promise.all(f.reader.mock.results.map(result => result.value))).toEqual([null, null]);
   });
 
-  it('原生工具失败时不提示另写占位文件，不接纳普通文件替代', async () => {
-    const f = await setup(() => [write(), { name: 'export_note', arguments: {} }]);
-    const dir = f.definition;
-    await mkdir(path.join(dir, 'runtime'));
-    await writeFile(path.join(dir, 'Tool.md'), '---\nruntimeModule: runtime/native.cjs\nallowedTools: [export_note]\n---\n');
-    await writeFile(path.join(dir, 'runtime/native.cjs'), `
-      exports.createTools = async () => [{
-        name:'export_note', label:'Export', description:'Export', category:'system', enabled:true,
-        parameters:{type:'object',properties:{}},
-        async execute() { return {content:[], details:{success:false}}; }
-      }];`);
-    try {
-      await expectUnconfirmed(f);
-      expect(f.prompts[0]).not.toContain('output/');
-      expect(f.reader.mock.calls[0]![0].calls.map(call => call.toolName)).toEqual(['write_file', 'export_note']);
-    } finally {
-      await rm(path.join(dir, 'Tool.md'));
-      await rm(path.join(dir, 'runtime'), { recursive: true });
-    }
+  it('未调用的私有工具不阻断普通交付，仍只提交真实的最后一次编辑', async () => {
+    const f = await setup(() => [read, write(), edit()]);
+    await withPrivateTool(f.definition, 'lookup_units', async () => {
+      const [row] = await f.run();
+      expect(f.tools.has('lookup_units')).toBe(true);
+      expect(f.reader.mock.calls[0]![0].calls.map(call => call.toolName)).toEqual(['read_file', 'write_file', 'edit_file']);
+      expect(row!.status).toBe('submitted');
+      const receipt = row!.workerAttempts![0]!.submission!.receipt;
+      expect(receipt.source).toMatchObject({ toolCallId: 'call-2', sessionResult: { toolName: 'edit_file' } });
+      expect(receipt.outputs).toEqual([expect.objectContaining({ displayName: 'notes.md', digest: sha('终稿 ✓') })]);
+      expect(f.capacity.available).toBe(1);
+    });
   });
 
-  it('已读到真实回执后取消，迟到结果不提交', async () => {
-    const f = await setup(() => [write()]);
+  it.each(['export_note', 'lookup_units'] as const)('私有工具 %s 已调用时不提示占位文件，不接纳普通文件替代', async name => {
+    const native = { name, arguments: {} };
+    const f = await setup(() => name === 'export_note' ? [write(), native] : [native, write()]);
+    await withPrivateTool(f.definition, name, async () => {
+      await expectUnconfirmed(f);
+      expect(f.prompts[0]).not.toContain('output/');
+      expect(f.reader.mock.calls[0]![0].calls.map(call => call.toolName))
+        .toEqual(name === 'export_note' ? ['write_file', name] : [name, 'write_file']);
+    });
+  });
+
+  it.each(['read', 'lookup_units'] as const)('提问前调用 %s，等待应答不释放，应答后按整段会话判定', async first => {
+    const ask = { name: 'ask_user_question', arguments: {
+      question: '继续处理吗？', options: [{ label: '继续', description: '继续处理' }], multiSelect: false,
+    } };
+    const f = await setup(() => first === 'read' ? [read, ask] : [{ name: first, arguments: {} }, ask, write()]);
+    await withPrivateTool(f.definition, 'lookup_units', async () => {
+      const access = { ...f.target, userId };
+      await f.host.advance(f.target);
+      await vi.waitFor(() => expect(f.tools.has('lookup_units')).toBe(true));
+      const [row] = (await f.current()).workItems[1]!.batch!.items;
+      const target = { ...f.target, workItemId: row!.workItemId, itemId: row!.itemId,
+        attemptId: row!.workerAttempts![0]!.attemptId };
+      await vi.waitFor(async () => expect(await f.host.readItemQuestion(access, target))
+        .toMatchObject({ status: 'available', questionId: 'call-1' }));
+      expect(f.capacity.available).toBe(0);
+      expect(f.reader).not.toHaveBeenCalled();
+      expect(await f.host.answerItemQuestion(access, { ...target, questionId: 'call-1', answer: '继续' }))
+        .toMatchObject({ status: 'accepted' });
+      await f.host.drain();
+      const [after] = (await f.current()).workItems[1]!.batch!.items;
+      expect(after!.workerAttempts).toHaveLength(1);
+      expect(after!.status).toBe(first === 'read' ? 'failed' : 'unknown');
+      expect(f.capacity.available).toBe(first === 'read' ? 1 : 0);
+      expect(f.record).not.toHaveBeenCalled();
+      if (first !== 'read') await f.host.recover({ ...f.target, operationId: 'exit' });
+    });
+  });
+
+  it.each(['written', 'read-only'] as const)('%s 取消时不提交迟到结果，不能按正常退出释放', async action => {
+    const f = await setup(() => action === 'written' ? [write()] : [read]);
     let canceled = false;
     f.reader.mockImplementation(async request => {
       const result = await readManagedItemSessionResult(request);
       await f.host.cancel({ ...f.target, expectedRunRevision: (await f.current()).revision, operationId: 'cancel' });
-      canceled = !!result && request.signal.aborted;
+      canceled = !!result === (action === 'written') && request.signal.aborted;
       return result;
     });
     await expectUnconfirmed(f);

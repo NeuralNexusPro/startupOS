@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 
@@ -14,8 +15,12 @@ const builtins = new Set([
   'read_file', 'write_file', 'edit_file', 'delete_file', 'list_files', 'ask_user_question', 'Skill', 'list_skills',
 ]);
 
-export function managedItemPath(tools: ReadonlySet<string>, artifactPath = 'result.md') {
-  if (![...tools].every(name => builtins.has(name)) || !isDeliveryArtifactPath(artifactPath)) return;
+export function isManagedItemTool(name: string) {
+  return builtins.has(name);
+}
+
+export function managedItemPath(artifactPath = 'result.md') {
+  if (!isDeliveryArtifactPath(artifactPath)) return;
   return artifactPath.startsWith('output/') ? artifactPath : `output/${artifactPath}`;
 }
 
@@ -45,7 +50,40 @@ function finalWrite(calls: readonly StandaloneItemSessionCall[], output: string)
       || !latest && toolName !== 'write_file') return;
     latest = { call, data: result.data };
   }
-  return !failed && latest?.data.bytesWritten ? latest : undefined;
+  return { latest, deliverable: !failed && !!latest?.data.bytesWritten };
+}
+
+async function inspectWrite(agentBaseDir: string, output: string, data: z.infer<typeof write>, signal: AbortSignal) {
+  const file = await itemInputPath(agentBaseDir, output);
+  const pin = await inspectItemFile(file, {
+    bytes: data.bytesWritten, digest: data.digest, managedVersion: data.version,
+  }, signal);
+  return { file, pin };
+}
+
+/** A reader declining a possible delivery is not proof of failure. Check the captured writes
+ * independently and reject any unexplained file, lost version or broken chain. */
+export async function missingManagedDelivery(request: Parameters<StandaloneItemSessionReader>[0], output: string) {
+  const { calls, agentBaseDir, signal } = request;
+  for (const { toolName, details, isError } of calls) {
+    // Pi can sanitize an exception thrown before the built-in ran, including a lost grant.
+    if (isError || !details || typeof details !== 'object') return false;
+    if (toolName !== 'ask_user_question' && (!('success' in details) || typeof details.success !== 'boolean')) return false;
+  }
+  const final = finalWrite(calls, output);
+  if (!final || final.deliverable) return false;
+  if (final.latest) {
+    // An empty write or a failed final edit leaves a known, non-deliverable version behind.
+    await inspectWrite(agentBaseDir, output, final.latest.data, signal);
+    return true;
+  }
+  try {
+    await lstat(await itemInputPath(agentBaseDir, output));
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return await realpath(agentBaseDir) === agentBaseDir;
+  }
 }
 
 export async function managedItemResult(
@@ -53,13 +91,10 @@ export async function managedItemResult(
 ) {
   const { attempt, input, calls, agentBaseDir, signal } = request;
   const final = finalWrite(calls, output);
-  if (!final || attempt.executionMode !== 'agent-session-v1' || input.digest !== attempt.digest) return null;
-  const { call: { toolName, callId }, data } = final;
+  if (!final?.deliverable || !final.latest || attempt.executionMode !== 'agent-session-v1' || input.digest !== attempt.digest) return null;
+  const { call: { toolName, callId }, data } = final.latest;
   await assertCurrent();
-  const file = await itemInputPath(agentBaseDir, output);
-  const pin = await inspectItemFile(file, {
-    bytes: data.bytesWritten, digest: data.digest, managedVersion: data.version,
-  }, signal);
+  const { file, pin } = await inspectWrite(agentBaseDir, output, data, signal);
   const displayName = path.posix.basename(output);
   const buildId = createHash('sha256').update(JSON.stringify([attempt, input, output, toolName, callId, pin])).digest('hex');
   const source = { toolName, callId, inputDigest: input.digest, buildId };

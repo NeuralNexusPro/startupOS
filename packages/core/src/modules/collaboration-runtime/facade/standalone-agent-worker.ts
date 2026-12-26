@@ -388,11 +388,12 @@ export async function executeStandaloneItemWorker(
   }
   if (isSessionHost(host)) {
     if (!request.sessionTask) throw new Error('缺少逐项会话宿主');
-    const receipt = await runItemSession(request, host, request.sessionTask);
-    if (!receipt) {
+    const receipt = await runItemSession(request, host, request.sessionTask, async () => {
       const report = await request.inspectIssue?.(attempt);
-      return report && isDeepStrictEqual(report.attempt, attempt) ? checkedIssue(report.issue) : unknownExit;
-    }
+      if (!report) return undefined;
+      return isDeepStrictEqual(report.attempt, attempt) ? checkedIssue(report.issue) : unknownExit;
+    });
+    if (!receipt) return unknownExit;
     if ('status' in receipt) return receipt;
     capturedItems.add(receipt);
     return Object.freeze({ sessionId, receipt, evidenceText: standaloneItemEvidence(receipt) });

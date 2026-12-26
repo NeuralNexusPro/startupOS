@@ -15,6 +15,7 @@ import {
   standaloneItemAttempt, standaloneItemSessionId, type StandaloneItemAttempt, type StandaloneItemClaim,
 } from './standalone-item-receipt';
 import type { ItemQuestions } from './standalone-item-questions';
+import { itemBoardInstructions } from './standalone-item-instructions';
 import { assertSessionReader, isSessionHost, type StandaloneItemExecutionHost } from './standalone-item-session-result';
 import {
   completionProof, superviseLease, watchDispatch, type StandaloneItemSupervision,
@@ -348,16 +349,17 @@ async function captureBatchItem(
   const { binding, ledger } = await store.inspectStandaloneRunForExecution(definitionId, runId);
   shutdown?.throwIfAborted();
   const parent = ledger.workItems.find(item => item.id === workItemId);
-  const row = parent?.batch?.items.find(item => item.itemId === itemId);
+  const batch = parent?.batch;
+  const row = batch?.items.find(item => item.itemId === itemId);
   const step = binding.plan.levels.flat().find(candidate => candidate.deliveryId === parent?.deliveryId);
-  if (!parent || !row || ledger.stopRequestedAt || ledger.status !== 'running' || parent.status !== 'running'
+  if (!parent || !batch || !row || ledger.stopRequestedAt || ledger.status !== 'running' || parent.status !== 'running'
     || row.revision !== claim.itemRevision || step?.execution?.mode !== 'forEach'
     || step.agentId !== parent.assignedAgentId || step.agentType !== parent.agentType
     || !parent.dependsOn.every(id => ledger.workItems.some(item => item.id === id && item.status === 'completed'))) {
     throw new Error('逐项执行与冻结计划或子项版本不一致');
   }
   const host = ports.host;
-  if (!host || host.userId !== parent.batch?.source.userId || typeof host.authorize !== 'function'
+  if (!host || host.userId !== batch.source.userId || typeof host.authorize !== 'function'
     || (isSessionHost(host) ? !questions : typeof host.isIsolatedTool !== 'function')
     || typeof ports.confirmSession !== 'function'
     || typeof ports.currentClaim !== 'function') {
@@ -432,13 +434,9 @@ async function captureBatchItem(
           }
         },
         artifactPath: step.artifactPath,
-        // Board messages may also carry a whole-directory grant or a short batch reference.
         text: [
           step.title, step.artifactName, ...step.criteria.map(criterion => criterion.description), binding.plan.goal,
-          ...(binding.boardRequest?.message.split(/\r?\n/) ?? []).filter(line =>
-            !/[/\\]|file:|acb-[a-f0-9]{32}/i.test(line) && !line.includes(attempt.input.ref)
-              && !line.includes(attempt.batchId) && !parent.batch?.items.some(other =>
-                line.includes(other.inputRef) || other !== row && line.includes(other.displayName))),
+          ...itemBoardInstructions(binding.boardRequest?.message, batch, itemId),
           attempt.supplement?.note,
         ].filter(Boolean).join('\n'),
       } : undefined,

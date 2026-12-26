@@ -70,6 +70,7 @@ beforeAll(async () => {
           version: '1.0', target: 'originos-conversation-sidebar', actionId: 'preview', action: 'open',
           source: {toolCallId, toolName: 'read_note'},
           view: {kind: 'artifact', viewId: 'viewer', title: 'Notes',
+            url: '/api/sandbox/apps/agents/${encodeURIComponent(agentId)}/viewer?project=notes&build=edition&artifact=note',
             artifact: {artifactId: 'note', projectId: 'notes', buildId:'edition', mediaType:'text/plain'}}
         }} : {};
         return { content:[{type:'text',text}], details:{ text, guide, uploads, module:__dirname, dir, ...preview } };
