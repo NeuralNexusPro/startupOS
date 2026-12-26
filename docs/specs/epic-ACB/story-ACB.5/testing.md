@@ -153,3 +153,20 @@ NODE_PATH="$board_tools/node_modules" node scripts/test-task-board-e2e.cjs
 定向 Core 10 文件 56/56，Web 15 文件 118/118。lint 0 错误、3567 警告；边界扫描 1064 个生产文件 0 诊断，架构自测、Core exports 及 `launch-collaboration-from-task-board` OpenSpec 严格校验均通过。Web 类型检查仍有两条原有诊断：`structure-memory-markdown.ts:47` 和 `chat-input-bar.test.tsx:179`。
 
 边界：本轮没有调用外部模型、验证项目 Supervisor 真实规划和派发、外部通知投递或读屏软件播报。项目事件回放验证的是已有任务归属；历史输入与创建事件之间缺乏明确因果标识时，交错派发的归属仍受事件顺序限制。未复跑全仓所有测试。
+
+## ACB5-T2 验收矩阵
+
+使用临时数据根、两个发布目标、同名不同内容的两份 PDF、普通文本、错误文件头和越界载荷。不得使用用户实际图纸。
+
+| 条目 | 验收步骤和预期 | 自动化 |
+|---|---|---|
+| F1 / AC9 | 多选、移除、纯附件和图文说明，各仅发送所选文件一次，空输入禁止发送 | Web 看板及共享输入框 |
+| F2 / AC10 | 迟到上传、失败修正、切换、收起、选词、4000/4001 字和核对重发 | Web 看板 |
+| F3 / AC11 | 本机同源、专用 IPC、伪造引用、错目标、越界、重放和换件冲突，旧摘要查询 | Web 路由、Core、Desktop |
+| F4 / AC12 | 读取普通首步文件、批量顺序与隔离、替换拒绝、恢复和旧目录/批次回归 | Core、Desktop 临时目录集成 |
+
+命令为 pnpm --dir packages/web exec vitest run task-board chat-input-bar agent-collaborations，pnpm --dir packages/core exec vitest run agent-collaboration standalone，pnpm --dir packages/desktop exec vitest run local-batch-inputs collaboration-standalone。人工补验在桌面窄窗口选两份图纸，移除再追加，发送后核对清单、各项会话与重启显示。模拟工具无法证明真实 CAD 建模质量和系统文件对话框表现。
+
+### 2026-12-26 实施前基线
+
+Node 24.22.2，Web 上述范围和 agent-composer.multimodal 通过 290 例，Core 通过 498 例，Desktop 通过 59 例。架构扫描 1192 个生产文件无诊断，自测及 Core 导出验证通过。Web lint 0 错误。类型检查中 Desktop 通过，Web 的 agent-session-sidebar 测试和 structure-memory-markdown 各有 1 条原有诊断，Core 的 legacy-migration 有 9 条。以上仅用于比较，未覆盖新增附件功能。
