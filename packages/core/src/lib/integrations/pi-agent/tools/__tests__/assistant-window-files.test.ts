@@ -1,10 +1,12 @@
 // @vitest-environment node
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindToolsToSession } from "../bind-session";
 import { getToolContextManager, removeToolContext, setToolContext } from "../context";
+import { codingTools } from "../coding-tools";
 import { fileTools } from "../file-tools";
 import { changeManagedFile } from "../managed-file";
 import { resolveToolPath } from "../path-utils";
@@ -182,4 +184,72 @@ describe("T07 受管文件共享写入", () => {
 		}
 		expect((await readdir(dir)).sort()).toEqual(["note", "valid.json"]);
 	});
+});
+
+it("通用文件工具隔离看板附件、暂存和绑定，保留旧任务及同名项目路径", async () => {
+	const a = session("A");
+	const runs = "agent-collaborations/flow/runs";
+	const run = runs + "/run-board-other";
+	const uploads = "agent-collaborations/.board-uploads";
+	const files = [uploads + "/id/blob", run + "/inputs/private.txt", run + "/board-inputs.json", run + "/binding.json"];
+	const visible = [run + "/artifacts/report.md", runs + "/run-board-old/binding.json", "projects/project/" + files[1]];
+	for (const name of [...files, ...visible]) {
+		await mkdir(join(root, name, ".."), { recursive: true });
+		await writeFile(join(root, name), "before");
+	}
+	await symlink(join(root, files[1]!), join(root, "file-alias"));
+	await symlink(join(root, files[3]!), join(root, "binding-alias"));
+	await symlink(join(root, run, "inputs"), join(root, "input-alias"), "junction");
+	await symlink(join(root, uploads), join(root, "upload-alias"), "junction");
+	const { files: entries } = (await a("list_files", ".", { directory: "data", recursive: true })).details as {
+		files: { path: string }[];
+	};
+	const paths = entries.map(entry => entry.path);
+	expect(paths).toEqual(expect.arrayContaining(visible));
+	for (const name of [...files, uploads, run + "/inputs", "file-alias", "input-alias", "binding-alias", "upload-alias"]) {
+		expect(paths).not.toContain(name);
+	}
+	for (const folder of [uploads, run + "/inputs", "input-alias", "upload-alias"]) {
+		expect((await a("list_files", ".", { directory: "data/" + folder })).details).toMatchObject({ success: false });
+		expect((await a("write_file", "data/" + folder + "/new", { content: "new" })).details).toMatchObject({ success: false });
+	}
+	for (const name of [...files, "file-alias", "input-alias/private.txt", "binding-alias", "upload-alias/id/blob"]) {
+		const file = "data/" + name;
+		expect((await a("read_file", file)).details).toMatchObject({ success: false });
+		expect((await a("write_file", file, { content: "{}" })).details).toMatchObject({ success: false });
+		expect((await a("edit_file", file, { oldString: "before", newString: "{}" })).details).toMatchObject({ success: false });
+		expect((await a("delete_file", file)).details).toMatchObject({ success: false });
+	}
+	for (const parent of [run, runs, "agent-collaborations/flow", "agent-collaborations"]) {
+		expect((await a("delete_file", "data/" + parent)).details).toMatchObject({ success: false });
+	}
+	for (const name of files) expect(await readFile(join(root, name), "utf8")).toBe("before");
+	for (const name of visible) {
+		expect((await a("read_file", "data/" + name)).details).toMatchObject({ success: true });
+		expect((await a("write_file", "data/" + name, { content: "{}" })).details).toMatchObject({ success: true });
+	}
+});
+
+it.skipIf(spawnSync("rg", ["--version"]).status !== 0)("搜索与 glob 不从父目录或别名暴露看板文件", async () => {
+	const runs = "agent-collaborations/flow/runs";
+	const run = runs + "/run-board-other";
+	const visible = [runs + "/run-board-old/binding.json", "projects/p/" + run + "/inputs/visible.txt"];
+	for (const name of [...visible, run + "/inputs/private.txt", run + "/binding.json", run + "/board-inputs.json",
+		"agent-collaborations/.board-uploads/id/file.txt"]) {
+		await mkdir(join(root, name, ".."), { recursive: true });
+		await writeFile(join(root, name), "fixture");
+	}
+	await symlink(join(root, runs), join(root, "runs-alias"), "junction");
+	await symlink(join(root, run, "inputs/private.txt"), join(root, "file-alias"));
+	session("A");
+	for (const tool of bindToolsToSession(codingTools, "A")) {
+		const pattern = tool.name === "search_code" ? "fixture" : "**/*.*";
+		const search = (path: string) => tool.execute("search", { pattern, glob: "**/*", path });
+		const result = await search("data");
+		expect(result.details).toMatchObject({ success: true, count: 2 });
+		expect(JSON.stringify(result.details)).toContain("visible.txt");
+		expect(JSON.stringify(result.details)).toContain("run-board-old");
+		expect((await search("data/runs-alias")).details).toMatchObject({ success: true, count: 1 });
+		expect((await search("data/file-alias")).details).toMatchObject({ success: false });
+	}
 });

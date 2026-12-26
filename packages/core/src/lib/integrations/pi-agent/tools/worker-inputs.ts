@@ -18,7 +18,6 @@ interface WorkerInputs {
   readonly artifactRoot: string;
   readonly outputPath?: string;
   readonly collections: readonly WorkerCollection[];
-  readonly hasBoardAttachments?: boolean;
   readonly boardInputs?: {
     readonly attachments: readonly { id: string; name: string; size: number }[];
     read(id: string): Promise<Uint8Array>;
@@ -26,14 +25,6 @@ interface WorkerInputs {
 }
 
 const active = new AsyncLocalStorage<{ inputs: WorkerInputs; closed: boolean }>();
-
-/** The data/ alias must not turn host-owned inputs into ordinary paths for another Worker. */
-export function isWorkerPrivateInput(file: string): boolean {
-  if (!active.getStore()?.inputs.hasBoardAttachments) return false;
-  const location = path.resolve(file).split(path.sep).join('/');
-  return /\/agent-collaborations\/(?:\.board-uploads|[^/]+\/runs\/run-board-[^/]+\/(?:inputs|board-inputs\.json|binding\.json))(?:\/|$)/i
-    .test(location);
-}
 
 export async function withWorkerInputs<T>(inputs: WorkerInputs, prompt: () => Promise<T>): Promise<T> {
   const scope = { inputs, closed: false };
@@ -100,7 +91,7 @@ export function checkWorkerWrite(file: string): void {
     ? value.normalize().toLowerCase() : value;
   const run = key(path.dirname(artifactRoot));
   const target = key(path.resolve(file));
-  if (scope.closed || isWorkerPrivateInput(file) || run === target || run.startsWith(target + path.sep)
+  if (scope.closed || run === target || run.startsWith(target + path.sep)
     || (target.startsWith(run + path.sep) && target !== (outputPath && key(outputPath)))) {
     throw new Error('任务只允许写入约定的交付文件');
   }

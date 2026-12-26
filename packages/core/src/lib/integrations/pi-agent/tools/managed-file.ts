@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
-import { checkWorkerWrite, isWorkerPrivateInput } from "./worker-inputs";
+import { containsPrivateBoardInputs, isPrivateBoardInput } from "./managed-board-inputs";
+import { checkWorkerWrite } from "./worker-inputs";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
 import type { ResolvedToolPath } from "./path-utils";
@@ -53,6 +54,9 @@ export async function canonicalToolPath(target: ResolvedToolPath): Promise<strin
 	if (currentToolCall()?.context.isolated && (file !== target.fullPath || boundary !== target.boundary)) {
 		throw new Error("Invalid item path");
 	}
+	if (await isPrivateBoardInput(file) || (target.fullPath !== file && await isPrivateBoardInput(target.fullPath))) {
+		throw new Error("请通过本次任务授权的输入工具读取附件");
+	}
 	return file;
 }
 
@@ -82,7 +86,6 @@ export async function readManagedPath<T>(
 ) {
 	const versions = observedVersions();
 	const file = await canonicalToolPath(target);
-	if (isWorkerPrivateInput(file) || isWorkerPrivateInput(target.fullPath)) throw new Error("请通过本次任务授权的输入工具读取附件");
 	const { stat, version } = await inspect(file);
 	signal?.throwIfAborted();
 	currentToolCall();
@@ -186,6 +189,7 @@ export function changeManagedFile(
 				const link = (await fs.lstat(target.fullPath)).isSymbolicLink();
 				type = stat.isDirectory() && !link ? "directory" : "file";
 				if (type === "directory") {
+					if (await containsPrivateBoardInputs(file)) throw new Error("不能删除任务输入");
 					// 目录的时间戳不能反映深层文件变更，删除前也复核本会话读过的后代。
 					for (const [child, previous] of versions) {
 						check();

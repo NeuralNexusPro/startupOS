@@ -144,6 +144,10 @@ it('看板附件仅由本次调用读取，下游不能借助 data 别名、递�
   const file = path.join(run, 'inputs', 'private.txt');
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, 'private');
+  const upload = path.join(root, 'agent-collaborations', '.board-uploads', 'id', 'staged.txt');
+  await mkdir(path.dirname(upload), { recursive: true });
+  await writeFile(upload, 'staged');
+  await writeFile(path.join(run, 'binding.json'), '{}');
   await symlink(file, path.join(root, 'alias'));
   await writeFile(path.join(dir, 'gate.cjs'), `
     exports.createTools = async ({ getWorkerInputs }) => [{
@@ -158,7 +162,7 @@ it('看板附件仅由本次调用读取，下游不能借助 data 别名、递�
   setToolContext(sessionId, { workingDirectory: dir });
   const [tool] = bindToolsToSession(await loadAssetTools(dir), sessionId);
   const options = { sessionId, agentBaseDir: dir, artifactRoot: path.join(run, 'artifacts'),
-    runId, workItemId: 'root', collections: [], hasBoardAttachments: true };
+    runId, workItemId: 'root', collections: [] };
   const boardInputs = {
     attachments: [{ id: 'one', name: '资料.txt', size: 7 }],
     read: vi.fn(async () => Buffer.from('private')),
@@ -169,15 +173,21 @@ it('看板附件仅由本次调用读取，下游不能借助 data 别名、递�
     expect(text).toBe('private');
     await expect(stale()).rejects.toThrow('授权已失效');
   });
-  await withWorkerInputs({ ...options, workItemId: 'downstream' }, async () => {
-    expect((await tool.execute('downstream', {})).details).toBeNull();
-    const [read, list] = bindToolsToSession(['read_file', 'list_files'].map(name => fileTools.find(t => t.name === name)!), sessionId);
-    for (const filePath of [file, 'data/alias']) {
-      expect((await read.execute('read', { filePath })).details).toMatchObject({ success: false });
-    }
-    const result = await list.execute('list', { directory: 'data', recursive: true });
-    expect(result.details).toMatchObject({ success: true });
-    expect(JSON.stringify(result.details)).not.toMatch(/private.txt|alias/);
-  });
+  for (const current of [options, { ...options, runId: 'unrelated', artifactRoot: path.join(root, 'other', 'artifacts') }]) {
+    await withWorkerInputs({ ...current, workItemId: 'downstream' }, async () => {
+      expect((await tool.execute('downstream', {})).details).toBeNull();
+      const [read, list, write] = bindToolsToSession(
+        ['read_file', 'list_files', 'write_file'].map(name => fileTools.find(t => t.name === name)!), sessionId,
+      );
+      for (const filePath of [file, 'data/alias', upload, path.join(run, 'binding.json')]) {
+        expect((await read.execute('read', { filePath })).details).toMatchObject({ success: false });
+        expect((await write.execute('write', { filePath, content: '{}' })).details).toMatchObject({ success: false });
+      }
+      const result = await list.execute('list', { directory: 'data', recursive: true });
+      expect(result.details).toMatchObject({ success: true });
+      expect(JSON.stringify(result.details)).not.toMatch(/private.txt|alias|staged.txt|binding.json/);
+    });
+  }
+  expect(await readFile(file, 'utf8')).toBe('private');
   expect(boardInputs.read).toHaveBeenCalledOnce();
 });

@@ -120,20 +120,25 @@ async function fixture(definitionId = 'auto', kind: 'attachment' | 'directory' =
 }
 
 describe('ACB.8-C1 分发验收与原子拆项', () => {
-  it.each([false, true])('F4 仅按用户选择的附件顺序拆项并支持重启，清单倒序 = %s', async reverse => {
+  it.each(['all', 'exclude', 'reverse', 'missing', 'reordered', 'replaced'])('F4 有序分发、可信排除和重启 %s', async mode => {
     const definitionId = 'auto';
     const version = 1;
-    const attachments = await Promise.all(['B', 'A'].map(content => stageBoardAttachment({
-      definitionId, version, name: '同名.pdf', bytes: Buffer.from('%PDF-' + content),
+    const attachments = await Promise.all([
+      ['同名.pdf', '%PDF-B'], ['同名.pdf', '%PDF-B'], ['副本.pdf', '%PDF-B'], ['说明.txt', '说明'], ['同名.pdf', '%PDF-A'],
+    ].map(([name, content]) => stageBoardAttachment({
+      definitionId, version, name: name!, bytes: Buffer.from(content!),
     }, root)));
-    const request = { definitionId, requestId: randomUUID(), version, message: '请处理所附的 2 个文件。', attachments };
+    const request = { definitionId, requestId: randomUUID(), version, message: '请处理所附的 5 个文件。', attachments };
+    const candidates = attachments.map(({ name, sha256 }, index) => ({
+      displayName: name, inputRef: 'ref-' + index, digest: sha256,
+    }));
+    if (mode === 'reordered') candidates.reverse();
+    if (mode === 'replaced') candidates[3]!.digest = sha('替换将被排除的说明');
     const host: StandaloneBatchHost = {
       userId, toolName,
       authorize: async scope => ({
         scope, input: { kind: 'attachment', ref: 'batch' }, batchId: 'test',
-        listInputs: async () => attachments.map(({ name, sha256 }, index) => ({
-          displayName: name, inputRef: 'ref-' + index, digest: sha256,
-        })),
+        listInputs: async () => candidates,
       }),
     };
     const store = restart(host);
@@ -144,24 +149,38 @@ describe('ACB.8-C1 分发验收与原子拆项', () => {
     const { execute, pi } = await installAgent(standaloneWorkerSessionId({ runId, item, operationId }));
     execute.mockImplementationOnce(async (_call, params) => {
       const { source, inputs, batchId } = params as StandaloneBatchToolParameters;
-      const entries = [...inputs];
-      if (reverse) entries.reverse();
-      return { content: [], details: { source, manifest: { schemaVersion: 1, batchId, entries, exclusions: [] } } };
+      const entries = mode === 'all' ? [...inputs] : [inputs[0], inputs[4]];
+      const exclusions = mode === 'all' ? [] : inputs.slice(1, 4).map(({ sourceKey, displayName }, i) => ({
+        sourceKey, displayName, reason: i === 2 ? '非图纸' : '内容重复',
+      }));
+      if (mode === 'reverse') entries.reverse();
+      if (mode === 'missing') exclusions.pop();
+      return { content: [], details: { source, manifest: { schemaVersion: 1, batchId, entries, exclusions } } };
     });
     const result = await advanceStandaloneBoardRun(store, { definitionId, runId }, root, {
       resolveIdentity: async () => ({ entryId: agentId, entryType: 'agent', agentBaseDir: path.join(root, 'agents', agentId) }),
       worker: { async execute() { throw new Error('不能降级为普通执行'); } },
     });
-    expect(execute, result.workItems[0]?.failureReason).toHaveBeenCalledOnce();
+    const rejectedBeforeCall = mode === 'reordered' || mode === 'replaced';
+    expect(execute, result.workItems[0]?.failureReason).toHaveBeenCalledTimes(rejectedBeforeCall ? 0 : 1);
     expect(JSON.stringify(pi.state.messages)).not.toContain('read_board_attachment');
     expect(JSON.stringify(pi.state.messages)).not.toContain(attachments[0]!.id);
     const restored = await restart().inspectStandaloneRun(definitionId, runId);
     expect(restored).toEqual(result);
-    if (reverse) {
-      expect(restored.workItems[0]?.failureReason).toContain('顺序');
+    if (mode !== 'all' && mode !== 'exclude') {
+      expect(restored.workItems[0]?.failureReason).toContain(mode === 'missing' ? '缺少' : '顺序');
       expect(restored.workItems[1]?.batch).toBeUndefined();
-    } else {
-      expect(restored.workItems[1]?.batch?.items.map(row => row.digest)).toEqual(attachments.map(row => row.sha256));
+      return;
+    }
+    const expected = mode === 'all' ? attachments : [attachments[0]!, attachments[4]!];
+    expect(restored.workItems[1]?.batch?.items.map(row => row.digest)).toEqual(expected.map(row => row.sha256));
+    if (mode === 'exclude') {
+      const receipt = restored.operations.find(op => op.batchReceipt)!.batchReceipt!;
+      expect(receipt.manifest.exclusions.map(row => row.reason)).toEqual(['内容重复', '内容重复', '非图纸']);
+      const file = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'ledger.json');
+      const saved = await readFile(file, 'utf8');
+      await writeFile(file, saved.replace('非图纸', '擅改排除原因'));
+      await expect(restart().inspectStandaloneRun(definitionId, runId)).rejects.toThrow();
     }
   });
 

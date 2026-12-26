@@ -14,9 +14,10 @@ import {
   type StandaloneWorkerRequest,
 } from '../standalone-agent-worker';
 import {
-  prepareStandaloneBatchTool, verifyStandaloneBatchReceipt, type StandaloneBatchHost, type StandaloneBatchInput,
+  boardSelectionDigest, prepareStandaloneBatchTool, verifyStandaloneBatchReceipt, type StandaloneBatchHost, type StandaloneBatchInput,
   type StandaloneBatchScope,
 } from '../standalone-batch-manifest';
+import { verifyBoardManifest } from '../standalone-batch-ledger';
 import { planStandaloneWorkItems } from '../standalone-work-item-plan';
 import { reserveWorkerAttempt } from '../standalone-worker-attempt';
 
@@ -157,6 +158,32 @@ const host: StandaloneBatchHost = {
 };
 
 describe('ACB.8-C2 整批拒绝', () => {
+  it('F4 同名同内容仍按授权来源键排序，恢复时逐份核对排除记录', async () => {
+    const attachments = ['图纸.dwg', '图纸.dwg', '说明.txt', '说明.txt'].map(name => ({
+      id: randomUUID(), name, sha256: sha(name), size: 1,
+    }));
+    const digest = boardSelectionDigest(attachments);
+    const rows = attachments.map(({ name, sha256 }, i) => ({ inputRef: 'ref-' + i, displayName: name, digest: sha256 }));
+    const prepare = (input: StandaloneBatchInput, count: number) => prepareStandaloneBatchTool({
+      ...host, authorize: async () => ({ scope, input, batchId: 'drawings', listInputs: async () => rows.slice(0, count) }),
+    }, scope, new AbortController().signal, digest);
+    await expect(prepare(directory, 4)).rejects.toThrow('候选');
+    await expect(prepare(attachment, 3)).rejects.toThrow('候选');
+    const { parameters, accept } = await prepare(attachment, 4);
+    const details = toolDetails(parameters);
+    expect(() => accept(details)).toThrow('顺序');
+    details.manifest.entries.reverse();
+    const receipt = accept(details);
+    expect(() => verifyBoardManifest(receipt, attachments)).not.toThrow();
+    const { manifest } = receipt;
+    const [first, second] = manifest.exclusions;
+    for (const exclusions of [[first!], [first!, { ...second!, displayName: '图纸.dwg' }],
+      [first!, { ...second!, reason: ' ' }]]) {
+      expect(() => verifyBoardManifest({ ...receipt, manifest: { ...manifest, exclusions } }, attachments)).toThrow();
+    }
+    expect(() => verifyBoardManifest(receipt, [{ ...attachments[0]!, sha256: sha('替换') }, ...attachments.slice(1)])).toThrow();
+  });
+
   it.each(['text', 'failed', 'double'] as const)('拒绝伪造文本、失败事件及重复工具操作 %s', async mode => {
     const request = await boundRequest(attachment);
     const { session, tools, unsubscribe, dispatch, execute } = await installAgent(standaloneWorkerSessionId(request), mode);
