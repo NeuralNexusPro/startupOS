@@ -21,11 +21,6 @@ vi.mock('@originos/core/lib/integrations/electron/services/collaboration', () =>
   sendCollaborationMessage: send,
 }));
 vi.mock('@/components/os/workspace', () => ({ WorkspaceWindow: () => null, ProjectWorkspace: () => null }));
-vi.mock('@/components/ui/chat-input-bar', () => ({
-  ChatInputBar: ({ onSubmit, disabled }: { onSubmit: (message: string) => void; disabled: boolean }) => (
-    <button type="button" disabled={disabled} onClick={() => onSubmit('普通项目对话')}>发送项目指令</button>
-  ),
-}));
 vi.mock('@/store/settingsStore', () => {
   const settings = { getEffectiveConfig: () => undefined, loadFromServer: vi.fn() };
   return { useSettingsStore: (read: (value: typeof settings) => unknown) => read(settings) };
@@ -54,7 +49,7 @@ const reply = (body: unknown, status = 200): Response => new Response(JSON.strin
 const requests: Array<Record<string, unknown>> = [];
 function mockBoard(board: unknown = empty, custom?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined) {
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-    if (init?.body) {requests.push(JSON.parse(String(init.body)) as Record<string, unknown>);}
+    if (typeof init?.body === 'string') {requests.push(JSON.parse(String(init.body)) as Record<string, unknown>);}
     const override = custom?.(url, init);
     if (override) {return override;}
     if (init?.method === 'POST' && requests.at(-1)?.['action'] === 'retryTask') {return reply({ status: 'ordinary' });}
@@ -72,6 +67,10 @@ function mockBoard(board: unknown = empty, custom?: (url: string, init?: Request
   return fetch;
 }
 const click = (name: string): void => {fireEvent.click(screen.getByRole('button', { name }));};
+function sendProjectInstruction(): void {
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '普通项目对话' } });
+  click('发送消息');
+}
 async function compose(message: string): Promise<HTMLElement> {
   click('发起任务');
   const input = await screen.findByLabelText('本次任务要求');
@@ -90,9 +89,9 @@ describe('看板发起协作', () => {
     expect(input).toHaveFocus();
     const choice = screen.getByLabelText('已发布协作');
     fireEvent.change(choice, { target: { value: 'b:4' } });
-    expect(input).toHaveValue('');
+    expect(screen.getByLabelText('本次任务要求')).toHaveValue('');
     fireEvent.change(choice, { target: { value: 'a:1' } });
-    fireEvent.keyDown(input, { key: 'Escape' });
+    fireEvent.keyDown(screen.getByLabelText('本次任务要求'), { key: 'Escape' });
     expect(screen.getByRole('button', { name: '发起任务' })).toHaveFocus();
     click('发起任务');
     expect(await screen.findByLabelText('本次任务要求')).toHaveValue('草稿');
@@ -205,12 +204,12 @@ describe('项目会话隔离', () => {
   it('keeps the real launcher subscribed across collapse and routes follow-ups to the chosen project', async () => {
     mockBoard({ projects, taskCount: 0 }); render(<SupervisorTaskBoardWindow />);
     await screen.findByText('甲'); fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '甲' } });
-    await screen.findByText('发送项目指令'); expect(events.has('session-甲')).toBe(true);
-    click('发送项目指令'); await screen.findByText('普通项目对话');
-    click('收起协作对话'); click('展开协作对话'); click('发送项目指令');
+    await screen.findByLabelText('消息'); expect(events.has('session-甲')).toBe(true);
+    sendProjectInstruction(); await screen.findByText('普通项目对话');
+    click('收起协作对话'); click('展开协作对话'); sendProjectInstruction();
     fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '乙' } });
-    await screen.findByText('发送项目指令'); expect(events.has('session-乙')).toBe(true);
-    expect(screen.queryByText('普通项目对话')).toBeNull(); click('发送项目指令');
+    await screen.findByLabelText('消息'); expect(events.has('session-乙')).toBe(true);
+    expect(screen.queryByText('普通项目对话')).toBeNull(); sendProjectInstruction();
     await screen.findByText('普通项目对话');
     expect(send.mock.calls.map(([id]) => id)).toEqual(['session-甲', 'session-甲', 'session-乙']);
   });
@@ -220,7 +219,7 @@ describe('项目会话隔离', () => {
     mockBoard({ projects, taskCount: 0 }, (_, init) => init?.method === 'POST' ? new Promise(resolve => { finish = resolve; }) : undefined);
     render(<SupervisorTaskBoardWindow />); await compose('上一条要求'); click('发送');
     fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '乙' } });
-    await screen.findByText('发送项目指令'); await act(async () => {finish(reply(ledger));});
+    await screen.findByLabelText('消息'); await act(async () => {finish(reply(ledger));});
     expect(screen.getByLabelText('筛选范围')).toHaveValue('乙'); expect(screen.queryByText('上一条要求')).toBeNull();
     click('任务已受理，查看运行'); await screen.findByText('查看证据');
   });
@@ -233,11 +232,11 @@ describe('新项目会话准备', () => {
     render(<SupervisorTaskBoardWindow />);
     await screen.findByText('提纲');
     choose('甲');
-    await screen.findByText('发送项目指令');
+    await screen.findByLabelText('消息');
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ projectId: '甲' }));
     expect(screen.queryByText('提纲')).toBeNull();
     expect(screen.getAllByText('暂无任务')).toHaveLength(4);
-    click('发送项目指令');
+    sendProjectInstruction();
     await screen.findByText('普通项目对话');
     expect(send.mock.calls.map(([id, message]) => [id, message])).toEqual([['session-new', '普通项目对话']]);
     choose('all');
@@ -256,7 +255,7 @@ describe('新项目会话准备', () => {
     render(<SupervisorTaskBoardWindow />); await screen.findByText('甲'); fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '甲' } });
     await screen.findByText('正在准备项目会话…');
     fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '乙' } });
-    await screen.findByText('发送项目指令');
+    await screen.findByLabelText('消息');
     await act(async () => {complete({ success: true, data: { id: 'session-late' } });});
     expect(events.has('session-late')).toBe(false); expect(execute).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '甲' } });
@@ -276,7 +275,7 @@ it('preserves the original target when recovering a request after changing conte
   render(<SupervisorTaskBoardWindow />); await compose('保留请求归属'); click('发送');
   await screen.findByText('核对发送结果');
   fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: '乙' } });
-  await screen.findByText('发送项目指令');
+  await screen.findByLabelText('消息');
   fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: 'all' } });
   click('发起任务'); click('核对发送结果');
   await screen.findByText('任务已受理，查看运行');
@@ -519,7 +518,8 @@ describe('协作目录和主任务', () => {
       sessionId: 'same', projectId: '甲', createdAt: task.createdAt, parentTask: { id: parent, title: parent, createdAt: task.createdAt } });
     mockBoard({ ...detail, projects: [{ ...projects[0], tasks: [child('a', '评估价格', '采购建议', 'completed'),
       child('b', '核对供应商', '采购建议', 'waiting_hitl'), child('c', '校对材料', '准备报告', 'failed')] }] });
-    render(<SupervisorTaskBoardWindow />); await screen.findByText('采购建议'); choose('甲');
+    render(<SupervisorTaskBoardWindow />); await screen.findByText('采购建议');
+    await act(async () => { choose('甲'); });
     expect(lane('待验收').getByText('子任务 1/2')).toBeVisible();
     expect(lane('需处理').getByText('准备报告')).toBeVisible();
     fireEvent.click(screen.getByText('采购建议'));
@@ -547,6 +547,26 @@ describe('ACB.9 后台批次', () => {
     },
   });
   afterEach(() => { delete host.electron; vi.useRealTimers(); });
+
+  it('桌面仍经同源上传，专用 IPC 仅收到文件回执，受理后只核对运行', async () => {
+    const file = drawing('xyz');
+    const receipt = fileReceipt(file);
+    const dispatch = vi.fn(async (_command: Command) => accepted);
+    host.electron = bridge(dispatch);
+    mockBoard(empty, url => {
+      if (url === attachmentUrl) {return reply({ data: receipt });}
+      if (url.includes('?requestId=')) {return reply(batch);}
+      return undefined;
+    });
+    render(<SupervisorTaskBoardWindow />);
+    await compose('逐项制图'); pickFiles(file);
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    click('发送'); await screen.findByText('查看证据');
+    expect(dispatch.mock.calls).toEqual([[
+      { action: 'launch', definitionId: 'a', version: 1, requestId: expect.any(String), message: '逐项制图', attachments: [receipt] },
+    ]]);
+    expect(requests).toEqual([]);
+  });
 
   it.each(['Web', '桌面'])('ACB.10-C7 %s 重试只提交打开详情时的版本，受理后只读刷新', async mode => {
     const failed = { ...task, id: 'run1:report', status: 'revision', acceptance: undefined, dependsOn: ['run1:model'],
@@ -651,5 +671,177 @@ describe('ACB.9 后台批次', () => {
     await screen.findByText('查看证据');
     expect(dispatch).toHaveBeenCalledOnce();
     expect(requests).toEqual([]);
+  });
+});
+
+const attachmentUrl = '/api/agent-collaborations/attachments';
+function pickFiles(...files: File[]): void {
+  const input = screen.getByLabelText('任务会话').querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+  const picker = vi.spyOn(input, 'click');
+  click('上传文件');
+  expect(picker).toHaveBeenCalledOnce();
+  picker.mockRestore();
+  fireEvent.change(input, { target: { files } });
+}
+
+const drawing = (bytes: string, name = '图纸.pdf'): File => new File([bytes], name, { type: 'application/pdf' });
+const fileReceipt = (file: File): { id: string; name: string; size: number; sha256: string } => ({ id: crypto.randomUUID(), name: file.name, size: file.size, sha256: 'a'.repeat(64) });
+const sendButton = (): HTMLElement => screen.getByRole('button', { name: '发送' });
+
+describe('ACB5-T2 看板任务附件', () => {
+  it('逐份上传中文同名文件，移除中间一份后按原顺序仅发送一次纯附件任务', async () => {
+    const files = [drawing('A'), drawing('AB'), drawing('ABC')];
+    const receipts = files.map(fileReceipt);
+    const uploads: FormData[] = [];
+    const first = Promise.withResolvers<Response>();
+    mockBoard(empty, (url, init) => {
+      if (url !== attachmentUrl) {return;}
+      expect(init).toMatchObject({ method: 'POST', mode: 'same-origin', redirect: 'error' });
+      uploads.push(init?.body as FormData);
+      return uploads.length === 1 ? first.promise : reply({ data: receipts[uploads.length - 1] });
+    });
+    render(<SupervisorTaskBoardWindow />);
+    const input = await compose('  ');
+    pickFiles(...files);
+    expect(uploads).toHaveLength(1);
+    expect(screen.getByText('上传中...')).toBeVisible();
+    expect(sendButton()).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(requests).toEqual([]);
+    await act(async () => { first.resolve(reply({ data: receipts[0] })); });
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    expect(uploads).toHaveLength(3);
+    uploads.forEach((form, i) => {
+      expect([...form.keys()]).toEqual(['definitionId', 'version', 'file']);
+      expect(form.get('definitionId')).toBe('a');
+      expect(form.get('version')).toBe('1');
+      expect(form.get('file')).toBe(files[i]);
+    });
+    expect(screen.getAllByText('图纸.pdf')).toHaveLength(3);
+    fireEvent.click(screen.getAllByRole('button', { name: '移除附件 图纸.pdf' })[1]!);
+    expect(screen.queryByText('2 B')).toBeNull();
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(sendButton());
+    fireEvent.compositionEnd(input);
+    expect(requests).toEqual([]);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('查看证据');
+    expect(requests).toEqual([{
+      action: 'launch', requestId: expect.any(String), definitionId: 'a', version: 1,
+      message: '请处理所附的 2 个文件。', attachments: [receipts[0], receipts[2]],
+    }, { action: 'advance', ...ref }]);
+    click('发起新任务');
+    expect(await screen.findByLabelText('本次任务要求')).toHaveValue('');
+    expect(sendButton()).toBeDisabled();
+    expect(screen.queryByText('图纸.pdf')).toBeNull();
+  });
+
+  it('切换版本、收起后迟到的上传只属于原稿，失败只重试该份并保持顺序', async () => {
+    const first = drawing('x', '第一份.pdf');
+    const last = drawing('yz', '另一份.pdf');
+    const receipts = [fileReceipt(first), fileReceipt(last)];
+    const delayed = Promise.withResolvers<Response>();
+    const uploads: File[] = [];
+    mockBoard(empty, (url, init) => {
+      if (url.includes('launchable')) {return reply({ data: [published[0], { ...published[0], version: 2 }] });}
+      if (url !== attachmentUrl) {return;}
+      uploads.push((init?.body as FormData).get('file') as File);
+      return uploads.length === 1 ? delayed.promise : reply({ data: receipts[uploads.length === 2 ? 1 : 0] });
+    });
+    render(<SupervisorTaskBoardWindow />);
+    await compose('  比较图纸  '); pickFiles(first, last);
+    const select = (version: number): boolean => fireEvent.change(screen.getByLabelText('已发布协作'), { target: { value: `a:${version}` } });
+    select(2);
+    expect(screen.getByLabelText('本次任务要求')).toHaveValue('');
+    expect(sendButton()).toBeDisabled();
+    expect(screen.queryByText('第一份.pdf')).toBeNull();
+    click('收起任务会话');
+    await act(async () => { delayed.resolve(reply({ error: '稍后再试' }, 500)); });
+    click('发起任务'); await screen.findByLabelText('本次任务要求');
+    expect(screen.queryByText('上传失败')).toBeNull();
+    select(1);
+    expect(screen.getByLabelText('本次任务要求')).toHaveValue('  比较图纸  ');
+    expect(screen.getByText('上传失败')).toBeVisible();
+    expect(sendButton()).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText('本次任务要求'), { key: 'Enter' });
+    expect(requests).toEqual([]);
+    click('重试上传');
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    expect(uploads).toEqual([first, last, first]);
+    click('发送'); await screen.findByText('查看证据');
+    expect(requests[0]).toMatchObject({ message: '比较图纸', version: 1, attachments: receipts });
+  });
+
+  it('拒绝整批超量、空文件、超限文件和异常回执，移除失败项后恢复文字发送', async () => {
+    const file = drawing('a');
+    const large = drawing('b', '过大.pdf');
+    Object.defineProperty(large, 'size', { value: 32 * 1024 * 1024 + 1 });
+    const api = mockBoard(empty, url => url === attachmentUrl ? reply({ data: { ...fileReceipt(file), path: '/private' } }) : undefined);
+    render(<SupervisorTaskBoardWindow />);
+    await compose('保留文字');
+    pickFiles(...Array<File>(101).fill(file));
+    expect(screen.getByText(/最多选择 100/)).toBeVisible();
+    expect(sendButton()).toBeDisabled();
+    click('放弃本次选择');
+    pickFiles(drawing('', '空.pdf'), large, file);
+    await waitFor(() => expect(screen.getAllByText('上传失败')).toHaveLength(3));
+    expect(api.mock.calls.filter(([url]) => url === attachmentUrl)).toHaveLength(1);
+    expect(sendButton()).toBeDisabled();
+    for (const name of ['空.pdf', '过大.pdf', '图纸.pdf']) {click(`移除附件 ${name}`);}
+    expect(sendButton()).toBeEnabled();
+    click('发送'); await screen.findByText('查看证据');
+    expect(requests[0]).toEqual({ action: 'launch', requestId: expect.any(String), definitionId: 'a', version: 1, message: '保留文字' });
+  });
+
+  it('移除尚未完成的文件后忽略迟到回执，再次选择同名文件只提交新回执', async () => {
+    const file = drawing('原稿');
+    const replacement = drawing('新稿');
+    const receipt = fileReceipt(replacement);
+    const delayed = Promise.withResolvers<Response>();
+    let uploaded = 0;
+    mockBoard(empty, url => {
+      if (url !== attachmentUrl) {return;}
+      return ++uploaded === 1 ? delayed.promise : reply({ data: receipt });
+    });
+    render(<SupervisorTaskBoardWindow />);
+    await compose(''); pickFiles(file);
+    click('移除附件 图纸.pdf');
+    expect(sendButton()).toBeDisabled();
+    pickFiles(replacement);
+    await act(async () => { delayed.resolve(reply({ data: fileReceipt(file) })); });
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    expect(screen.getAllByText('图纸.pdf')).toHaveLength(1);
+    click('发送'); await screen.findByText('查看证据');
+    expect(requests[0]?.['attachments']).toEqual([receipt]);
+  });
+
+  it('重开后先核对再按原号重发，保留原回执且不重复上传', async () => {
+    const file = drawing('abc');
+    const receipt = fileReceipt(file);
+    const api = mockBoard(empty, (url, init) => {
+      if (url === attachmentUrl) {return reply({ data: receipt });}
+      if (init?.method === 'POST' && requests.length === 1) {throw new Error('lost');}
+      if (url.includes('?requestId=')) {return reply({}, 404);}
+      return undefined;
+    });
+    const original = render(<SupervisorTaskBoardWindow />);
+    await compose(''); pickFiles(file);
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    click('发送'); await screen.findByText('核对发送结果');
+    original.unmount();
+    render(<SupervisorTaskBoardWindow />); click('发起任务');
+    fireEvent.click(await screen.findByText('核对发送结果'));
+    await screen.findByText('重新发送');
+    expect(screen.getByText('图纸.pdf')).toBeVisible();
+    expect(screen.getByLabelText('本次任务要求')).toHaveValue('');
+    expect(requests).toHaveLength(1);
+    expect(api).toHaveBeenCalledWith(`/api/agent-collaborations/runs?requestId=${requests[0]?.['requestId']}`, { cache: 'no-store' });
+    click('重新发送'); await screen.findByText('查看证据');
+    expect(requests[0]).toMatchObject({ attachments: [receipt], message: '请处理所附的 1 个文件。' });
+    expect(requests[1]).toEqual(requests[0]);
+    expect(api.mock.calls.filter(([url]) => url === attachmentUrl)).toHaveLength(1);
   });
 });

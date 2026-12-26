@@ -198,6 +198,29 @@ describe('ChatInputBar', () => {
     expect(textbox()).toHaveValue('');
   });
 
+  it('leaves controlled draft ownership with the caller and counts only trimmed code points', async () => {
+    const onSubmit = vi.fn();
+    const onValueChange = vi.fn();
+    const props = { inputLabel: '任务说明', submitLabel: '发送', onSubmit, onValueChange, maxCharacters: 2 };
+    const { rerender } = render(<ChatInputBar {...props} value="中文图" />);
+    const input = screen.getByRole('textbox', { name: '任务说明' });
+    const button = screen.getByRole('button', { name: '发送' });
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(button).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSubmit).not.toHaveBeenCalled();
+    const value = ' 雾🌁 ';
+    fireEvent.change(input, { target: { value } });
+    expect(onValueChange).toHaveBeenCalledWith(value);
+    rerender(<ChatInputBar {...props} value={value} />);
+    expect(screen.getByText('2 / 2')).toBeVisible();
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(onSubmit).toHaveBeenCalledWith(value);
+    expect(onValueChange).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue(value);
+  });
+
   it('does not send IME candidate confirmations, including native composing and keyCode 229', async () => {
     const onSubmit = vi.fn();
     render(<ChatInputBar onSubmit={onSubmit} />);
