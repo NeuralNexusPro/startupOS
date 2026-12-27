@@ -15,8 +15,8 @@ import {
 } from './local-batch-inputs-flow';
 
 import type {
-  reopenPathBatch, StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneItemAccess, StandaloneItemGrant,
-  StandaloneItemScope,
+  StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchReceipt, StandaloneBatchScope,
+  StandaloneItemAccess, StandaloneItemGrant, StandaloneItemScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 export type { FlowBatchDirectoryInfo, FlowBatchInputOptions } from './local-batch-inputs-flow';
@@ -146,7 +146,7 @@ interface Context {
 
 type InputOptions = FlowBatchInputOptions & { readFlow: ReturnType<typeof createFlowBatchReader> };
 type Purpose = Parameters<StandaloneItemAccess['authorize']>[1];
-type PathContext = { pathBatch: Awaited<ReturnType<typeof reopenPathBatch>> };
+type PathContext = { pathBatch: [artifactRoot: string, template: string, receipt: StandaloneBatchReceipt] };
 
 async function context(
   options: InputOptions, scope: StandaloneBatchScope | StandaloneItemScope, signal: AbortSignal, purpose?: Purpose,
@@ -165,9 +165,8 @@ async function context(
   check(safePart(dispatchAgentId) && itemAgentIds.every(safePart));
   if (template) {
     check(receipt);
-    const { reopenPathBatch } = await import('@originos/core/modules/collaboration-runtime/facade');
     const artifactRoot = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'artifacts');
-    return { pathBatch: await reopenPathBatch(artifactRoot, template, receipt, signal) };
+    return { pathBatch: [artifactRoot, template, receipt] };
   }
   const { directory, batchId, attachments } = source(message, binding.boardRequest?.attachments);
   // A previously staged attachment names one specific receiving Agent in each session ID.
@@ -409,15 +408,18 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
     try {
       const resolved = await context(options, scope, signal);
       if ('pathBatch' in resolved) {
-        const { grant } = resolved.pathBatch;
+        const { reopenPathBatch } = await import('@originos/core/modules/collaboration-runtime/facade');
+        const { grant } = await reopenPathBatch(...resolved.pathBatch, signal);
         return {
           ...grant,
           async listInputs(listSignal): Promise<readonly StandaloneBatchCandidate[]> {
             const active = AbortSignal.any([signal, listSignal]);
             try {
               const now = await context(options, scope, active);
-              check('pathBatch' in now && now.pathBatch.grant.batchId === grant.batchId);
-              return await now.pathBatch.grant.listInputs(active);
+              check('pathBatch' in now);
+              const current = await reopenPathBatch(...now.pathBatch, active);
+              check(current.grant.batchId === grant.batchId);
+              return await current.grant.listInputs(active);
             } catch {
               active.throwIfAborted();
               throw new Error('未获准读取本批文件');
@@ -483,7 +485,10 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
 
   async function resolveItem(scope: StandaloneItemScope, signal: AbortSignal, purpose: Purpose): Promise<StandaloneItemGrant> {
     const ctx = await context(options, scope, signal, purpose);
-    if ('pathBatch' in ctx) { return ctx.pathBatch.item(scope); }
+    if ('pathBatch' in ctx) {
+      const { reopenPathBatchItem } = await import('@originos/core/modules/collaboration-runtime/facade');
+      return reopenPathBatchItem(...ctx.pathBatch, scope, signal);
+    }
     const saved = await load(ctx, storage, signal);
     check(saved && scope.input.ref === saved.ref
       && scope.input.kind === ctx.kind && scope.batchId === (ctx.batchId ?? `local-${saved.ref}`));

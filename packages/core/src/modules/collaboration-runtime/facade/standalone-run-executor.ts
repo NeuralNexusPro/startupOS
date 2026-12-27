@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { getAgentCollaborationRunDirectory, openBoardWorkerInputs } from '../../../lib/features/agent-collaboration';
+import { getAgentCollaborationRunDirectory, isPathCollection, openBoardWorkerInputs } from '../../../lib/features/agent-collaboration';
 import { getDataRoot } from '../../../lib/paths';
 import { NotificationManager, NotificationType } from '../../../lib/integrations/pi-agent/notification-system';
 import type { CollaborationExecutionStore } from './contract-execution';
@@ -64,14 +64,24 @@ async function dispatchWorker(
   let active = true;
   let confirmed = false;
   const inputs = request.boardInputs;
+  const template = request.item.artifactPath;
+  const assertPathClaim = template && isPathCollection(template) ? async () => {
+    await store.assertStandalonePathClaim(input, template, request.artifactRoot);
+    if (!active || !confirmed) throw new TypeError('本次任务的执行授权已失效');
+  } : undefined;
   try {
     return await worker.execute({
       ...request,
+      ...(assertPathClaim ? { assertPathClaim } : {}),
       ...(inputs ? { boardInputs: {
         attachments: inputs.attachments,
         async read(id: string) {
           if (!active || !confirmed) throw new TypeError('本次任务的附件读取权限无效');
           const bytes = await inputs.read(id);
+          if (assertPathClaim) {
+            await assertPathClaim();
+            return bytes;
+          }
           const ledger = await store.inspectStandaloneRun(definitionId, runId);
           const item = ledger.workItems.find(row => row.id === workItemId);
           if (!active || ledger.stopRequestedAt || item?.status !== 'running' || item.claimOperationId !== claimOperationId
@@ -108,7 +118,8 @@ export function executeStandaloneWorkItem(
   const active = activeExecutions.get(key);
   if (active) return active;
   const dispatch = watchDispatch(root, input, shutdown);
-  const execution = runStandaloneWorkItem(store, { ...input }, root, ports, dispatch.signal).finally(dispatch.dispose);
+  const execution = runStandaloneWorkItem(store, { ...input }, root, ports, dispatch.signal, dispatch.cancellation)
+    .finally(dispatch.dispose);
   activeExecutions.set(key, execution);
   void execution.finally(() => {
     if (activeExecutions.get(key) === execution) activeExecutions.delete(key);
@@ -121,7 +132,8 @@ async function runStandaloneWorkItem(
   input: StandaloneExecutionInput,
   root: string,
   ports: StandaloneRunExecutionPorts,
-  shutdown?: AbortSignal,
+  shutdown: AbortSignal,
+  cancellation: AbortSignal,
 ): Promise<StandaloneRunLedger> {
   const { binding, ledger: before, batchWorker } = await store.inspectStandaloneRunForExecution(input.definitionId, input.runId);
   shutdown?.throwIfAborted();
@@ -177,7 +189,9 @@ async function runStandaloneWorkItem(
         const collection = await openBatchUpstream(store, input, parent, access);
         return { name: dependency.outputArtifactRef, collection };
       }
-      const relative = dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
+      // A path template is not a readable file. Sibling consumers receive the verified evidence only.
+      const relative = isPathCollection(dependency.artifactPath) ? dependency.workerReceipt?.evidenceRef
+        : dependency.artifactPath ?? dependency.workerReceipt?.evidenceRef;
       const evidence = binding.boardRequest && dependency.workerReceipt
         ? await store.readStandaloneEvidence(input.definitionId, input.runId, parent) : undefined;
       return {
@@ -202,6 +216,7 @@ async function runStandaloneWorkItem(
         title: step.title, artifactName: step.artifactName,
       } : {}),
       ...(dispatcher && request?.attachments ? { boardSelectionDigest: boardSelectionDigest(request.attachments) } : {}),
+      ...(dispatcher && isPathCollection(active.artifactPath) ? { cancellation } : {}),
       ...(boardInputs ? { boardInputs } : {}),
       artifactRoot, upstreamArtifacts, identity, shutdown,
       ...(batches.length ? { batchUserId: batches[0]!.batch!.source.userId } : {}),
@@ -220,7 +235,7 @@ async function runStandaloneWorkItem(
       });
     };
     // A sibling can advance the run while the host hashes a large collection. Retry only this same receipt.
-    const submitted = await (batches.length ? writeItem(submit) : submit());
+    const submitted = await (batches.length || dispatcher && isPathCollection(active.artifactPath) ? writeItem(submit) : submit());
     await notifyStandaloneReview(root, submitted, item.id, step.artifactName);
     return submitted;
   } catch (error) {

@@ -649,4 +649,25 @@ describe('ACB8-T5 桌面路径交付授权', () => {
     await expect(grant.listInputs(signal)).rejects.toThrow();
     expect(confirmDirectory).not.toHaveBeenCalled();
   });
+
+  it('已验收后缺少一组的辅助文件只阻止该项授权和整批重放，其他组仍可独立读取', async () => {
+    const { dispatch, scopes, output } = await delivered('交付-${index}/', [
+      '交付-2/a', '交付-2/sub/extra', '交付-10/a', '交付-10/sub/extra',
+    ]);
+    const batch = (await api.authorizeBatch(dispatch, signal))!;
+    await fs.unlink(path.join(output, '交付-2/sub/extra'));
+    const service = inputs();
+    for (const purpose of ['execute', 'submit', 'read'] as const) {
+      expect(await service.authorizeItem(scopes[0]!, purpose, signal)).toBeNull();
+      const grant = await service.authorizeItem(scopes[1]!, purpose, signal);
+      expect(grant).toMatchObject({
+        scope: scopes[1], inputRoot: path.join(output, '交付-10'), relativePath: 'a',
+        additionalFiles: [{ relativePath: 'sub/extra', digest: sha('交付-10/sub/extra') }],
+      });
+      expect(await fs.readFile(path.join(grant!.inputRoot, grant!.additionalFiles![0]!.relativePath), 'utf8'))
+        .toBe('交付-10/sub/extra');
+    }
+    expect(await service.authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(batch.listInputs(signal)).rejects.toThrow();
+  });
 });

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { BoardAttachment } from '../../../lib/features/agent-collaboration';
+import { isPathCollection, type BoardAttachment } from '../../../lib/features/agent-collaboration';
 
 import { isCapturedStandaloneBatchReceipt } from './standalone-agent-worker';
 import { batchDecisionHash, verifyCollections, verifyHandoffClaims } from './standalone-batch-handoff';
@@ -25,10 +25,23 @@ export function isBatchDispatcher(ledger: StandaloneRunLedger, workItemId: strin
     && item.dependsOn.length === 1 && item.dependsOn[0] === workItemId);
 }
 
+function verifyBatchMode(receipt: StandaloneBatchReceipt, artifactPath?: string) {
+  const pathMode = isPathCollection(artifactPath);
+  check(pathMode === (receipt.source.toolCallId === `paths-${receipt.source.sessionId}`));
+  check(pathMode === receipt.source.input.ref.startsWith('paths-'));
+  if (pathMode) {
+    check(receipt.source.input.kind === 'directory' && !receipt.manifest.exclusions.length);
+  }
+  return pathMode;
+}
+
 /** Live capture checks source keys. On replay the signed-off manifest and its evidence are
  * checked separately. Each skipped upload must consume one explicit exclusion of that name. */
-export function verifyBoardManifest(receipt: StandaloneBatchReceipt, attachments?: readonly BoardAttachment[]) {
-  if (!attachments) return;
+export function verifyBoardManifest(
+  receipt: StandaloneBatchReceipt, attachments?: readonly BoardAttachment[], artifactPath?: string,
+) {
+  // Only the frozen path contract permits a different number of outputs than original uploads.
+  if (!attachments || verifyBatchMode(receipt, artifactPath)) return;
   const { entries, exclusions } = receipt.manifest;
   if (receipt.source.input.kind !== 'attachment' || !entries.length || entries.length + exclusions.length !== attachments.length) {
     throw new TypeError('分发清单未完整核对本次所选附件');
@@ -75,6 +88,7 @@ function verifiedReceipt(
     sessionId: attempt.expectedSessionId, evidenceHash,
   });
   check(receipt.source.toolName === claim.batchOwner.toolName);
+  verifyBatchMode(receipt, item.artifactPath);
   return receipt;
 }
 
@@ -85,7 +99,8 @@ export function acceptBatchSubmission(
     evidenceText?: string; payloadHash: string; workerSessionId?: string;
   }, now: Date, attachments?: readonly BoardAttachment[],
 ): StandaloneBatchReceipt {
-  if (!isCapturedStandaloneBatchReceipt(input.batchReceipt, attachments && boardSelectionDigest(attachments))) {
+  const template = isPathCollection(item.artifactPath) ? item.artifactPath : undefined;
+  if (!isCapturedStandaloneBatchReceipt(input.batchReceipt, attachments && boardSelectionDigest(attachments), template)) {
     throw new Error('缺少可信分发工具回执');
   }
   const claim = ledger.operations.find(op => op.operationId === input.claimOperationId);
@@ -172,7 +187,7 @@ function verifyDispatcher(
       decision = undefined;
       receipt = undefined;
     } else if (op.kind === 'submit') {
-      check(claim && op.batchReceipt && op.operationId === `${claim.operationId}:submit`);
+      check(claim && op.batchReceipt && !op.artifact && op.operationId === `${claim.operationId}:submit`);
       const evidenceHash = item.machineReceipt?.operationId === op.operationId
         ? item.workerReceipt?.evidenceHash : op.batchReceipt.evidenceHash;
       check(evidenceHash);
@@ -271,7 +286,7 @@ export function verifyStandaloneBatches(ledger: StandaloneRunLedger, owner?: Own
         continue;
       }
       if (!item.workerAttempts && !operations.some(op => op.batchOwner || op.batchReceipt || op.batchDecision)) {
-        check(!owner);
+        check(!owner && !isPathCollection(item.artifactPath));
         continue;
       }
       check(ledger.status === 'running' || ledger.status === 'completed');

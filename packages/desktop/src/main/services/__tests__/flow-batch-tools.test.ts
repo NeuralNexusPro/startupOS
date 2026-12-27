@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
   StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneBatchToolParameters,
-  StandaloneBatchUpstream, StandaloneItemAccess, StandaloneItemScope, StandaloneItemSessionReader,
+  StandaloneBatchUpstream, StandaloneItemAccess, StandaloneItemScope, StandaloneItemSessionCall, StandaloneItemSessionReader,
   StandaloneRunExecutionPorts, StandaloneWorkerPort, StandaloneWorkerRequest,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -34,10 +34,9 @@ function declaration(tool: string, board = 'runtime/board.cjs') {
     'allowedTools: [' + tool + ']', '---'].join('\n');
 }
 
-async function fixture() {
+async function fixture(id = '独立助手.v2') {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'flow-batch-tools-')));
   folders.push(root);
-  const id = '独立助手.v2';
   const base = path.join(root, 'agents', id);
   const board = path.join(base, 'runtime/board.cjs');
   const tools = path.join(base, 'Tool.md');
@@ -236,8 +235,8 @@ it.each(['not-allowed', 'disabled', 'wrong-name', 'missing', 'syntax', 'arbitrar
   await expect(run()).rejects.toThrow();
 });
 
-async function sessionFixture() {
-  const state = await fixture();
+async function sessionFixture(id?: string) {
+  const state = await fixture(id);
   const { scope, base, item, managed } = state;
   const dataRoot = path.join(base, '../../isolated');
   const agentBaseDir = path.join(dataRoot, 'agents', scope.assignedAgentId);
@@ -288,18 +287,86 @@ it('C11 routes a clean session to the managed reader, including read, edit, and 
   expect(await read(session)).toBeNull();
 });
 
-it('ACB8-T5 refuses multi-file grants for a dedicated single-drawing reader before dispatch or promotion', async () => {
-  const { item, tools, session, authorizeItem, read, managed } = await sessionFixture();
-  const { attempt } = session;
+// Publish a native result in the isolated workspace, including the reader's input and output records.
+async function nativeExport(
+  { agentBaseDir, dataRoot, attempt, input }: Parameters<StandaloneItemSessionReader>[0],
+): Promise<StandaloneItemSessionCall> {
+  const { assignedAgentId, sessionId } = attempt;
+  const buildId = 'b'.repeat(32);
+  const owner = { version: 1, sessionId, entryId: 'engine3d', projectId: 'project' };
+  const source = { originalName: input.displayName, inputArtifactId: 'drawing', sha256: `sha256:${input.digest}` };
+  const registry = path.join(dataRoot, 'agents', owner.entryId);
+  const viewer = path.join(agentBaseDir, 'viewer', sessionId);
+  await Promise.all([viewer, path.join(registry, 'current-inputs'), path.join(registry, 'input-registry')]
+    .map(dir => mkdir(dir, { recursive: true })));
+  await writeFile(path.join(registry, 'current-inputs', `${sessionId}.json`),
+    JSON.stringify({ version: 1, inputArtifactId: source.inputArtifactId }));
+  await writeFile(path.join(registry, 'input-registry', 'drawing.json'),
+    JSON.stringify({ ...owner, ...source, byteLength: input.bytes }));
+  async function deliver(kind: 'glb' | 'step'): Promise<Record<string, string | number>> {
+    const artifactId = `candidate-${buildId}${kind === 'step' ? '-step' : ''}`;
+    const fileName = `${artifactId}.${kind}`;
+    const record = {
+      kind, buildId, artifactId, projectId: owner.projectId, operationId: 'export', status: 'unverified_candidate',
+      byteLength: kind.length, sha256: `sha256:${digest(kind)}`,
+      downloadUrl: ['/api/sandbox/apps/agents', assignedAgentId, 'viewer', sessionId, fileName].join('/'),
+    };
+    const folder = path.join(dataRoot, 'projects', owner.projectId, owner.entryId, 'candidates', buildId, artifactId);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'artifact.json'), JSON.stringify({ ...owner, ...record, fileName }));
+    await writeFile(path.join(folder, fileName), kind);
+    await link(path.join(folder, fileName), path.join(viewer, fileName));
+    return record;
+  }
+  const audit = { build_id: buildId, status: 'review_requested', source_sha256: input.digest,
+    glb_sha256: digest('glb'), step_sha256: digest('step') };
+  const details = {
+    ok: true, source, operationReceipt: { replayed: false },
+    workflow: { result: { build_id: buildId, quality_audit: audit, visual_review: { status: 'pending' } } },
+    deliverables: { glb: await deliver('glb'), step: await deliver('step') },
+  };
+  return { toolName: native, callId: 'export', isError: false, details };
+}
+
+it.each(['a.dxf', 'b.dxf'])('ACB8-T5 authorizes the group but accepts only its frozen primary as native source (%s)', async name => {
+  const { item, tools, session, authorizeItem, read, managed, create } = await sessionFixture('reader');
+  const { attempt, input, agentBaseDir } = session;
   const scope = { ...attempt, toolCallId: 'session-input' };
-  authorizeItem.mockImplementation(async current => ({
-    scope: current, inputRoot: session.dataRoot, relativePath: 'first', inputBytes: 4, primaryName: 'first',
-    additionalFiles: [{ relativePath: 'second', displayName: 'second', bytes: 4, digest: digest('more') }],
-  }));
-  expect((await item.authorize(scope, 'execute', signal))?.additionalFiles).toHaveLength(1);
-  await writeFile(tools, declaration(native, ''));
-  expect(await item.authorize(scope, 'execute', signal)).toBeNull();
-  expect(await read(session)).toBeNull();
+  // Identical bytes must not let the assistant use the second name as the original.
+  const group = {
+    inputRoot: session.dataRoot, relativePath: 'a.dxf', inputBytes: 4, primaryName: 'a.dxf',
+    additionalFiles: [{ relativePath: 'b.dxf', displayName: 'b.dxf', bytes: 4, digest: input.digest }],
+  };
+  authorizeItem.mockImplementation(async current => ({ ...group, scope: current }));
+  expect(await item.authorize(scope, 'execute', signal)).toMatchObject(group);
+  for (const file of [tools, path.join(agentBaseDir, 'Tool.md')]) { await writeFile(file, declaration(native, '')); }
+  expect(await item.authorize(scope, 'execute', signal)).toMatchObject(group);
+  expect(await item.authorize({ ...scope, executionMode: undefined }, 'execute', signal)).toBeNull();
+  input.displayName = name;
+  const call = await nativeExport(session);
+  session.calls.push(call);
+  const result = await read(session);
+  if (name === group.primaryName) {
+    expect(result?.expectedFiles).toEqual(['model.glb', 'model.step', 'quality.json']);
+    const quality = Buffer.concat(await Array.fromAsync(result!.files[2]!.read()));
+    expect(JSON.parse(quality.toString())).toMatchObject({ displayName: group.primaryName, digest: attempt.digest });
+    const { toolName, callId, buildId } = result!.source;
+    const detailsDigest = digest(JSON.stringify(call.details));
+    const proof = { toolName, callId, detailsDigest };
+    const receipt: StandaloneItemScope = { ...attempt, toolCallId: callId, sessionResult: {
+      toolName, buildId, detailsDigest, files: [
+        { ...proof, displayName: 'model.glb' }, { ...proof, displayName: 'model.step' }, { ...proof, displayName: 'quality.json' },
+      ],
+    } };
+    expect(await item.authorize(receipt, 'submit', signal)).toMatchObject(group);
+    const restarted = create().standaloneItemHost;
+    expect(await restarted.authorize(receipt, 'read', signal)).toMatchObject(group);
+    expect(await restarted.authorize({ ...receipt, toolCallId: 'other' }, 'read', signal)).toBeNull();
+    session.calls.push({ ...call, callId: 'failed', isError: true });
+    expect(await read(session)).toBeNull();
+  } else {
+    expect(result).toBeNull();
+  }
   expect(managed).not.toHaveBeenCalled();
 });
 

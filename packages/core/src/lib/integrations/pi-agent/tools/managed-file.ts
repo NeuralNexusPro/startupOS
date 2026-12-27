@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { containsPrivateBoardInputs, isPrivateBoardInput } from "./managed-board-inputs";
-import { checkWorkerWrite } from "./worker-inputs";
+import { checkWorkerRead, checkWorkerWrite, workerDelivery } from "./worker-inputs";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
 import type { ResolvedToolPath } from "./path-utils";
@@ -18,7 +18,7 @@ export class FileVersionConflict extends Error {
 const observations = new WeakMap<object, Map<string, string>>();
 
 function observedVersions(): Map<string, string> {
-	const owner = currentToolCall()?.lifetime ?? getToolContext();
+	const owner = currentToolCall()?.lifetime ?? workerDelivery() ?? getToolContext();
 	let versions = observations.get(owner);
 	if (!versions) {
 		versions = new Map();
@@ -46,7 +46,9 @@ async function canonicalPath(file: string): Promise<string> {
 }
 
 export async function canonicalToolPath(target: ResolvedToolPath): Promise<string> {
+	checkWorkerRead(target.fullPath);
 	const [file, boundary] = await Promise.all([canonicalPath(target.fullPath), canonicalPath(target.boundary)]);
+	if (workerDelivery() && file !== target.fullPath) throw new Error("交付目录不允许使用路径别名");
 	const relative = path.relative(boundary, file);
 	if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
 		throw new Error("Invalid path: symlink escapes tool boundary");
@@ -71,6 +73,10 @@ export function managedFileVersion(stat: BigIntStats): string {
 async function inspect(file: string) {
 	try {
 		const stat = await fs.stat(file, { bigint: true });
+		const delivery = workerDelivery();
+		if (delivery && (stat.isFile() && stat.nlink !== 1n || !stat.isFile() && delivery.upstreamFiles.includes(file))) {
+			throw new Error("交付文件类型或链接无效");
+		}
 		if (currentToolCall()?.context.isolated && stat.isFile() && stat.nlink !== 1n) throw new Error("Invalid item link");
 		return { stat, version: managedFileVersion(stat) };
 	} catch (error) {
@@ -111,7 +117,7 @@ function overlaps(first: string, second: string): boolean {
 }
 
 async function replaceFile(
-	file: string, content: string, mode: number | undefined, check: () => void, beforeCommit: () => Promise<void>,
+	file: string, content: string | Uint8Array, mode: number | undefined, check: () => void, beforeCommit: () => Promise<void>,
 ): Promise<void> {
 	check();
 	const dir = path.dirname(file);
@@ -130,14 +136,21 @@ async function replaceFile(
 		}
 		await beforeCommit();
 		check();
-		await fs.rename(temporary, file);
+		if (workerDelivery() && mode === undefined) {
+			// Exclusive publication prevents two writers from silently replacing a new member.
+			await fs.link(temporary, file);
+			await fs.unlink(temporary);
+		} else {
+			await fs.rename(temporary, file);
+		}
 	} catch (error) {
 		await fs.rm(temporary, { force: true });
 		throw error;
 	}
 }
 
-type Change = "delete" | ((file: { exists: boolean; read: () => Promise<string> }) => Promise<string> | string);
+type Contents = string | Uint8Array;
+type Change = "delete" | ((file: { exists: boolean; read: () => Promise<string> }) => Promise<Contents> | Contents);
 
 export function changeManagedFile(
 	target: ResolvedToolPath,
@@ -173,6 +186,7 @@ export function changeManagedFile(
 			const check = () => {
 				signal?.throwIfAborted();
 				currentToolCall();
+				checkWorkerWrite(file);
 			};
 			const beforeCommit = async () => {
 				if (await canonicalToolPath(target) !== file || (await inspect(file)).version !== version) {

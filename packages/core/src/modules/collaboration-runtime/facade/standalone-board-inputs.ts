@@ -1,8 +1,12 @@
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { Type } from '@sinclair/typebox';
 import type { AgentTool } from '@originos/pi-agent-adapter';
 
 import type { BoardAttachment } from '../../../lib/features/agent-collaboration';
 import { imageMime } from '../../../lib/integrations/pi-agent/chat-images';
+import { changeManagedFile } from '../../../lib/integrations/pi-agent/tools/managed-file';
+import { workerDelivery } from '../../../lib/integrations/pi-agent/tools/worker-inputs';
 
 export interface StandaloneBoardInputs {
   readonly attachments: readonly BoardAttachment[];
@@ -10,6 +14,37 @@ export interface StandaloneBoardInputs {
 }
 
 export const boardReaderName = 'read_board_attachment';
+export const boardCopyName = 'copy_board_attachment';
+
+const copyParameters = Type.Object({
+  number: Type.Integer({ minimum: 1, description: '本次附件序号，从 1 开始' }),
+  relativePath: Type.String({ minLength: 1, description: '本轮交付目录下的目标文件相对路径，使用实际编号' }),
+}, { additionalProperties: false });
+
+/** Copy the original bytes through the same live reader and write fence as a regular delivery. */
+export function boardCopy(inputs: StandaloneBoardInputs, name: string): AgentTool<typeof copyParameters> {
+  return {
+    name, label: '复制本次附件', description: '按序号原样复制附件到本轮约定位置，不转码、不覆盖。', parameters: copyParameters,
+    async execute(_callId, { number, relativePath }, signal) {
+      const receipt = inputs.attachments[number - 1];
+      const delivery = workerDelivery();
+      if (!Number.isSafeInteger(number) || !receipt || typeof relativePath !== 'string'
+        || !delivery?.allows(relativePath)) throw new TypeError('附件序号或交付位置无效');
+      const target = {
+        fullPath: path.join(delivery.directory, relativePath), boundary: delivery.directory, displayPath: relativePath,
+      };
+      await changeManagedFile(target, signal, 'missing', async () => {
+        const bytes = await inputs.read(receipt.id);
+        if (bytes.length !== receipt.size || createHash('sha256').update(bytes).digest('hex') !== receipt.sha256) {
+          throw new Error('附件版本不一致');
+        }
+        return bytes;
+      });
+      const details = { number, relativePath, size: receipt.size };
+      return { content: [{ type: 'text', text: `已原样复制附件 ${number} 到 ${relativePath}` }], details };
+    },
+  };
+}
 
 const parameters = Type.Object({
   number: Type.Integer({ minimum: 1, description: '本次附件序号，从 1 开始' }),

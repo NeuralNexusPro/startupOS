@@ -10,7 +10,10 @@ import {
   prepareStandaloneBatchTool, verifyStandaloneBatchReceipt, type StandaloneBatchReceipt, type StandaloneBatchScope,
 } from '../standalone-batch-manifest';
 import { hashJson, type StandaloneItemScope } from '../standalone-item-receipt';
-import { capturePathBatch, checkPathBatch, openPathBatchDirectory, reopenPathBatch } from '../standalone-path-batch';
+import { prepareSessionInputs } from '../standalone-item-tool';
+import {
+  capturePathBatch, checkPathBatch, openPathBatchDirectory, reopenPathBatch, reopenPathBatchItem,
+} from '../standalone-path-batch';
 import { standaloneWorkerSessionId } from '../standalone-worker-attempt';
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -109,7 +112,11 @@ describe('ACB8-T5 按尝试收取路径交付', () => {
       { inputRef: second.inputRef }, { sourceKey: second.sourceKey }, { itemId: second.itemId },
       { digest: sha('fake') }, { userId: 'other' }, { executionMode: undefined }, { runId: 'other' },
       { manifestDigest: sha('fake') }, { batchId: 'other' }, { input: { ...first.input, ref: 'other' } },
-    ]) { expect(() => access.item({ ...first, ...patch })).toThrow(); }
+    ]) {
+      const wrong = { ...first, ...patch };
+      expect(() => access.item(wrong)).toThrow();
+      await expect(reopenPathBatchItem(root, directories, receipt, wrong, signal)).rejects.toThrow();
+    }
   });
 
   it('固定目录仅产生一项，重启后只读冻结文件，不吸收新增成员或相邻目录', async () => {
@@ -219,6 +226,44 @@ describe('ACB8-T5 按尝试收取路径交付', () => {
 });
 
 describe('ACB8-T5 已冻结路径回执重验', () => {
+  it('同一会话取得整组快照，来源仍是按相对路径冻结的首文件', async () => {
+    const extra = await put('models/device_2/sub/notes.txt', 'notes');
+    await put('models/device_2/main.dxf', 'drawing');
+    const sibling = await put('models/device_1/main.dxf', 'other');
+    const receipt = await capture(directories);
+    const scope = itemScope(receipt, 1);
+    await fs.unlink(sibling);
+    const session = await prepareSessionInputs({
+      userId: scope.userId, toolName: scope.toolName,
+      authorize: (claim, _purpose, active) => reopenPathBatchItem(root, directories, receipt, claim, active),
+    }, scope, receipt.manifest.entries[1]!.displayName, signal);
+    try {
+      expect(session.input).toMatchObject({ displayName: 'main.dxf', bytes: 7, digest: sha('drawing') });
+      expect(session.attachments.map(file => file.name)).toEqual(['main.dxf', 'notes.txt']);
+      const contents = await Promise.all(session.attachments.map(async file =>
+        Buffer.concat(await Array.fromAsync(file.read())).toString()));
+      expect(contents).toEqual(['drawing', 'notes']);
+      await session.recheck();
+      await fs.unlink(extra);
+      await expect(session.recheck()).rejects.toThrow();
+    } finally { await session.close(); }
+  });
+
+  it('单项复核只访问本组目录和成员，不探测兄弟项', async () => {
+    const sibling = await put('models/device_1/a.txt', 'same');
+    const primary = await put('models/device_2/a.txt', 'same');
+    const extra = await put('models/device_2/nested/b.txt');
+    const receipt = await capture(directories);
+    const scope = itemScope(receipt, 1);
+    const stat = vi.spyOn(fs, 'lstat');
+    const grant = await reopenPathBatchItem(root, directories, receipt, scope, signal);
+    expect(grant.inputRoot).toBe(path.dirname(primary));
+    const inspected = stat.mock.calls.map(([file]) => file);
+    expect(inspected).toEqual(expect.arrayContaining([primary, extra]));
+    expect(inspected).not.toContain(path.dirname(sibling));
+    expect(inspected).not.toContain(sibling);
+  });
+
   it('拒绝改签后的乱序、错认领和不同原模板，即使展示名与主文件完全相同', async () => {
     await put('文稿/第002章.md', 'A');
     await put('文稿/第010章.md', 'A');
@@ -232,6 +277,7 @@ describe('ACB8-T5 已冻结路径回执重验', () => {
       if (scope === source) { entries.reverse(); }
       const forged = accept({ source: parameters.source, manifest: { ...receipt.manifest, entries } });
       await expect(checkPathBatch(root, files, forged)).rejects.toThrow();
+      await expect(reopenPathBatchItem(root, files, forged, itemScope(forged, 0), signal)).rejects.toThrow();
     }
     await expect(checkPathBatch(root, '文稿/第0${index}章.md', receipt)).rejects.toThrow();
     await expect(checkPathBatch(root, files, { ...receipt, evidenceHash: sha('fake') })).rejects.toThrow();
@@ -268,6 +314,7 @@ describe('ACB8-T5 已冻结路径回执重验', () => {
       await expect(recheck()).rejects.toThrow();
       await expect(checkPathBatch(root, directories, receipt)).rejects.toThrow();
       await expect(reopenPathBatch(root, directories, receipt, signal)).rejects.toThrow();
+      await expect(reopenPathBatchItem(root, directories, receipt, itemScope(receipt, 0), signal)).rejects.toThrow();
     },
   );
 });

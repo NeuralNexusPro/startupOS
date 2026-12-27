@@ -13,12 +13,15 @@ import { isPathCollection } from '../../../lib/features/agent-collaboration/edit
 
 import type { StandaloneItemGrant } from './standalone-item-tool';
 
-interface VerifiedBatch {
-  grant: StandaloneBatchGrant;
-  receipt: StandaloneBatchReceipt;
-  root: string;
-  groups: PathGroup[];
+interface FrozenItem {
+  grant: StandaloneItemGrant;
   recheck(): Promise<void>;
+}
+
+interface FrozenBatch {
+  grant: StandaloneBatchGrant;
+  recheck(): Promise<void>;
+  selectItem(scope: StandaloneItemScope): FrozenItem;
 }
 
 /** Only this leaf is writable by the Worker. The private mapping is its sibling. */
@@ -84,11 +87,23 @@ export async function capturePathBatch(
   }), signal);
 }
 
+function itemGrant(root: string, group: PathGroup, scope: StandaloneItemScope): StandaloneItemGrant {
+  const parent = group.relative.endsWith('/') ? group.relative : path.posix.dirname(group.relative);
+  const inputRoot = path.resolve(root, parent);
+  const [primary, ...additionalFiles] = group.files.map(({ relativePath, bytes, digest }) => ({
+    relativePath: path.posix.relative(parent, relativePath), displayName: path.posix.basename(relativePath), bytes, digest,
+  }));
+  return {
+    scope, inputRoot, relativePath: primary!.relativePath, inputBytes: primary!.bytes,
+    primaryName: primary!.displayName, ...(additionalFiles.length ? { additionalFiles } : {}),
+  };
+}
+
 /** Nothing on disk selects the scope, template or membership on replay. The ledger's
  * verified source and its exact ordered receipt must agree before opening any member. */
-async function reopen(
+async function readFrozenBatch(
   artifactRoot: string, template: string, receipt: StandaloneBatchReceipt, signal: AbortSignal,
-): Promise<VerifiedBatch> {
+): Promise<FrozenBatch> {
   const { input, ...scope } = receipt.source;
   check(input.kind === 'directory' && input.ref.startsWith('paths-'));
   const location = await pathLocation(artifactRoot, scope.sessionId);
@@ -100,13 +115,27 @@ async function reopen(
   const grant = frozenGrant(scope, binding, saved.stamp, groups);
   const expected = await issueReceipt(scope, signal, async () => grant);
   check(isDeepStrictEqual(expected, receipt));
-  const recheck = (): Promise<void> => guarded(async () => {
+  const recheck = (members: PathGroup[]): Promise<void> => guarded(async () => {
     await saved.recheck();
-    await checkMembers(location.files, groups, signal);
+    await checkMembers(location.files, members, signal);
     check((await pathLocation(artifactRoot, scope.sessionId)).identity === location.identity);
   }, signal);
-  await recheck();
-  return { grant, receipt: expected, groups, root: location.files, recheck };
+  return {
+    grant, recheck: (): Promise<void> => recheck(groups),
+    selectItem(item): FrozenItem {
+      signal.throwIfAborted();
+      const { source, manifest, manifestDigest } = expected;
+      const index = manifest.entries.findIndex(row => row.inputRef === item.inputRef);
+      const row = manifest.entries[index];
+      check(row && item.userId === source.userId && item.runId === source.runId
+        && item.executionMode === 'agent-session-v1' && item.manifestDigest === manifestDigest
+        && item.batchId === manifest.batchId && isDeepStrictEqual(item.input, source.input)
+        && row.sourceKey === item.sourceKey && row.digest === item.digest
+        && item.itemId === `item-${hashJson([item.runId, item.workItemId, manifestDigest, row.sourceKey])}`);
+      const group = groups[index]!;
+      return { grant: itemGrant(location.files, group, item), recheck: (): Promise<void> => recheck([group]) };
+    },
+  };
 }
 
 /** Return a metadata-only fence for use under the mutation lock. File bytes are hashed
@@ -114,7 +143,24 @@ async function reopen(
 export async function checkPathBatch(
   artifactRoot: string, template: string, receipt: StandaloneBatchReceipt,
 ): Promise<() => Promise<void>> {
-  return guarded(async () => (await reopen(artifactRoot, template, receipt, new AbortController().signal)).recheck);
+  return guarded(async () => {
+    const batch = await readFrozenBatch(artifactRoot, template, receipt, new AbortController().signal);
+    await batch.recheck();
+    return batch.recheck;
+  });
+}
+
+/** Only for an already accepted, host-confirmed item. Verify the entire frozen receipt,
+ * but only the files belonging to this claim can affect its availability. */
+export async function reopenPathBatchItem(
+  artifactRoot: string, template: string, receipt: StandaloneBatchReceipt, scope: StandaloneItemScope, signal: AbortSignal,
+): Promise<StandaloneItemGrant> {
+  return guarded(async () => {
+    const batch = await readFrozenBatch(artifactRoot, template, receipt, signal);
+    const item = batch.selectItem(scope);
+    await item.recheck();
+    return item.grant;
+  }, signal);
 }
 
 /** Trusted host only. The caller first verifies the current request, plan and confirmed
@@ -123,8 +169,8 @@ export async function reopenPathBatch(
   artifactRoot: string, template: string, receipt: StandaloneBatchReceipt, signal: AbortSignal,
 ): Promise<{ grant: StandaloneBatchGrant; item(scope: StandaloneItemScope): StandaloneItemGrant }> {
   return guarded(async () => {
-    const frozen = await reopen(artifactRoot, template, receipt, signal);
-    const { source, manifest, manifestDigest } = frozen.receipt;
+    const frozen = await readFrozenBatch(artifactRoot, template, receipt, signal);
+    await frozen.recheck();
     const { grant } = frozen;
     return {
       grant: {
@@ -135,26 +181,7 @@ export async function reopenPathBatch(
           return grant.listInputs(active);
         },
       },
-      item(scope: StandaloneItemScope): StandaloneItemGrant {
-        signal.throwIfAborted();
-        const index = manifest.entries.findIndex(row => row.inputRef === scope.inputRef);
-        const row = manifest.entries[index];
-        check(row && scope.userId === source.userId && scope.runId === source.runId
-          && scope.executionMode === 'agent-session-v1' && scope.manifestDigest === manifestDigest
-          && scope.batchId === manifest.batchId && isDeepStrictEqual(scope.input, source.input)
-          && row.sourceKey === scope.sourceKey && row.digest === scope.digest
-          && scope.itemId === `item-${hashJson([scope.runId, scope.workItemId, manifestDigest, row.sourceKey])}`);
-        const group = frozen.groups[index]!;
-        const parent = group.relative.endsWith('/') ? group.relative : path.posix.dirname(group.relative);
-        const inputRoot = path.resolve(frozen.root, parent);
-        const [primary, ...additionalFiles] = group.files.map(({ relativePath, bytes, digest }) => ({
-          relativePath: path.posix.relative(parent, relativePath), displayName: path.posix.basename(relativePath), bytes, digest,
-        }));
-        return {
-          scope, inputRoot, relativePath: primary!.relativePath, inputBytes: primary!.bytes,
-          primaryName: primary!.displayName, ...(additionalFiles.length ? { additionalFiles } : {}),
-        };
-      },
+      item: scope => frozen.selectItem(scope).grant,
     };
   }, signal);
 }

@@ -101,6 +101,9 @@ function manifestDigest(manifest: StandaloneBatchManifest, input: StandaloneBatc
 export function standaloneBatchEvidence(receipt: Pick<StandaloneBatchReceipt, 'source' | 'manifest' | 'manifestDigest'>): string {
   const { entries, exclusions } = receipt.manifest;
   const binding = hash(JSON.stringify([receipt.source, receipt.manifestDigest]));
+  if (receipt.source.toolCallId === `paths-${receipt.source.sessionId}`) {
+    return `已按交付路径核验本轮产物，共 ${entries.length} 项。\n回执摘要 ${binding}`;
+  }
   return `分发清单已提交，有效输入 ${entries.length} 项，排除 ${exclusions.length} 项。\n回执摘要 ${binding}`;
 }
 

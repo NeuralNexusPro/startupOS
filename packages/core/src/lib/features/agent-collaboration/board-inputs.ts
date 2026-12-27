@@ -66,11 +66,16 @@ async function current(file: string) {
   return identity(await statCanonicalFile(file));
 }
 
-/** Bound each read before allocation. Compare both the opened inode and its name across the read. */
-async function read(file: string, receipt?: BoardAttachment, expected?: string) {
+async function checkVersion(file: string, receipt?: BoardAttachment, expected?: string) {
   const stat = await statCanonicalFile(file);
   const version = identity(stat);
   check((!expected || version === expected) && stat.size > 0n && (!receipt || stat.size === BigInt(receipt.size)));
+  return stat;
+}
+
+/** Bound each read before allocation. Compare both the opened inode and its name across the read. */
+async function read(file: string, receipt?: BoardAttachment, expected?: string) {
+  const stat = await checkVersion(file, receipt, expected);
   const bytes = await readVerifiedFile(file, stat, receipt ? maxBoardFileBytes : 16 * 1024);
   if (receipt) check(digest(bytes) === receipt.sha256);
   return bytes;
@@ -200,18 +205,31 @@ export async function prepareBoardInputs(
   });
 }
 
+async function pinnedInputs(input: BoardLaunchRequest, root: string, runId: string) {
+  const attachments = input.attachments;
+  check(attachments && runId === `run-board-${input.requestId}`);
+  const folder = await directory(root, [input.definitionId, 'runs', runId, 'inputs']);
+  const pins = await loadPins(path.join(path.dirname(folder), 'board-inputs.json'), boardRequestDigest(input), attachments.length);
+  return attachments.map((receipt, i) => ({
+    file: path.join(folder, boardAttachmentFileName(receipt)), receipt: { ...receipt }, version: pins[i]!,
+  }));
+}
+
+/** Inspect the frozen request and file identities without opening attachments or issuing a reader. */
+export async function checkBoardInputVersions(input: BoardLaunchRequest, root: string, runId: string) {
+  await guarded(async () => {
+    for (const { file, receipt, version } of await pinnedInputs(input, root, runId)) {
+      await checkVersion(file, receipt, version);
+    }
+  });
+}
+
 /** The caller has checked the frozen request. The returned reader accepts only one of its IDs. */
 export async function openBoardInputs(input: BoardLaunchRequest, root: string, runId: string) {
   return guarded(async () => {
-    const attachments = input.attachments;
-    check(attachments && runId === `run-board-${input.requestId}`);
-    const folder = await directory(root, [input.definitionId, 'runs', runId, 'inputs']);
-    const pins = await loadPins(path.join(path.dirname(folder), 'board-inputs.json'), boardRequestDigest(input), attachments.length);
     const allowed = new Map<string, () => Promise<Buffer>>();
-    for (const [i, receipt] of attachments.entries()) {
-      const file = path.join(folder, boardAttachmentFileName(receipt));
-      const snapshot = { ...receipt };
-      const load = () => read(file, snapshot, pins[i]);
+    for (const { file, receipt, version } of await pinnedInputs(input, root, runId)) {
+      const load = () => read(file, receipt, version);
       await load();
       allowed.set(receipt.id, load);
     }

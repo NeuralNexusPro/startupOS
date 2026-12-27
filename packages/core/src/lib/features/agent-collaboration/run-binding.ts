@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
 import { boardInputMode, hasBoardFileSource } from './board-attachment';
-import { checkBoardInputPaths, openBoardInputs, prepareBoardInputs } from './board-inputs';
+import { checkBoardInputPaths, checkBoardInputVersions, openBoardInputs, prepareBoardInputs } from './board-inputs';
 import {
   BoardRequestConflictError, boardRequestDigest, createOnce, normalizeBoardRequest,
   readBoardRequestIndex, requestFile, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
@@ -94,7 +94,13 @@ export async function prepareBoardRunBinding(
       throw new BoardRequestConflictError();
     }
     const binding = await loadRunBinding(definitionId, index.runId, root, { capabilities });
-    if (binding) return { binding, replayed: true };
+    if (binding) {
+      // A launch replay must verify the originals even if the first delivery has not been submitted yet.
+      if (attachments && binding.plan.levels.flat().some(step => isPathCollection(step.artifactPath))) {
+        await openBoardInputs(input, root, runId);
+      }
+      return { binding, replayed: true };
+    }
   }
   if (attachments) await checkBoardInputPaths(input, root, runId);
   const plan = await buildRunPlan(definitionId, version, root, agents, capabilities);
@@ -185,6 +191,14 @@ async function verifyBoardRequest(binding: AgentCollaborationRunBinding, root: s
     || index.version !== version || index.digest !== digest) {
     if (request.attachments !== undefined) throw new TypeError('看板请求与运行绑定不一致');
     throw new Error('看板请求与运行绑定不一致');
+  }
+}
+
+/** The caller has verified this binding. Checking its uploads grants no Worker access. */
+export async function checkBoardRunInputVersions(binding: AgentCollaborationRunBinding, root = getDataRoot()) {
+  const { boardRequest, definitionVersion: version, scope: { definitionId }, runId } = binding;
+  if (boardRequest?.attachments) {
+    await checkBoardInputVersions({ ...boardRequest, definitionId, version }, root, runId);
   }
 }
 
