@@ -1,6 +1,6 @@
 # ACB.8 测试矩阵
 
-**状态** 平台用例 C1–C6 已通过本地联合验收。见[验收标准](requirements.md)及本页的本机助手兼容性记录。
+**状态** 平台用例 C1–C6 及编号交付路径 C13–C15 已通过本地联合验收。见[验收标准](requirements.md)及本页的本机助手兼容性记录。
 
 ## ACB8-T3 补充用例
 
@@ -192,7 +192,7 @@ pnpm --dir packages/web exec vitest run src/components/os/task-board src/service
 
 **人工核验边界**　受控模型消息和历史文件核验无法证明在线模型能完成任意图纸。正式启用前，由受信安装者在测试环境核对并安装 V2 授权，在新运行中提交两张同名不同内容的测试图。先回答其中一项并核对另一项仍可独立交付，再核对各自会话、构建、审核结论和最终报告。重启时确认已完成项不重发。生产授权与旧运行未作迁移。未执行原任务，亦未改变模型预算或助手的审图规则。
 
-## ACB8-T5 验证目标（待实施）
+## ACB8-T5 本地验收
 
 使用临时数据根、普通上游会话、同名不同内容的文件及旧版冻结样本。
 
@@ -202,7 +202,7 @@ pnpm --dir packages/web exec vitest run src/components/os/task-board src/service
 | C14 / AC14 | 一份附件拆成多份，按 002、10 的数字顺序执行。一个目录两份文件均交给同一会话，其他会话不可见。空目录、重复编号、链接及无匹配不触发下游 |
 | C15 / AC15 | 旧文件与清单回归。模拟重放、审批、重启、替换文件及跨项访问。只恢复原有集合，新文件不增加任务 |
 
-执行 `pnpm --dir packages/core exec vitest run agent-collaboration standalone`、`pnpm --dir packages/desktop exec vitest run local-batch flow-batch collaboration-standalone` 及 `pnpm --dir packages/web exec vitest run task-board chat-input-bar agent-collaborations`。人工核对两节点流程中的目录许可、逐项原生会话和重启回看。自动化不覆盖操作系统真实授权对话框及 CAD 建模质量。
+以下记录区分改动前对照、自动化结果和实机复核范围。
 
 ### ACB8-T5 改动前对照
 
@@ -215,6 +215,36 @@ pnpm --dir packages/web exec vitest run src/components/os/task-board src/service
 | Web 的 agent-collaboration、chat-input-bar、task-board | 30 个文件，447 项通过 |
 | 三包 `tsc --noEmit --pretty false` | Core 本体旧版数据迁移 9 条，Web 会话侧栏测试及结构记忆 2 条，Desktop 无诊断 |
 | 架构与代码风格 | 1,201 个生产文件无架构诊断，自测和导出核对通过。Web lint 0 错误、3,509 条警告 |
+
+### ACB8-T5 集成验证
+
+在临时数据根运行两个节点，使用受控模型回复和测试存储，保留桌面主进程服务、Pi 会话、普通文件工具、运行账本及文件授权。
+
+- **路径配置**　10 组合法路径通过导入、保存、发布和重新加载，7 组非法路径被拒绝。另测无前缀、中文、带括号的父目录、超长数字和重复编号。
+- **分组交接**　一份上传交付两组共三份文件，验收前没有派发。下游各收到自己的材料，尝试读取原始附件或另一组的文件均被拒绝。二进制文件原样复制，审批前换成同长度的文件也会被拒绝。
+- **文件隔离**　另用两组同名模拟图纸，第一组有三份材料，第二组有一份。逐字节核对不同会话中的文件，重名副本避开已有名称。验收后追加的文件未进入会话。复用另一组的文件引用时拒绝读取。
+- **调度和重启**　固定目录将两份原始附件合为一项，编号目录和编号文件分别得到两项和三项。倒序交付六份编号文件，最大并发设为 2，测试模型流的并发峰值为 2。重建主进程服务后重新发起同一请求，没有增加项数或重复执行。
+- **原件读取**　两份同名附件由上游原样复制到一个固定目录。统计发起到执行结束期间对本次运行 `inputs/` 中文件的打开次数，首次集成为 148 次，优化后为 6 次。再查询一次状态由 2 次降至 0 次，仍核验文件归属及版本。该实验只统计打开次数，未测真实大图纸耗时。
+- **原生工具**　模拟原生导出，核对首文件名、字节数、摘要与本次工具证据。拒绝拿同内容的其他成员代替主文件。收到失败导出时不能回退到较早的成功结果。
+- **逐项读取**　首次跨包测试发现，删除已验收目录中的一份辅助文件后，整批文件校验会连带拒绝另一组的完整结果。用例 `127af082` 在修正前失败，在 `d3fc3dd2` 修正后通过。服务就绪后删除 002 组的辅助文件，该组的读取与整批重放均被拒绝。10 组仍能单独授权、查询和下载，核对下载正文无误。模型没有重跑。
+- **启动前缺件**　额外测试在删除同一份文件后再次重建桌面服务。启动时仍须复核全部冻结材料，实测批量服务拒绝就绪，派发暂停，原请求返回 `uncertain`。此时不能通过该服务下载其他组的结果。前述逐项读取适用于已就绪的服务。
+
+#### 验收命令与边界
+
+```bash
+export VITEST_MIN_THREADS=1 VITEST_MAX_THREADS=3
+pnpm --dir packages/core exec vitest run agent-collaboration standalone item-session item-workspace worker-inputs src/lib/integrations/pi-agent/tools/ src/lib/integrations/pi-agent/__tests__/working-directory contract-execution task-board-projection session-presentation-worker-history contract-bound-worker chat-images src/lib/features/services/launcher/
+pnpm --dir packages/desktop exec vitest run src/main
+pnpm --dir packages/web exec vitest run agent-collaboration task-board chat-input-bar agentCollaborationBuilderStore collaboration-composer src/app/api/collaboration/ chat-image
+openspec validate move-batch-policy-to-dispatch-agent --strict
+```
+
+2026-12-27 在 `a98419cb` 对应源码上复验。Core 59 个文件、953 项，Desktop 47 个文件、432 项，Web 35 个文件、483 项。共 141 个文件、1,868 项全部通过。临时目录的补充实验单列，不计入上述数量。
+
+- 各包执行 `tsc --noEmit --pretty false`。Desktop 通过。Core 的 `ontology/legacy-migration.ts` 仍有 9 条，Web 的 `agent-session-sidebar.test.tsx` 和 `structure-memory-markdown.ts` 各 1 条。与 `39f09a0c` 对照，诊断文件、行列和错误码均无变化。
+- `pnpm lint` 为 0 错误、3,509 条既有警告。`pnpm lint:boundaries` 扫描 1,205 个生产文件，无诊断。`node scripts/check-architecture-boundaries.cjs --self-test` 在两个工作目录各通过 51 个用例。`node scripts/expand-core-exports.cjs --verify`、`git diff --check` 及本提案的 OpenSpec 严格校验均通过。
+
+**人工复核**　未调用在线模型、操作系统安全存储或真实 CAD 引擎。可在测试环境发布包含普通分发助手和建模助手的双节点副本，分发步骤填写 `设备-${index}/`，下游使用按需并发。上传一组主图和辅助文件、另一张独立主图，核对分组、会话附件和模型来源，再重启检查已完成结果。真实助手能否正确分组以及实际建模质量仍取决于助手指令、工具与材料。未迁移原助手、已发布流程和历史运行。
 
 ## 通用批量验收
 

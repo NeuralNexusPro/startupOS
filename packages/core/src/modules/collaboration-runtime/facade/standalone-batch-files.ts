@@ -9,9 +9,9 @@ import { readVerifiedFile, sameFileVersion, statCanonicalFile } from '../../../l
 import type { BatchDelivery } from './standalone-batch-ledger';
 import { batchWorkerReceipt, standaloneBatchEvidence } from './standalone-batch-manifest';
 import type { StandaloneBatchCollection } from './standalone-batch-collection';
-import type { StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { StandaloneBatchItem, StandaloneWorkItemState } from './standalone-work-item-plan';
 import { standaloneItemEvidenceRef, type StandaloneItemReceipt } from './standalone-item-receipt';
-import { checkPathBatch } from './standalone-path-batch';
+import { checkFrozenPathFiles } from './standalone-path-batch';
 
 /** Contents are checked outside the ledger lock. Recheck identity/version before committing. */
 type BatchFileCheck = () => Promise<void>;
@@ -96,16 +96,18 @@ export interface CheckedBatchDelivery {
 }
 
 export async function checkBatchFiles(
-  dataRoot: string, definitionId: string, delivery: BatchDelivery, create = false,
+  dataRoot: string, definitionId: string, delivery: BatchDelivery,
+  options: { create: true } | { row?: StandaloneBatchItem } = {},
 ): Promise<CheckedBatchDelivery> {
   const { item, receipt } = delivery;
+  const create = 'create' in options;
   const template = item.artifactPath;
   if (template && isPathCollection(template)) {
     try {
       const base = await fs.realpath(dataRoot);
       const run = getAgentCollaborationRunDirectory(definitionId, receipt.source.runId, base);
       const root = await directory(base, path.relative(base, path.join(run, 'artifacts')), false);
-      const checkFiles = await checkPathBatch(root, template, receipt);
+      const checkFiles = await checkFrozenPathFiles(root, template, receipt, create ? undefined : options.row);
       await directory(root, 'evidence', create);
       const evidence = path.join(root, batchWorkerReceipt(receipt).evidenceRef);
       const checkEvidence = await verifyFile(evidence, standaloneBatchEvidence(receipt), create, true);

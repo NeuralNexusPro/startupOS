@@ -271,10 +271,26 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
   async inspectStandaloneRunWithBinding(
     definitionId: string, runId: string, purpose: CollaborationValidationPurpose = 'inspect-frozen',
   ) {
+    return this.inspectStandaloneSnapshot(definitionId, runId, purpose);
+  }
+
+  /** For item reads and host authorization only. The ledger is replayed in full, but sibling
+   * file availability is not established. Batch replay and mutations use the run inspection. */
+  async inspectStandaloneItemWithBinding(
+    { definitionId, runId, workItemId, itemId }: Omit<StandaloneItemLocator, 'attemptId'>,
+    purpose: CollaborationValidationPurpose = 'inspect-frozen',
+  ) {
+    return this.inspectStandaloneSnapshot(definitionId, runId, purpose, { workItemId, itemId });
+  }
+
+  private async inspectStandaloneSnapshot(
+    definitionId: string, runId: string, purpose: CollaborationValidationPurpose,
+    target?: Pick<StandaloneItemLocator, 'workItemId' | 'itemId'>,
+  ) {
     const binding = await readAgentCollaborationRunBinding(definitionId, runId, this.dataRoot, purpose);
     if (!binding) throw new Error('协作运行绑定不存在');
     const ledger = await this.readStandaloneLedger(binding);
-    await this.checkStandaloneBatchFiles(ledger, binding);
+    await this.checkStandaloneBatchFiles(ledger, binding, target);
     return { binding, ledger };
   }
 
@@ -323,15 +339,27 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     await authorizeBatchRoot(this.batchHost, { source: receipt.source, batchId: receipt.manifest.batchId });
   }
 
-  private async checkStandaloneBatchFiles(snapshot: StandaloneRunLedger, binding: AgentCollaborationRunBinding) {
+  private async checkStandaloneBatchFiles(
+    snapshot: StandaloneRunLedger, binding: AgentCollaborationRunBinding,
+    target?: Pick<StandaloneItemLocator, 'workItemId' | 'itemId'>,
+  ) {
     const checks = new Map<string, CheckedBatchDelivery>();
     const deliveries = verifyStandaloneBatches(snapshot, this.batchOwner);
+    // Only an accepted dispatch can supply a row. Never take a path or inputRef from the caller.
+    const batch = target && snapshot.workItems.find(item => item.id === target.workItemId)?.batch;
+    const row = target && batch?.items.find(item => item.itemId === target.itemId);
+    const source = batch && deliveries.find(({ item }) => item.id === batch.source.workItemId);
+    if (target && (!row || !source || source.item.status !== 'completed'
+      || source.item.machineReceipt?.operationId !== batch?.submissionId)) {
+      throw new Error('逐项读取与已验收的分发清单不一致');
+    }
     // All path deliveries share the same uploads. Check only their ownership and versions once per snapshot.
     if (deliveries.some(({ item }) => isPathCollection(item.artifactPath))) {
       await checkBoardRunInputVersions(binding, this.dataRoot);
     }
     for (const delivery of deliveries) {
-      checks.set(delivery.item.id, await checkBatchFiles(this.dataRoot, snapshot.scope.definitionId, delivery));
+      checks.set(delivery.item.id, await checkBatchFiles(this.dataRoot, snapshot.scope.definitionId, delivery,
+        delivery === source ? { row } : undefined));
     }
     return checks;
   }
@@ -728,13 +756,13 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
     const target = parseStandaloneItemLocator(query);
     const host = this.dependencies.standaloneItemAccess ?? this.itemHost;
     if (!host) throw new Error('缺少逐项文件授权');
-    const ledger = await this.inspectStandaloneRun(target.definitionId, target.runId);
+    const { ledger } = await this.inspectStandaloneItemWithBinding(target);
     const { entry, attempt } = confirmedStandaloneItem(ledger, target);
     const submission = entry.submission;
     if (!submission) throw new Error('该尝试尚未登记产物');
     // A new attempt may have started while hashing a large group or taking the file snapshot.
     const recheck = async () => {
-      const latest = await this.inspectStandaloneRun(target.definitionId, target.runId);
+      const { ledger: latest } = await this.inspectStandaloneItemWithBinding(target);
       const selected = confirmedStandaloneItem(latest, target);
       if (!isDeepStrictEqual(entry, selected.entry)) throw new Error('逐项登记记录已变更');
       await checkItemEvidenceFile(this.dataRoot, submission.receipt, submission.evidenceText);
@@ -1133,7 +1161,7 @@ export class CollaborationExecutionStore implements CollaborationExecutionPort {
       // Only the live, confirmed attempt can issue this receipt. Host reauthorization reads the
       // committed ledger, so it applies on decision and replay, never before first publication.
       if (isPathCollection(item.artifactPath)) await this.checkPathUploads(binding, item);
-      files.set(item.id, await checkBatchFiles(this.dataRoot, input.definitionId, { item, receipt }, true));
+      files.set(item.id, await checkBatchFiles(this.dataRoot, input.definitionId, { item, receipt }, { create: true }));
     }, 'submit');
   }
 

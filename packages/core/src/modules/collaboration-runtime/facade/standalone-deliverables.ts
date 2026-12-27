@@ -105,7 +105,9 @@ async function resolve(
   live();
   const store = standaloneQueryStore(root);
   // Legacy path compatibility lets the board replay text, never authorizes a new file read.
-  const inspect = () => store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
+  const inspect = () => itemId === undefined
+    ? store.inspectStandaloneRunWithBinding(definitionId, runId, 'current')
+    : store.inspectStandaloneItemWithBinding({ definitionId, runId, workItemId, itemId }, 'current');
   const { ledger } = await inspect();
   const item = ledger.workItems.find(entry => entry.id === workItemId);
   requireAccess(item && !ledger.stopRequestedAt);

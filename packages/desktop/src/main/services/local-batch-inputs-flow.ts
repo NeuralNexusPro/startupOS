@@ -98,10 +98,14 @@ async function openReader(root: string) {
 /** Reuse only the read-only Core service. Each authorization needs a fresh verified snapshot. */
 export function createFlowBatchReader() {
   let reader: ReturnType<typeof openReader> | undefined;
-  return async (root: string, definitionId: string, runId: string) => {
+  return async (
+    root: string, definitionId: string, runId: string, target?: Pick<StandaloneItemScope, 'workItemId' | 'itemId'>,
+  ) => {
     const current = await (reader ??= openReader(root));
     check(current.root === root);
-    return current.store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
+    return target
+      ? current.store.inspectStandaloneItemWithBinding({ ...target, definitionId, runId }, 'current')
+      : current.store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
   };
 }
 
@@ -119,7 +123,8 @@ export async function resolveFlowBatchSource(
   const index = await readBoardRequestIndex(requestId, root);
   check(index?.runId === runId && (!('definitionId' in scope) || scope.definitionId === index.definitionId));
   if (purpose) check('itemId' in scope && scope.definitionId === index.definitionId);
-  const { binding, ledger } = await options.readFlow(root, index.definitionId, runId);
+  const target = purpose && 'itemId' in scope ? { workItemId, itemId: scope.itemId } : undefined;
+  const { binding, ledger } = await options.readFlow(root, index.definitionId, runId, target);
   check(binding.boardRequest?.requestId === requestId && binding.definitionVersion === index.version);
   const step = ledger.workItems.find(item => item.id === workItemId);
   check(step && step.assignedAgentId === assignedAgentId);

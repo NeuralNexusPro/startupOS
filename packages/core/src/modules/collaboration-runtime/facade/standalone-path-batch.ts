@@ -12,6 +12,7 @@ import {
 import { isPathCollection } from '../../../lib/features/agent-collaboration/editor';
 
 import type { StandaloneItemGrant } from './standalone-item-tool';
+import type { StandaloneBatchItem } from './standalone-work-item-plan';
 
 interface FrozenItem {
   grant: StandaloneItemGrant;
@@ -20,7 +21,7 @@ interface FrozenItem {
 
 interface FrozenBatch {
   grant: StandaloneBatchGrant;
-  recheck(): Promise<void>;
+  recheck(row?: StandaloneBatchItem): Promise<void>;
   selectItem(scope: StandaloneItemScope): FrozenItem;
 }
 
@@ -115,24 +116,27 @@ async function readFrozenBatch(
   const grant = frozenGrant(scope, binding, saved.stamp, groups);
   const expected = await issueReceipt(scope, signal, async () => grant);
   check(isDeepStrictEqual(expected, receipt));
+  const { source, manifest, manifestDigest } = expected;
+  const groupFor = (item: StandaloneItemScope | StandaloneBatchItem) => {
+    const index = manifest.entries.findIndex(row => row.inputRef === item.inputRef);
+    const row = manifest.entries[index];
+    check(row && item.runId === source.runId && row.sourceKey === item.sourceKey && row.digest === item.digest
+      && item.itemId === `item-${hashJson([item.runId, item.workItemId, manifestDigest, row.sourceKey])}`);
+    return groups[index]!;
+  };
   const recheck = (members: PathGroup[]): Promise<void> => guarded(async () => {
     await saved.recheck();
     await checkMembers(location.files, members, signal);
     check((await pathLocation(artifactRoot, scope.sessionId)).identity === location.identity);
   }, signal);
   return {
-    grant, recheck: (): Promise<void> => recheck(groups),
+    grant, recheck: row => recheck(row ? [groupFor(row)] : groups),
     selectItem(item): FrozenItem {
       signal.throwIfAborted();
-      const { source, manifest, manifestDigest } = expected;
-      const index = manifest.entries.findIndex(row => row.inputRef === item.inputRef);
-      const row = manifest.entries[index];
-      check(row && item.userId === source.userId && item.runId === source.runId
+      check(item.userId === source.userId
         && item.executionMode === 'agent-session-v1' && item.manifestDigest === manifestDigest
-        && item.batchId === manifest.batchId && isDeepStrictEqual(item.input, source.input)
-        && row.sourceKey === item.sourceKey && row.digest === item.digest
-        && item.itemId === `item-${hashJson([item.runId, item.workItemId, manifestDigest, row.sourceKey])}`);
-      const group = groups[index]!;
+        && item.batchId === manifest.batchId && isDeepStrictEqual(item.input, source.input));
+      const group = groupFor(item);
       return { grant: itemGrant(location.files, group, item), recheck: (): Promise<void> => recheck([group]) };
     },
   };
@@ -143,10 +147,18 @@ async function readFrozenBatch(
 export async function checkPathBatch(
   artifactRoot: string, template: string, receipt: StandaloneBatchReceipt,
 ): Promise<() => Promise<void>> {
+  return checkFrozenPathFiles(artifactRoot, template, receipt);
+}
+
+/** Only ledger inspection may scope the file check to a verified, materialized row. */
+export async function checkFrozenPathFiles(
+  artifactRoot: string, template: string, receipt: StandaloneBatchReceipt, row?: StandaloneBatchItem,
+): Promise<() => Promise<void>> {
   return guarded(async () => {
     const batch = await readFrozenBatch(artifactRoot, template, receipt, new AbortController().signal);
-    await batch.recheck();
-    return batch.recheck;
+    const recheck = () => batch.recheck(row);
+    await recheck();
+    return recheck;
   });
 }
 

@@ -5,8 +5,8 @@ import { link, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentTool } from '@originos/pi-agent-adapter';
-import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { getModel, streamSimple, type AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   boardAttachmentFileName, boardRequestDigest, getAgentCollaborationRunDirectory, publishAgentCollaboration, saveAgentCollaboration,
@@ -24,11 +24,18 @@ import { isCapturedStandaloneBatchReceipt, originOSStandaloneWorker, standaloneW
 import { firstClaimId } from '../standalone-batch-handoff';
 import { verifyStandaloneBatches } from '../standalone-batch-ledger';
 import type { StandaloneBatchHost } from '../standalone-batch-manifest';
-import { advanceStandaloneBoardRun, launchStandaloneBoardRun, retryStandaloneTask } from '../standalone-board';
-import { reopenPathBatch } from '../standalone-path-batch';
+import { advanceStandaloneBoardRun, launchStandaloneBoardRun, readStandaloneItemHistory, retryStandaloneTask } from '../standalone-board';
+import { StandaloneBoardHost, StandaloneItemCapacity } from '../standalone-board-host';
+import { readStandaloneDeliverableFile, readStandaloneDeliverables } from '../standalone-deliverables';
+import { readManagedItemSessionResult } from '../standalone-item-session';
+import type { StandaloneItemSessionHost } from '../standalone-item-session-result';
+import { reopenPathBatch, reopenPathBatchItem } from '../standalone-path-batch';
 import { pathDelivery } from '../standalone-path-delivery';
+import { standaloneQueryStore } from '../standalone-worker-session';
 import type { StandaloneRunLedger } from '../standalone-work-item-plan';
 import { installAgent, toolName } from './standalone-batch-fixture';
+
+vi.unmock('@originos/pi-agent-adapter');
 
 const authors = ['writer', 'reader'].map(id => ({ id, agentType: 'assistant' as const }));
 const capabilities = { supportsForEach: true };
@@ -42,18 +49,18 @@ let agentBaseDir: string;
 
 beforeAll(async () => {
   root = await realpath(await mkdtemp(path.join(tmpdir(), 'acb-path-delivery-')));
-  vi.stubEnv('DATA_ROOT', root);
   agentBaseDir = path.join(root, 'agents', 'writer');
   await mkdir(agentBaseDir, { recursive: true });
   await writeFile(path.join(agentBaseDir, 'Agent.md'), '保留普通助手提示词');
 });
 
+beforeEach(() => { vi.stubEnv('DATA_ROOT', root); });
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const id of sessions) removeToolContext(id);
   sessions.clear();
 });
 afterAll(async () => {
-  vi.unstubAllEnvs();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -152,7 +159,117 @@ async function fixture(artifactPath = template, review = false, upload = true) {
     inspect: () => restart().inspectStandaloneRun(definitionId, runId) };
 }
 
+async function completedPathGroups() {
+  const template = '部件/分组_${index}/';
+  const f = await fixture(template);
+  const agent = await f.install([write('部件/分组_002/X.txt'), write('部件/分组_002/Y.txt'), write('部件/分组_10/X.txt')]);
+  await f.execute();
+  const submission = f.submit.mock.calls[0]![0];
+  const output = agent.directory();
+  const artifacts = path.join(f.run, 'artifacts');
+  const itemHost: StandaloneItemSessionHost = {
+    userId: 'default', toolName: 'test-reader', executionMode: 'agent-session-v1',
+    authorize: (scope, _purpose, signal) => reopenPathBatchItem(artifacts, template, submission.batchReceipt!, scope, signal),
+    readSessionResult: readManagedItemSessionResult, isSessionReader: reader => reader === readManagedItemSessionResult,
+  };
+  // Use actual child sessions and write receipts. Only the model stream is scripted.
+  vi.restoreAllMocks();
+  const readerDir = path.join(root, 'agents', 'reader');
+  await mkdir(readerDir, { recursive: true });
+  await writeFile(path.join(readerDir, 'Agent.md'), '评审');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
+  vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
+  vi.mocked(streamSimple).mockImplementation((model, context) => {
+    const done = context.messages.some(m => m.role === 'toolResult');
+    const message = {
+      api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), role: 'assistant',
+      stopReason: done ? 'stop' : 'toolUse', content: done ? [{ type: 'text', text: '已提交' }]
+        : [{ type: 'toolCall', id: 'save', ...write('output/result.md', '评审意见') }],
+      usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+    return {
+      async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; },
+      result: async () => message,
+    } as unknown as AssistantMessageEventStream;
+  });
+  const contracts = new SolutionExecutionContractStore(root);
+  const onError = vi.fn();
+  const host = new StandaloneBoardHost({
+    load: input => contracts.load(input), verifyIntegrity: async value => contracts.verifyIntegrity(value),
+  }, {
+    root, capabilities, capacity: new StandaloneItemCapacity(2), recordItemCompletion: async () => {}, onError,
+    ports: { ...f.ports, resolveIdentity: async () => ({ entryId: 'reader', entryType: 'agent', agentBaseDir: readerDir }) },
+    dependencies: { standaloneBatchHost: f.host, standaloneItemHost: itemHost,
+      inspectStandaloneItemRecovery: async ({ attempt, ownerId }) => ({ attempt, ownerId, state: 'unknown' }) },
+  });
+  try {
+    await host.advance(f.target);
+    await host.drain();
+    expect(onError.mock.calls).toEqual([]);
+  } finally {
+    host.close();
+    await host.drain();
+    const { agentManager } = await import('../../../../lib/features/agent/server');
+    agentManager.destroyAll();
+  }
+  const ledger = await f.inspect();
+  expect(ledger.status).toBe('completed');
+  return { f, output, submission, itemHost, ledger };
+}
+
 describe('ACB8-T5 普通上游按本轮实际交付拆项', () => {
+  it('逐项查询和下载仅复核本组成员，整批重放仍拒绝缺件', async () => {
+    const { f, output, submission, itemHost, ledger } = await completedPathGroups();
+    const [bad, good] = ledger.workItems[1]!.batch!.items.map(row => ({
+      ...f.target, workItemId: row.workItemId, itemId: row.itemId, attemptId: row.workerAttempts!.at(-1)!.attemptId,
+    }));
+    const reader = standaloneQueryStore(root, itemHost);
+    const access = { ...f.target, userId: 'default', standaloneItemAccess: itemHost, authorize: async () => true };
+    const query = { ...f.target, workItemId: good!.workItemId, itemId: good!.itemId };
+    await expect(reader.inspectStandaloneItemWithBinding({ ...query, workItemId: f.item.id })).rejects.toThrow();
+    await expect(reader.inspectStandaloneItemWithBinding({ ...query, itemId: 'item-' + '0'.repeat(64) })).rejects.toThrow();
+
+    await rm(path.join(output, '部件/分组_002/Y.txt'));
+    expect(await reader.readStandaloneItemResult({ ...good!, attemptId: bad!.attemptId })).toEqual({ status: 'unavailable' });
+    expect(await reader.readStandaloneItemResult(bad!)).toEqual({ status: 'unavailable' });
+    expect(await reader.readStandaloneItemResult(good!)).toMatchObject({ status: 'available', current: true });
+    expect(await readStandaloneItemHistory(access, query, root)).toMatchObject({ status: 'available', ordinal: 2 });
+    expect(await readStandaloneDeliverables(access, { ...query, itemId: bad!.itemId }, root)).toEqual({ status: 'unavailable' });
+    const view = await readStandaloneDeliverables(access, query, root);
+    if (view.status !== 'available') throw new Error('完整组无法查看');
+    const download = { ...query, ref: view.files[0]!.ref, purpose: 'download' as const };
+    const result = await readStandaloneDeliverableFile(access, download, root);
+    expect(result.status === 'available' && Buffer.from(result.bytes).toString()).toBe('评审意见');
+
+    await expect(f.inspect()).rejects.toThrow('路径交付');
+    await expect(f.relaunch()).rejects.toThrow('路径交付');
+    await expect(restart(f.host).submitStandaloneDelivery(submission)).rejects.toThrow('路径交付');
+
+    const authorize = vi.fn().mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+      await rm(path.join(output, '部件/分组_10/X.txt'));
+      return true;
+    });
+    expect(await readStandaloneDeliverableFile({ ...access, authorize }, download, root)).toEqual({ status: 'unavailable' });
+    expect(authorize).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['原始附件', '路径快照', '上游证据'] as const)('单项核对仍拒绝缺失的%s', async missing => {
+    const f = await fixture();
+    const agent = await f.install([write('文稿/第1章.md'), write('文稿/第2章.md')]);
+    const ledger = await f.execute();
+    const { workItemId, itemId } = ledger.workItems[1]!.batch!.items[1]!;
+    const inspect = () => f.store.inspectStandaloneItemWithBinding({ ...f.target, workItemId, itemId }, 'current');
+    expect((await inspect()).ledger).toEqual(ledger);
+    const files = {
+      原始附件: f.inputFile!,
+      路径快照: path.join(agent.directory(), '..', 'snapshot.json'),
+      上游证据: path.join(f.run, 'artifacts', ledger.workItems[0]!.workerReceipt!.evidenceRef),
+    };
+    await rm(files[missing]);
+    await expect(inspect()).rejects.toThrow();
+  });
+
   it('只在首步、提交、审批和重放打开原件，查询、逐项认领与反复授权均不读原件', async () => {
     const f = await fixture(template, true);
     await f.install([write('文稿/第1章.md')]);

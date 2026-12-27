@@ -8,11 +8,11 @@
 | ACB8-T2 | 隔离并核对每次执行的输入输出 | [`bind-collaboration-item-artifacts`](../../../../openspec/changes/bind-collaboration-item-artifacts/proposal.md) | [本地联合验收通过](../../../../openspec/changes/bind-collaboration-item-artifacts/tasks.md) | AC4–6 |
 | ACB8-T3 | 逐项复用原生 Agent 会话 | [`reuse-agent-sessions-for-collaboration-items`](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/proposal.md) | [本地集成](../../../../openspec/changes/reuse-agent-sessions-for-collaboration-items/tasks.md) | AC7–9 |
 | ACB8-T4 | 按流程自动装配批量能力 | [通用批量运行](../../../../openspec/changes/generalize-collaboration-batch-execution/proposal.md) | [本地集成](../../../../openspec/changes/generalize-collaboration-batch-execution/tasks.md) | AC10–12 |
-| ACB8-T5 | 交付物路径模板 | [路径模板](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/proposal.md) | [实施中](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/tasks.md) | AC13–15 |
+| ACB8-T5 | 交付物路径模板 | [路径模板](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/proposal.md) | [本地验收通过](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/tasks.md) | AC13–15 |
 
 ## ACB8-T5 输入和清单解耦
 
-按既定接口并行实施编辑器、交付执行、冻结授权和分组会话。保留旧账本，先核验后切换。文件范围、回滚和审查见[设计](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/design.md)。
+编辑器校验路径模板，普通上游会话交付文件，执行端按验收结果固定分组和版本。每组进入独立下游会话。旧清单和普通单文件仍沿用原协议。回归结果见[本地验收](testing.md#acb8-t5-本地验收)。文件范围、回滚和审查见[设计](../../../../openspec/changes/move-batch-policy-to-dispatch-agent/design.md)。
 
 ## ACB8-T4 去掉独立授权
 

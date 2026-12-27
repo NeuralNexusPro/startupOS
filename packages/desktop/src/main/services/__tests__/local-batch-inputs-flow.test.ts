@@ -113,12 +113,23 @@ async function claim(ledger: StandaloneRunLedger, delivery = 'list'): Promise<St
 }
 
 // Capture the real manifest via the Pi tool loop. Only the model, tool implementation and OS vault are stand-ins.
-async function materialize(ledger: StandaloneRunLedger) {
+async function materialize(ledger: StandaloneRunLedger, deliver?: (prompt: string) => Promise<void>) {
   const { agentManager } = await import('@originos/core/lib/features/agent/server');
   const { advanceStandaloneBoardRun } = await import('@originos/core/modules/collaboration-runtime/facade');
   const tools = await controlledTools(root, 0);
   vi.spyOn(agentManager, 'getAgent').mockImplementation(tools.getAgent);
-  vi.spyOn(agentManager, 'getOrCreateAgent').mockImplementation(tools.getOrCreateAgent);
+  vi.spyOn(agentManager, 'getOrCreateAgent').mockImplementation(async (sessionId, agentId) => {
+    const agent = await tools.getOrCreateAgent(sessionId, agentId);
+    if (deliver) {
+      const prompt = agent.prompt.bind(agent);
+      vi.spyOn(agent, 'prompt').mockImplementation(async task => {
+        if (typeof task !== 'string') throw new Error('缺少交付要求');
+        await deliver(task);
+        await prompt(task);
+      });
+    }
+    return agent;
+  });
   const { runId, scope: { definitionId } } = ledger;
   return advanceStandaloneBoardRun(store, { runId, definitionId }, root, {
     resolveIdentity: async item => ({
@@ -534,73 +545,37 @@ describe('ACB8-T4 运行绑定的清单输入', () => {
 });
 
 describe('ACB8-T5 桌面路径交付授权', () => {
-  // Publish and confirm a real board dispatch. Supply the post-acceptance rows at the reader
-  // boundary so these tests cover authorization independently of the upstream model loop.
+  it('路径交付在上游验收前不提供清单授权', async () => {
+    const scope = await claim(await launch('author', directory, undefined, undefined, 'parts/${index}.custom'));
+    expect(await api.authorizeBatch(scope, signal)).toBeNull();
+    expect(await api.authorizeBatch({ ...scope, toolCallId: `paths-${scope.sessionId}` }, signal)).toBeNull();
+  });
+
+  // The producer writes the test files. Core captures the real receipt, accepts the delivery,
+  // and confirms each claim. Never stub the ledger inspection used by Desktop authorization.
   async function delivered(template: string, names: string[]) {
-    const { CollaborationExecutionStore, openPathBatchDirectory, capturePathBatch } =
-      await import('@originos/core/modules/collaboration-runtime/facade');
     const initial = await launch('author', directory, [['list', 'writer'], ['edit', 'reader', 'list', true]], undefined, template);
-    const claimScope = await claim(initial);
-    const dispatch = { ...claimScope, toolCallId: `paths-${claimScope.sessionId}` };
-    expect(await api.authorizeBatch(claimScope, signal)).toBeNull();
-    expect(await api.authorizeBatch(dispatch, signal)).toBeNull();
-    const { runId, scope: { definitionId } } = initial;
-    const artifacts = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'artifacts');
-    const output = await openPathBatchDirectory(artifacts, dispatch.sessionId);
-    for (const name of names) {
-      await fs.mkdir(path.dirname(path.join(output, name)), { recursive: true });
-      await fs.writeFile(path.join(output, name), name);
-    }
-    const receipt = await capturePathBatch(artifacts, template, dispatch, signal);
-    const { manifest, manifestDigest, source } = receipt;
-    const { binding, ledger } = await store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
-    const [upstream, parent] = ledger.workItems;
-    const workItemId = parent!.id;
-    const submissionId = `${dispatch.claimOperationId}:submit`;
-    const now = new Date().toISOString();
-    const scopes = manifest.entries.map(({ sourceKey, inputRef, digest }, i): StandaloneItemScope => ({
-      userId: 'default', definitionId, runId, workItemId, assignedAgentId: parent!.assignedAgentId,
-      itemId: `item-${sha(JSON.stringify([runId, workItemId, manifestDigest, sourceKey]))}`,
-      claimOperationId: `child-claim-${i}`, attemptId: `attempt-${i}`, itemRevision: 1,
-      sessionId: `acb-${sha(`child-${i}`).slice(0, 32)}`, toolName: sessionTool, toolCallId: 'session-input',
-      executionMode: 'agent-session-v1', input: source.input, batchId: manifest.batchId, manifestDigest, sourceKey, inputRef, digest,
-    }));
-    const accepted: StandaloneRunLedger = {
-      ...ledger,
-      operations: [...ledger.operations, {
-        operationId: submissionId, kind: 'submit', workItemId: upstream!.id, batchReceipt: receipt,
-        payloadHash: receipt.evidenceHash, recordedAt: now,
-      }],
-      workItems: [{
-        ...upstream!, status: 'completed', machineReceipt: { operationId: submissionId, checkedAt: now, status: 'accepted' },
-      }, {
-        ...parent!, status: 'running', batch: {
-          submissionId, schemaVersion: 1, manifestDigest, source, batchId: manifest.batchId, exclusions: [],
-          items: scopes.map((scope, i) => ({
-            ...manifest.entries[i]!, itemId: scope.itemId, runId, workItemId, ordinal: i + 1, revision: 1, status: 'running',
-            workerAttempts: [{
-              itemId: scope.itemId, itemRevision: 1, attemptId: scope.attemptId, claimOperationId: scope.claimOperationId,
-              assignedAgentId: scope.assignedAgentId, expectedSessionId: scope.sessionId, confirmedAt: now, claimedAt: now,
-              toolName: sessionTool, executionMode: 'agent-session-v1', ownerId: 'host',
-              leaseExpiresAt: new Date(Date.now() + 60000).toISOString(),
-            }],
-          })),
-        },
-      }],
-    };
-    const reader = vi.spyOn(CollaborationExecutionStore.prototype, 'inspectStandaloneRunWithBinding')
-      .mockResolvedValue({ binding, ledger: accepted });
-    return { dispatch, scopes, output, reader, binding, ledger: accepted, receipt };
+    let output = '';
+    const ledger = await materialize(initial, async prompt => {
+      output = prompt.match(/^本轮交付根目录：(.+)$/m)![1]!;
+      for (const name of names) {
+        await fs.mkdir(path.dirname(path.join(output, name)), { recursive: true });
+        await fs.writeFile(path.join(output, name), name);
+      }
+    });
+    const { scopes, dispatch, batch } = await itemScopes(ledger);
+    const run = getAgentCollaborationRunDirectory(initial.scope.definitionId, initial.runId, root);
+    return { dispatch, scopes, output, batch, ledgerFile: path.join(run, 'ledger.json') };
   }
 
   it('只按冻结顺序重放，不枚举消息目录，不要求旧批次、图纸格式或专用模块', async () => {
     const names = ['parts/10.custom', 'parts/02.custom'];
-    const { dispatch, scopes, output, receipt, reader, binding, ledger } = await delivered('parts/${index}.custom', names);
+    const { dispatch, scopes, output, batch, ledgerFile } = await delivered('parts/${index}.custom', names);
     await fs.writeFile(path.join(output, 'parts/03.custom'), 'added');
     const enumerate = vi.spyOn(fs, 'opendir');
     const service = inputs();
     const grant = (await service.authorizeBatch(dispatch, signal))!;
-    expect(grant.input).toEqual(receipt.source.input);
+    expect(grant.input).toEqual(batch.source.input);
     const listed = await grant.listInputs(signal);
     expect(listed.map(row => row.displayName)).toEqual(['02.custom', '10.custom']);
     expect(JSON.stringify(listed)).not.toContain(root);
@@ -615,9 +590,8 @@ describe('ACB8-T5 桌面路径交付授权', () => {
       .authorizeBatch(dispatch, signal)).toBeNull();
     expect(enumerate).not.toHaveBeenCalled();
     expect(confirmDirectory).not.toHaveBeenCalled();
-    reader.mockResolvedValue({ binding, ledger: {
-      ...ledger, workItems: [{ ...ledger.workItems[0]!, artifactPath: 'parts/0${index}.custom' }, ledger.workItems[1]!],
-    } });
+    const ledger = await fs.readFile(ledgerFile, 'utf8');
+    await fs.writeFile(ledgerFile, ledger.replace('parts/${index}.custom', 'parts/0${index}.custom'));
     expect(await service.authorizeBatch(dispatch, signal)).toBeNull();
     await expect(grant.listInputs(signal)).rejects.toThrow();
     expect(await service.authorizeItem(scopes[0]!, 'submit', signal)).toBeNull();
@@ -644,6 +618,7 @@ describe('ACB8-T5 桌面路径交付授权', () => {
     await fs.writeFile(extra, 'models/1/b');
     for (const purpose of ['execute', 'read', 'submit'] as const) {
       expect(await inputs().authorizeItem(a, purpose, signal)).toBeNull();
+      expect(await inputs().authorizeItem(b, purpose, signal)).toMatchObject({ inputRoot: path.join(output, 'models/2') });
     }
     expect(await inputs().authorizeBatch(dispatch, signal)).toBeNull();
     await expect(grant.listInputs(signal)).rejects.toThrow();
@@ -657,9 +632,14 @@ describe('ACB8-T5 桌面路径交付授权', () => {
     const batch = (await api.authorizeBatch(dispatch, signal))!;
     await fs.unlink(path.join(output, '交付-2/sub/extra'));
     const service = inputs();
+    const stat = vi.spyOn(fs, 'lstat');
     for (const purpose of ['execute', 'submit', 'read'] as const) {
       expect(await service.authorizeItem(scopes[0]!, purpose, signal)).toBeNull();
+      stat.mockClear();
       const grant = await service.authorizeItem(scopes[1]!, purpose, signal);
+      const inspected = stat.mock.calls.map(([file]) => file);
+      expect(inspected).toContain(path.join(output, '交付-10/sub/extra'));
+      expect(inspected).not.toContain(path.join(output, '交付-2'));
       expect(grant).toMatchObject({
         scope: scopes[1], inputRoot: path.join(output, '交付-10'), relativePath: 'a',
         additionalFiles: [{ relativePath: 'sub/extra', digest: sha('交付-10/sub/extra') }],
