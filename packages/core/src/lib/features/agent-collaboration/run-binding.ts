@@ -5,13 +5,14 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
+import { boardInputMode, hasBoardFileSource } from './board-attachment';
+import { checkBoardInputPaths, openBoardInputs, prepareBoardInputs } from './board-inputs';
 import {
   BoardRequestConflictError, boardRequestDigest, createOnce, normalizeBoardRequest,
   readBoardRequestIndex, requestFile, reserveBoardRequest, type BoardAgents, type BoardLaunchRequest,
 } from './board-request';
-import { checkBoardInputPaths, openBoardInputs, prepareBoardInputs } from './board-inputs';
 import { AgentCollaborationValidationError, getPublishedAgentCollaboration } from './definition';
-import { validateDeliveryExecution } from './editor';
+import { isPathCollection, validateDeliveryExecution } from './editor';
 import { buildAgentCollaborationExecutionPlan, type AgentCollaborationExecutionPlan } from './execution-plan';
 
 import type { AgentCollaborationDefinition, CollaborationExecutionCapabilities, CollaborationValidationPurpose } from './types';
@@ -70,6 +71,15 @@ export async function prepareAgentCollaborationRun(
   return binding;
 }
 
+/** Path-based sources receive opaque user instructions. A string never grants local file access. */
+function checkAttachmentSource(message: string, plan: AgentCollaborationExecutionPlan): ReturnType<typeof boardInputMode> {
+  const mode = boardInputMode(plan.levels.flat());
+  if (mode !== 'paths' && hasBoardFileSource(message)) {
+    throw new TypeError('附件不能与输入目录或批次号同时使用');
+  }
+  return mode;
+}
+
 /** Caller serializes this reservation and ledger initialization by request ID. */
 export async function prepareBoardRunBinding(
   request: BoardLaunchRequest, root = getDataRoot(), agents: BoardAgents = listUserAgents(),
@@ -90,7 +100,8 @@ export async function prepareBoardRunBinding(
   const plan = await buildRunPlan(definitionId, version, root, agents, capabilities);
   // The entire ordered set must be recoverable from the run before publishing a locator.
   if (attachments) {
-    await prepareBoardInputs(input, root, runId, plan.levels.flat().some(step => step.execution?.mode === 'forEach'));
+    const mode = checkAttachmentSource(message, plan);
+    await prepareBoardInputs(input, root, runId, mode === 'manifest');
   }
   const replayed = Boolean(index) || !await reserveBoardRequest(input, root);
   if (replayed && !index) {
@@ -146,6 +157,7 @@ async function loadRunBinding(
   const published = await getPublishedAgentCollaboration(definitionId, binding.definitionVersion, root);
   if (!published) { throw new Error('协作运行绑定引用的已发布版本不存在'); }
   verifyFrozenPlan(binding.plan, published, typeof launch === 'string' ? launch : 'current');
+  if (binding.boardRequest?.attachments) { checkAttachmentSource(binding.boardRequest.message, binding.plan); }
   // A board replay can still initialize a ledger, so check the current host before returning it.
   if (typeof launch === 'object') {
     const issues = published.deliveries.flatMap((delivery, index) =>
@@ -176,7 +188,7 @@ async function verifyBoardRequest(binding: AgentCollaborationRunBinding, root: s
   }
 }
 
-/** Only a frozen ordinary root can obtain a reader. Dispatchers use the dedicated manifest host. */
+/** Ordinary and path-based roots read the frozen inputs. Legacy dispatchers use the manifest host. */
 export async function openBoardWorkerInputs(
   definitionId: string, runId: string, deliveryId: string, root = getDataRoot(),
 ) {
@@ -186,10 +198,12 @@ export async function openBoardWorkerInputs(
   const { boardRequest, definitionVersion: version, plan } = binding;
   const steps = plan.levels.flat();
   const target = steps.find(step => step.deliveryId === deliveryId);
-  const dispatcher = steps.some(step => step.execution?.mode === 'forEach' && step.dependsOn.includes(deliveryId));
-  if (!target || target.execution?.mode === 'forEach' || (!dispatcher && target.dependsOn.length)) return;
+  if (!target || target.execution?.mode === 'forEach') { return; }
+  const manifest = !isPathCollection(target.artifactPath)
+    && steps.some(step => step.execution?.mode === 'forEach' && step.dependsOn.includes(deliveryId));
+  if (!manifest && target.dependsOn.length) { return; }
   const read = await openBoardInputs({ ...boardRequest, definitionId, version }, root, runId);
-  if (dispatcher) return;
+  if (manifest) { return; }
   return { attachments, read };
 }
 

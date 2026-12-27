@@ -6,7 +6,7 @@ import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { readVerifiedFile, statCanonicalFile, verifyWrittenFile } from '../../storage';
-import { boardAttachmentFileName, maxBoardFileBytes, validateBoardFile } from './board-attachment';
+import { boardAttachmentFileName, boardInputMode, maxBoardFileBytes, validateBoardFile } from './board-attachment';
 import { boardRequestDigest, requestFile, type BoardLaunchRequest } from './board-request';
 import { getPublishedAgentCollaboration } from './definition';
 import { collaborationIdPattern } from './editor';
@@ -131,7 +131,7 @@ export async function stageBoardAttachment(
     await current(path.join(versions, `v${version}.json`));
     const published = await getPublishedAgentCollaboration(definitionId, version, root);
     check(published?.id === definitionId && published.version === version && published.status === 'published');
-    validateBoardFile(name, data, published.deliveries.some(step => step.execution?.mode === 'forEach'));
+    validateBoardFile(name, data, boardInputMode(published.deliveries) === 'manifest');
     const receipt = { id: randomUUID(), name, size: data.length, sha256: digest(data) };
     const parent = await directory(root, [staging], true);
     await collectExpired(parent);

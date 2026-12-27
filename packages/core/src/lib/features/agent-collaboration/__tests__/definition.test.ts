@@ -166,12 +166,12 @@ describe('协作流文件', () => {
     await expect(publishAgentCollaboration(copy.id, dataRoot, new Set(), { supportsForEach: true })).rejects.toThrow('所选 Agent 不存在');
   });
 
-  it('可转移未连线的按需并发草稿，仍由发布检查要求清单来源', () => {
+  it('可转移未连线的按需并发草稿，仍由发布检查要求上游任务', () => {
     const value = definition();
     value.deliveries[0]!.execution = { mode: 'forEach', maxConcurrency: 1 };
     expect(parseCollaborationFlow(value).deliveries).toEqual(value.deliveries);
     expect(validateAgentCollaboration(value, new Set(['agent-a', 'agent-b']), { supportsForEach: true }))
-      .toContainEqual({ path: 'deliveries[0].dependsOn', message: '请为按需并发节点连接一个清单来源' });
+      .toContainEqual({ path: 'deliveries[0].dependsOn', message: '请为按需并发节点连接一个上游任务' });
   });
 
   it('拒绝错误结构、重复任务、断开的依赖、循环及无效并发配置', () => {

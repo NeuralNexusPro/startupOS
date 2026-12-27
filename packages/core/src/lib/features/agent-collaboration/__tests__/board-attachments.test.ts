@@ -67,9 +67,10 @@ describe('ACB5-T2 F3 看板受控上传', () => {
     expect(normalizeBoardRequest(request)).toStrictEqual(request);
     for (const message of ['目录：“/tmp/input”', '/tmp/work', '输入目录: C:\\input', '批次号：bm-' + 'a'.repeat(24),
       'bm-' + 'a'.repeat(24)]) {
-      expect(() => normalizeBoardRequest({ ...request, message, attachments: [receipt] })).toThrow(TypeError);
+      await expect(prepare({ ...request, message, attachments: [receipt] })).rejects.toThrow('附件不能与输入目录或批次号同时使用');
       expect(normalizeBoardRequest({ ...request, message }).message).toBe(message);
     }
+    expect(await readBoardRequestIndex(request.requestId, root)).toBeNull();
     for (const name of ['../a.pdf', '.hidden.pdf', 'dir\\a.pdf', 'a\n.pdf', '图纸\u202e.pdf', 'a.exe']) {
       await expect(stage(name)).rejects.toThrow(TypeError);
     }
@@ -129,6 +130,68 @@ describe('ACB5-T2 F3 看板受控上传', () => {
     await expect(prepare({ ...request, attachments: [receipt] })).rejects.toThrow(TypeError);
     expect(await readBoardRequestIndex(request.requestId, root)).toBeNull();
     if (change === 'runs') expect(await readdir(path.join(root, 'outside'))).toEqual([]);
+  });
+});
+
+describe('ACB8-T5 编号路径与固定目录的附件授权', () => {
+  const sourceText = '请按下列文字写作\n输入目录：“/原始资料”\n批次号：bm-0123456789abcdef01234567';
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const batch = { definitionId: 'batch', version: 2 };
+  const image = (): Promise<BoardAttachment> => stageBoardAttachment({ ...batch, name: '插图.png', bytes: png }, root);
+
+  it.each(['文稿/第${index}章.md', '文稿/'])('首步读取本次普通附件，不从任务文字推断其他输入 %s', async artifactPath => {
+    const draft = await reviseAgentCollaboration('batch', root);
+    draft.deliveries[0]!.artifactPath = artifactPath;
+    draft.deliveries.push({ ...draft.deliveries[0]!, id: 'last', dependsOn: ['next'], artifactPath: 'summary.md' });
+    await saveAgentCollaboration(draft, root);
+    await publishAgentCollaboration('batch', root, ids, caps);
+    const receipt = await image();
+    const orphan = await image();
+    const input = { ...request, ...batch, attachments: [receipt], message: sourceText };
+    for (const extra of [{ directory: '/tmp' }, { inputDirectory: 'x' }, { batchId: 'bm-1' }]) {
+      await expect(prepare({ ...input, ...extra })).rejects.toThrow('附件不能');
+    }
+    await expect(prepareBoardRunBinding(input, root, agents, { ...caps, permitsBatch: () => false }))
+      .rejects.toThrow('授权');
+    expect(await readBoardRequestIndex(input.requestId, root)).toBeNull();
+    const { binding: { runId, boardRequest } } = await prepare(normalizeBoardRequest(input));
+    expect(boardRequest?.message).toBe(sourceText);
+    expect((await prepare(input)).replayed).toBe(true);
+    for (const id of ['next', 'last', 'unknown']) {
+      expect(await openBoardWorkerInputs('batch', runId, id, root)).toBeUndefined();
+    }
+    const reader = await openBoardWorkerInputs('batch', runId, 'first', root);
+    expect(reader?.attachments).toEqual([receipt]);
+    expect(await reader!.read(receipt.id)).toEqual(png);
+    await expect(reader!.read(orphan.id)).rejects.toThrow(TypeError);
+    await replaceWithCopy(path.join(getAgentCollaborationRunDirectory('batch', runId, root), 'inputs'), receipt);
+    await expect(reader!.read(receipt.id)).rejects.toThrow(TypeError);
+    await expect(openBoardWorkerInputs('batch', runId, 'first', root)).rejects.toThrow(TypeError);
+  });
+
+  it('中间节点的模板不获得首步附件读取权', async () => {
+    const draft = await reviseAgentCollaboration('batch', root);
+    draft.deliveries.unshift({ ...draft.deliveries[0]!, id: 'start' });
+    Object.assign(draft.deliveries[1]!, { dependsOn: ['start'], artifactPath: '${index}.txt' });
+    await saveAgentCollaboration(draft, root);
+    await publishAgentCollaboration('batch', root, ids, caps);
+    const { binding: { runId } } = await prepare({ ...request, ...batch, attachments: [await image()] });
+    expect(await openBoardWorkerInputs('batch', runId, 'start', root)).toBeDefined();
+    expect(await openBoardWorkerInputs('batch', runId, 'first', root)).toBeUndefined();
+  });
+
+  it('含旧清单来源时保持格式和混合来源限制，模板分支不能豁免旧协议', async () => {
+    const draft = await reviseAgentCollaboration('batch', root);
+    draft.deliveries.push({ ...draft.deliveries[0]!, id: 'split', artifactPath: '${index}.md' },
+      { ...draft.deliveries[1]!, id: 'edit', dependsOn: ['split'] });
+    await saveAgentCollaboration(draft, root);
+    await publishAgentCollaboration('batch', root, ids, caps);
+    await expect(image()).rejects.toThrow('批量协作不支持');
+    for (const version of [1, 2]) {
+      const receipt = await stageBoardAttachment({ ...batch, version, name: '材料.md', bytes: Buffer.from('材料') }, root);
+      await expect(prepare({ ...request, ...batch, version, attachments: [receipt], message: sourceText })).rejects.toThrow('附件不能');
+      expect(await readBoardRequestIndex(request.requestId, root)).toBeNull();
+    }
   });
 });
 

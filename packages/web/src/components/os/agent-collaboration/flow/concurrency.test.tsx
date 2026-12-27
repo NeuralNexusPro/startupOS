@@ -116,6 +116,7 @@ describe('协作流 JSON 导入导出', () => {
     original.status = 'published';
     original.version = 3;
     original.name = '三维/建模';
+    original.deliveries[0]!.artifactPath = 'models/device_${index}/';
     original.deliveries[1]!.agentId = 'missing-agent';
     const { saves, versions } = host(original);
     const download = vi.spyOn(downloads, 'downloadAttachment').mockImplementation(() => undefined);
@@ -342,7 +343,7 @@ describe('Flow 检查器执行方式', () => {
     publish();
     const group = source();
     expect(group).toHaveFocus();
-    expect(group).toHaveAccessibleDescription('请为按需并发节点连接一个清单来源');
+    expect(group).toHaveAccessibleDescription('请为按需并发节点连接一个上游任务');
     expect(saves).toHaveLength(0);
     fireEvent.click(button('保存草稿'));
     await waitFor(() => expect(button('检查并发布')).toBeEnabled());

@@ -83,6 +83,57 @@ afterEach(async () => {
 });
 
 describe('ACB.10-C9 Flow 交付物展示方式', () => {
+  it('ACB8-T5 仅直接上游提示编号文件和目录，发布后保持默认展示与原路径', async () => {
+    await mount();
+    select('items');
+    expect(screen.getByText(/可在上游任务/)).toBeVisible();
+    expect(file()).not.toHaveAccessibleDescription(/编号文件/);
+    select('source');
+    const pattern = '文稿/第${index}章.md';
+    expect(file()).toHaveAccessibleDescription(/文稿.*\$\{index\}.*目录.*固定目录只算一项/);
+    for (const path of [pattern, 'models/device_${index}/', 'models/device_002/']) {
+      editPath(path);
+      expect(file()).toHaveAttribute('aria-invalid', 'false');
+      expect(display()).toBeDisabled();
+      expect(display()).toHaveValue('default');
+      expect(display()).not.toHaveAccessibleDescription(/建议/);
+    }
+    await publish();
+    const saved = (await getPublishedAgentCollaboration('reports', 1, root))!.deliveries[0]!;
+    expect(saved.artifactPath).toBe('models/device_002/');
+    expect(saved).not.toHaveProperty('artifactDisplay');
+    select('source');
+    expect(file()).toBeDisabled();
+    expect(file()).toHaveValue(saved.artifactPath);
+  });
+
+  it('ACB8-T5 修改模板保留原展示选择，定位非法表达式和不再连接按需并发的路径', async () => {
+    const user = userEvent.setup();
+    await mount();
+    select('source');
+    await user.selectOptions(display(), 'markdown');
+    editPath('文稿/${index}.md');
+    fireEvent.click(button('检查并发布'));
+    expect(display()).toHaveFocus();
+    expect(display()).toHaveValue('markdown');
+    expect(display()).toHaveAccessibleDescription(/不支持单文件预览/);
+    expect(within(display()).getByRole('option', { name: 'HTML' })).toBeDisabled();
+    await user.selectOptions(display(), 'default');
+    editPath('文稿/${name}.md');
+    expect(file()).toHaveAttribute('aria-invalid', 'true');
+    expect(file()).toHaveAccessibleDescription(/只能使用一个/);
+    editPath('文稿/${index}.md');
+    select('items');
+    await user.selectOptions(screen.getByLabelText('执行方式'), 'once');
+    fireEvent.click(button('检查并发布'));
+    expect(file()).toHaveFocus();
+    expect(file()).toHaveAccessibleDescription(/只能用于按需并发节点的直接上游/);
+    expect(await getPublishedAgentCollaboration('reports', 1, root)).toBeNull();
+    editPath('文稿/第1章.md');
+    expect(display()).toBeEnabled();
+    await publish();
+  });
+
   it('旧 Markdown 和 HTML 只提示格式，修改路径、保存和发布均不补写展示方式', async () => {
     await mount();
     select('source');

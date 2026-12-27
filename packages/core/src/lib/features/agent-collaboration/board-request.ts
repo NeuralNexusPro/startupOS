@@ -6,7 +6,7 @@ import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
-import { boardAttachmentsSchema, hasBoardFileSource } from './board-attachment';
+import { boardAttachmentsSchema } from './board-attachment';
 import { getPublishedAgentCollaboration } from './definition';
 import { collaborationIdPattern } from './editor';
 import { buildAgentCollaborationExecutionPlan } from './execution-plan';
@@ -40,7 +40,8 @@ export function normalizeBoardRequest(input: BoardLaunchRequest): BoardLaunchReq
   if (input.attachments === undefined) return request;
   const attachments = boardAttachmentsSchema.safeParse(input.attachments);
   if (!attachments.success) throw new TypeError('附件引用无效，请重新选择 1 至 100 个文件');
-  if (hasBoardFileSource(message) || 'batchId' in input || 'directory' in input || 'inputDirectory' in input) {
+  // HTTP and IPC normalize before a plan is available. Only the binding can interpret source text.
+  if ('batchId' in input || 'directory' in input || 'inputDirectory' in input) {
     throw new TypeError('附件不能与输入目录或批次号同时使用');
   }
   return { ...request, attachments: attachments.data as BoardAttachment[] };

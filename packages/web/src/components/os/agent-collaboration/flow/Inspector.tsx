@@ -1,6 +1,6 @@
 import { useId } from 'react';
 
-import { isDeliveryArtifactPath, suggestArtifactDisplay } from '@originos/core/lib/features/agent-collaboration/editor';
+import { isPathCollection, suggestArtifactDisplay } from '@originos/core/lib/features/agent-collaboration/editor';
 import { Plus, Trash2, Unlink, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -37,8 +37,34 @@ interface InspectorProps {
 
 const displayLabels: Record<ArtifactDisplay, string> = { default: '默认文件', markdown: 'Markdown', html: 'HTML' };
 
-const ArtifactFields = ({ task, locked, update, pathIssue, displayIssue }: Pick<InspectorProps, 'task' | 'locked' | 'update'> & {
-  pathIssue?: string; displayIssue?: string;
+type ArtifactProps = Pick<InspectorProps, 'task' | 'locked' | 'update'> & { displayIssue?: string };
+
+const DisplayField = ({ task, locked, update, displayIssue }: ArtifactProps): React.JSX.Element => {
+  const id = useId();
+  const { artifactPath = '', artifactDisplay = 'default' } = task;
+  const collection = isPathCollection(artifactPath);
+  const suggestion = !locked && task.artifactDisplay === undefined ? suggestArtifactDisplay(artifactPath) : 'default';
+  return <>
+    <label className="block space-y-1.5"><span>展示方式</span>
+      <select name="artifactDisplay" className={`${inputClass} scroll-mb-20`} value={artifactDisplay}
+        disabled={collection && artifactDisplay === 'default'}
+        aria-invalid={Boolean(displayIssue)} aria-describedby={id}
+        onChange={event => update({ artifactDisplay: event.target.value as ArtifactDisplay })}>
+        {Object.entries(displayLabels).map(([value, label]) =>
+          <option key={value} value={value} disabled={collection && value !== 'default'}>{label}</option>)}
+      </select>
+    </label>
+    <div id={id} className="text-xs leading-4 text-muted-foreground">
+      {displayIssue && <p role="alert" className="text-destructive">{displayIssue}</p>}
+      {suggestion !== 'default' && <p>建议选择 {displayLabels[suggestion]} 预览。</p>}
+      {!displayIssue && collection && <p>编号路径和目录仅支持默认文件展示。</p>}
+      {!collection && <p>此设置仅决定预览方式。内容由 Agent 生成，系统不会自动转换文件。</p>}
+    </div>
+  </>;
+};
+
+const ArtifactFields = ({ task, locked, update, source, pathIssue, displayIssue }: ArtifactProps & {
+  source: boolean; pathIssue?: string;
 }): React.JSX.Element | null => {
   const id = useId();
   const { artifactPath = '', artifactDisplay = 'default' } = task;
@@ -46,32 +72,22 @@ const ArtifactFields = ({ task, locked, update, pathIssue, displayIssue }: Pick<
   const required = artifactDisplay !== 'default' || task.criteria.some(item => item.check === 'artifact_exists');
   const hasFile = required || Boolean(path || displayIssue);
   if (locked && !hasFile) {return null;}
-  const suggestion = !locked && task.artifactDisplay === undefined && isDeliveryArtifactPath(path)
-    ? suggestArtifactDisplay(path) : 'default';
+  const description = [pathIssue && `${id}-path`, source && `${id}-hint`].filter(Boolean).join(' ');
 
   return <div role="group" aria-labelledby={`${id}-heading`}>
     <h4 id={`${id}-heading`} className="font-medium">交付文件</h4>
     <label className="block space-y-1.5"><span>产物相对路径</span>
       <input name="artifactPath" className={`${inputClass} scroll-mb-12`} value={artifactPath} required={required}
         placeholder={required ? '例如：reports/summary.md' : '可选，非文件交付可留空'}
-        aria-invalid={Boolean(pathIssue)} aria-describedby={pathIssue ? `${id}-path` : undefined}
+        aria-invalid={Boolean(pathIssue)} aria-describedby={description || undefined}
         onChange={event => update({ artifactPath: event.target.value }, 'artifactPath')} />
     </label>
     {pathIssue && <p id={`${id}-path`} role="alert" className="text-xs text-destructive">{pathIssue}</p>}
-    {hasFile && <>
-      <label className="block space-y-1.5"><span>展示方式</span>
-        <select name="artifactDisplay" className={`${inputClass} scroll-mb-20`} value={artifactDisplay}
-          aria-invalid={Boolean(displayIssue)} aria-describedby={`${id}-display`}
-          onChange={event => update({ artifactDisplay: event.target.value as ArtifactDisplay })}>
-          {Object.entries(displayLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-      </label>
-      <div id={`${id}-display`} className="text-xs leading-4 text-muted-foreground">
-        {displayIssue && <p role="alert" className="text-destructive">{displayIssue}</p>}
-        {suggestion !== 'default' && <p>建议选择 {displayLabels[suggestion]} 预览。</p>}
-        <p>此设置仅决定预览方式。内容由 Agent 生成，系统不会自动转换文件。</p>
-      </div>
-    </>}
+    {source && <p id={`${id}-hint`} className="text-xs leading-5 text-muted-foreground">
+      用 <code className="font-mono">{'文稿/第${index}章.md'}</code> 匹配编号文件，每个文件算一项，按编号排序。
+      目录以 <code className="font-mono">/</code> 结尾，同一目录内的文件一起处理。固定目录只算一项。
+    </p>}
+    {hasFile && <DisplayField task={task} locked={locked} update={update} displayIssue={displayIssue} />}
   </div>;
 };
 
@@ -88,6 +104,7 @@ export function Inspector({ task, tasks, agents, locked, executionEditor, issues
   const limit = execution?.mode === 'forEach' ? executionEditor?.concurrencyInputs.get(task.id) ?? String(execution.maxConcurrency) : undefined;
   const human = task.criteria.some(item => item.check === 'human');
   const downstream = tasks.filter(item => item.dependsOn.includes(task.id));
+  const source = execution?.mode !== 'forEach' && downstream.some(item => item.execution?.mode === 'forEach' && item.dependsOn.length === 1);
   function setCriteria(criteria: DeliveryCriterion[], group?: string) {
     update({ criteria, requiresHitl: task.requiresHitl || criteria.some(item => item.check === 'human') }, group);
   }
@@ -146,9 +163,11 @@ export function Inspector({ task, tasks, agents, locked, executionEditor, issues
               : <p id={`${id}-limit`} className="text-xs leading-5 text-muted-foreground">
                 每个输入单独执行{limit === String(execution?.maxConcurrency) && `，最多同时处理 ${limit} 项`}。资源不足时可能排队，有空位时自动开始下一项。
               </p>}
+            <p className="text-xs leading-5 text-muted-foreground">可在上游任务的「产物相对路径」中设置编号文件或目录。</p>
           </>}
         </div>
-        <ArtifactFields task={task} locked={locked} update={update} pathIssue={issue('artifactPath')} displayIssue={issue('artifactDisplay')} />
+        <ArtifactFields task={task} locked={locked} update={update} source={source}
+          pathIssue={issue('artifactPath')} displayIssue={issue('artifactDisplay')} />
         <div>
           <div tabIndex={-1} data-field="dependsOn" role="group" aria-label="输入来源" aria-describedby={sourceIssue ? `${id}-source` : undefined}
             className="space-y-1.5 rounded focus:ring-2 focus:ring-ring">

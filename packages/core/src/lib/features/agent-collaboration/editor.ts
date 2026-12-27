@@ -1,18 +1,15 @@
 import { inputSchema, normalizeLayout, parseDeliveryExecution } from './definition-schema';
+import { isDeliveryArtifactPath, isPathCollection, usesCollectionSyntax } from './delivery-path';
+
 import type {
   AgentCollaborationDefinition, ArtifactDisplay, CollaborationDelivery, CollaborationExecutionCapabilities,
   CollaborationFlowData, CollaborationValidationIssue, CollaborationValidationPurpose,
 } from './types';
 
-export { parseDeliveryExecution };
+export { isDeliveryArtifactPath, isPathCollection, parseDeliveryExecution };
+export { matchDeliveryPath } from './delivery-path';
 
 export const collaborationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
-
-/** Reserved runtime directories contain private receipts, not user deliverables. */
-export function isDeliveryArtifactPath(relative: string): boolean {
-  return !/[\\:?#\p{Cc}]/u.test(relative) && !/^(?:\.items|\.batch|evidence)(?:\/|$)/i.test(relative)
-    && !relative.split('/').some(part => !part || part !== part.trim() || part.endsWith('.'));
-}
 
 /** Before display preferences, only automatic file checks constrained paths and reserved their names. */
 function isLegacyCheckedPath(relative: string): boolean {
@@ -118,7 +115,8 @@ export function validateAgentCollaboration(
     add('deliveries', '此流程与本机授权的批量工具或交接顺序不匹配');
   }
   const legacyPaths = purpose === 'inspect-frozen' && definition.status === 'published'
-    && definition.deliveries.every(delivery => delivery.artifactDisplay === undefined);
+    && definition.deliveries.every(delivery =>
+      delivery.artifactDisplay === undefined && !usesCollectionSyntax(delivery.artifactPath?.trim() ?? ''));
   const validPath = legacyPaths ? isLegacyCheckedPath : isDeliveryArtifactPath;
   const artifactPaths = new Set<string>();
   for (const [index, delivery] of definition.deliveries.entries()) {
@@ -141,10 +139,12 @@ export function validateAgentCollaboration(
     const artifactPath = delivery.artifactPath?.trim() ?? '';
     const fileRequired = delivery.criteria.some((criterion) => criterion.check === 'artifact_exists');
     if (fileRequired || preview || (!legacyPaths && artifactPath)) {
-      if (!validPath(artifactPath)) {
+      // The graph check validates collections together with their direct consumers.
+      const collection = usesCollectionSyntax(artifactPath);
+      if (!collection && !validPath(artifactPath)) {
         add(`${prefix}.artifactPath`, preview ? '预览需要安全的产物相对路径' : '自动检查需要安全的产物相对路径');
       } else {
-        if (preview && display !== suggestArtifactDisplay(artifactPath)) {
+        if (!collection && preview && display !== suggestArtifactDisplay(artifactPath)) {
           add(`${prefix}.artifactDisplay`, '展示方式与产物文件扩展名不匹配');
         }
         const key = artifactPath.toLocaleLowerCase();
@@ -181,33 +181,49 @@ export function parseCollaborationFlow(value: unknown): CollaborationFlowData {
   }
   const { name, goal, finalDeliverable, editorLayout } = result.data;
   const deliveries = result.data.deliveries as CollaborationDelivery[];
-  const [issue] = graphIssues(deliveries, false);
+  const [issue] = graphIssues(deliveries, 'import');
   if (issue) throw new Error(issue.message);
   return { name, goal, finalDeliverable, deliveries, editorLayout: normalizeLayout(editorLayout, deliveries) };
 }
 
 /** Published snapshots must have a valid graph even when the reading host cannot run them. */
 export function validateDeliveryGraph(deliveries: readonly CollaborationDelivery[]): CollaborationValidationIssue[] {
-  return graphIssues(deliveries, true);
+  return graphIssues(deliveries, 'published');
 }
 
-function graphIssues(deliveries: readonly CollaborationDelivery[], requireManifest: boolean): CollaborationValidationIssue[] {
+function graphIssues(deliveries: readonly CollaborationDelivery[], mode: 'import' | 'published'): CollaborationValidationIssue[] {
   const issues: CollaborationValidationIssue[] = [];
   const add = (path: string, message: string): void => { issues.push({ path, message }); };
   const ids = new Set<string>();
+  const sources = new Set<string>();
   for (const [index, delivery] of deliveries.entries()) {
     if (!collaborationIdPattern.test(delivery.id) || ids.has(delivery.id)) {
       add(`deliveries[${index}].id`, '交付任务 ID 无效或重复');
     }
     ids.add(delivery.id);
+    if (delivery.execution?.mode === 'forEach' && delivery.dependsOn?.length === 1) {
+      sources.add(delivery.dependsOn[0]!);
+    }
   }
   for (const [index, delivery] of deliveries.entries()) {
+    const path = delivery.artifactPath?.trim() ?? '';
+    if (usesCollectionSyntax(path)) {
+      if (!isPathCollection(delivery.artifactPath)) {
+        add(`deliveries[${index}].artifactPath`, '请填写安全的产物相对路径，只能使用一个 ${index} 编号，目录以 / 结尾');
+      } else if (delivery.execution?.mode === 'forEach' || !sources.has(delivery.id)) {
+        add(`deliveries[${index}].artifactPath`, '编号路径或目录只能用于按需并发节点的直接上游，且上游须执行一次');
+      } else if (delivery.artifactDisplay && delivery.artifactDisplay !== 'default') {
+        add(`deliveries[${index}].artifactDisplay`, '编号路径或目录不支持单文件预览，请选择默认文件');
+      }
+    } else if (mode === 'import' && path && !isDeliveryArtifactPath(path)) {
+      add(`deliveries[${index}].artifactPath`, '请填写安全的产物相对路径');
+    }
     if (!Array.isArray(delivery.dependsOn)) {
       add(`deliveries[${index}].dependsOn`, '依赖的交付任务无效');
       continue;
     }
-    if (requireManifest && delivery.execution?.mode === 'forEach' && delivery.dependsOn.length !== 1) {
-      add(`deliveries[${index}].dependsOn`, '请为按需并发节点连接一个清单来源');
+    if (mode === 'published' && delivery.execution?.mode === 'forEach' && delivery.dependsOn.length !== 1) {
+      add(`deliveries[${index}].dependsOn`, '请为按需并发节点连接一个上游任务');
       continue;
     }
     for (const parent of delivery.dependsOn) {
