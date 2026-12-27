@@ -143,6 +143,7 @@ export {
   type StandaloneBatchInput, type StandaloneBatchManifest, type StandaloneBatchReceipt, type StandaloneBatchScope,
   type StandaloneBatchToolParameters, type StandaloneBatchToolResult,
 } from './standalone-batch-manifest';
+export { openPathBatchDirectory, capturePathBatch, checkPathBatch, reopenPathBatch } from './standalone-path-batch';
 export type {
   StandaloneBatch, StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneWorkItemState,
 } from './standalone-work-item-plan';

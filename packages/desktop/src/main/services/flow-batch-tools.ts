@@ -86,6 +86,14 @@ function manifestHost({ root, current, authorizeBatch }: Options): StandaloneBat
           const lifetime = AbortSignal.any([signal, listSignal]);
           const active = () => { lifetime.throwIfAborted(); check(current()); };
           active();
+          // A path receipt is already sealed by Core. Replaying it must never arm the
+          // old manifest tool or require the dispatcher's optional board adapter.
+          if (grant.input.kind === 'directory' && grant.input.ref.startsWith('paths-')) {
+            check(scope.toolCallId === `paths-${scope.sessionId}`);
+            const rows = await grant.listInputs(lifetime);
+            active();
+            return rows;
+          }
           const agent = await flowAgent(root, scope.assignedAgentId, 'dispatch');
           active();
           const rows = await grant.listInputs(lifetime);
@@ -153,7 +161,8 @@ function itemHost({ root, itemTool, current, authorizeItem, readManagedItemSessi
     const agent = await flowAgent(root, scope.assignedAgentId);
     const declared = candidatePairTools.filter(name => agent.allowed.has(name));
     const approved = declared.filter(name => !agent.disabled.has(name));
-    if (declared.length && (!approved.length || !agent.runtimeModule)) return null;
+    // The dedicated reader proves only one drawing. Never discard the rest of a group.
+    if (declared.length && (!approved.length || !agent.runtimeModule || grant.additionalFiles?.length)) { return null; }
     const inputOnly = purpose === 'execute' && scope.toolCallId === 'session-input'
       || purpose === 'read' && scope.toolCallId === 'resume-input';
     if (scope.sessionResult) {

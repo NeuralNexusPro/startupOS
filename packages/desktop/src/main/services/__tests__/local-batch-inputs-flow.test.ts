@@ -68,7 +68,7 @@ afterEach(async () => {
 type Step = [id: string, agent: string, upstream?: string, forEach?: boolean];
 async function launch(id: string, message = directory, steps: Step[] = [
   ['list', 'writer'], ['edit', 'writer', 'list', true],
-], files?: [name: string, text: string][]) {
+], files?: [name: string, text: string][], dispatchPath?: string) {
   const agents = [...new Set(steps.map(step => step[1]))].map(id => ({ id, agentType: 'assistant' as const }));
   for (const agent of agents) {
     const dir = path.join(root, 'agents', agent.id);
@@ -78,7 +78,7 @@ async function launch(id: string, message = directory, steps: Step[] = [
   await saveAgentCollaboration({
     id, name: id, status: 'draft', goal: '校对', finalDeliverable: '文档',
     deliveries: steps.map(([id, agentId, upstream, each]) => ({
-      id, agentId, title: id, artifactName: id, artifactPath: `output/${id}.json`,
+      id, agentId, title: id, artifactName: id, artifactPath: id === 'list' && dispatchPath ? dispatchPath : `output/${id}.json`,
       dependsOn: upstream ? [upstream] : [], externalInputs: upstream ? [] : ['文档'],
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       requiresHitl: false, notificationConnectorIds: [],
@@ -529,6 +529,124 @@ describe('ACB8-T4 运行绑定的清单输入', () => {
     expect(await fs.readFile(file)).toEqual(old);
     const unavailable = inputs(sessionTool, { ...storage, isAsyncEncryptionAvailable: async () => false });
     expect(await unavailable.authorizeBatch(await claim(await launch('unavailable')), signal)).toBeNull();
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+});
+
+describe('ACB8-T5 桌面路径交付授权', () => {
+  // Publish and confirm a real board dispatch. Supply the post-acceptance rows at the reader
+  // boundary so these tests cover authorization independently of the upstream model loop.
+  async function delivered(template: string, names: string[]) {
+    const { CollaborationExecutionStore, openPathBatchDirectory, capturePathBatch } =
+      await import('@originos/core/modules/collaboration-runtime/facade');
+    const initial = await launch('author', directory, [['list', 'writer'], ['edit', 'reader', 'list', true]], undefined, template);
+    const claimScope = await claim(initial);
+    const dispatch = { ...claimScope, toolCallId: `paths-${claimScope.sessionId}` };
+    expect(await api.authorizeBatch(claimScope, signal)).toBeNull();
+    expect(await api.authorizeBatch(dispatch, signal)).toBeNull();
+    const { runId, scope: { definitionId } } = initial;
+    const artifacts = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'artifacts');
+    const output = await openPathBatchDirectory(artifacts, dispatch.sessionId);
+    for (const name of names) {
+      await fs.mkdir(path.dirname(path.join(output, name)), { recursive: true });
+      await fs.writeFile(path.join(output, name), name);
+    }
+    const receipt = await capturePathBatch(artifacts, template, dispatch, signal);
+    const { manifest, manifestDigest, source } = receipt;
+    const { binding, ledger } = await store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
+    const [upstream, parent] = ledger.workItems;
+    const workItemId = parent!.id;
+    const submissionId = `${dispatch.claimOperationId}:submit`;
+    const now = new Date().toISOString();
+    const scopes = manifest.entries.map(({ sourceKey, inputRef, digest }, i): StandaloneItemScope => ({
+      userId: 'default', definitionId, runId, workItemId, assignedAgentId: parent!.assignedAgentId,
+      itemId: `item-${sha(JSON.stringify([runId, workItemId, manifestDigest, sourceKey]))}`,
+      claimOperationId: `child-claim-${i}`, attemptId: `attempt-${i}`, itemRevision: 1,
+      sessionId: `acb-${sha(`child-${i}`).slice(0, 32)}`, toolName: sessionTool, toolCallId: 'session-input',
+      executionMode: 'agent-session-v1', input: source.input, batchId: manifest.batchId, manifestDigest, sourceKey, inputRef, digest,
+    }));
+    const accepted: StandaloneRunLedger = {
+      ...ledger,
+      operations: [...ledger.operations, {
+        operationId: submissionId, kind: 'submit', workItemId: upstream!.id, batchReceipt: receipt,
+        payloadHash: receipt.evidenceHash, recordedAt: now,
+      }],
+      workItems: [{
+        ...upstream!, status: 'completed', machineReceipt: { operationId: submissionId, checkedAt: now, status: 'accepted' },
+      }, {
+        ...parent!, status: 'running', batch: {
+          submissionId, schemaVersion: 1, manifestDigest, source, batchId: manifest.batchId, exclusions: [],
+          items: scopes.map((scope, i) => ({
+            ...manifest.entries[i]!, itemId: scope.itemId, runId, workItemId, ordinal: i + 1, revision: 1, status: 'running',
+            workerAttempts: [{
+              itemId: scope.itemId, itemRevision: 1, attemptId: scope.attemptId, claimOperationId: scope.claimOperationId,
+              assignedAgentId: scope.assignedAgentId, expectedSessionId: scope.sessionId, confirmedAt: now, claimedAt: now,
+              toolName: sessionTool, executionMode: 'agent-session-v1', ownerId: 'host',
+              leaseExpiresAt: new Date(Date.now() + 60000).toISOString(),
+            }],
+          })),
+        },
+      }],
+    };
+    const reader = vi.spyOn(CollaborationExecutionStore.prototype, 'inspectStandaloneRunWithBinding')
+      .mockResolvedValue({ binding, ledger: accepted });
+    return { dispatch, scopes, output, reader, binding, ledger: accepted, receipt };
+  }
+
+  it('只按冻结顺序重放，不枚举消息目录，不要求旧批次、图纸格式或专用模块', async () => {
+    const names = ['parts/10.custom', 'parts/02.custom'];
+    const { dispatch, scopes, output, receipt, reader, binding, ledger } = await delivered('parts/${index}.custom', names);
+    await fs.writeFile(path.join(output, 'parts/03.custom'), 'added');
+    const enumerate = vi.spyOn(fs, 'opendir');
+    const service = inputs();
+    const grant = (await service.authorizeBatch(dispatch, signal))!;
+    expect(grant.input).toEqual(receipt.source.input);
+    const listed = await grant.listInputs(signal);
+    expect(listed.map(row => row.displayName)).toEqual(['02.custom', '10.custom']);
+    expect(JSON.stringify(listed)).not.toContain(root);
+    expect(await service.authorizeItem(scopes[0]!, 'execute', signal)).toMatchObject({
+      inputRoot: path.join(output, 'parts'), primaryName: '02.custom', relativePath: '02.custom', inputBytes: names[1]!.length,
+    });
+    expect(await service.authorizeBatch({ ...dispatch, toolCallId: 'other' }, signal)).toBeNull();
+    expect(await service.authorizeBatch({ ...dispatch, userId: 'other' }, signal)).toBeNull();
+    expect(await inputs('other').authorizeBatch(dispatch, signal)).toBeNull();
+    expect(await inputs('other').authorizeItem(scopes[0]!, 'read', signal)).toBeNull();
+    expect(await inputs(sessionTool, { ...storage, isAsyncEncryptionAvailable: async () => false })
+      .authorizeBatch(dispatch, signal)).toBeNull();
+    expect(enumerate).not.toHaveBeenCalled();
+    expect(confirmDirectory).not.toHaveBeenCalled();
+    reader.mockResolvedValue({ binding, ledger: {
+      ...ledger, workItems: [{ ...ledger.workItems[0]!, artifactPath: 'parts/0${index}.custom' }, ledger.workItems[1]!],
+    } });
+    expect(await service.authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(grant.listInputs(signal)).rejects.toThrow();
+    expect(await service.authorizeItem(scopes[0]!, 'submit', signal)).toBeNull();
+  });
+
+  it('目录组只给已确认的对应子项，成员替换后撤销批次及各用途授权', async () => {
+    const { dispatch, scopes, output } = await delivered('models/${index}/', ['models/1/a', 'models/1/b', 'models/2/a']);
+    const a = scopes[0]!;
+    const b = scopes[1]!;
+    const grant = (await api.authorizeBatch(dispatch, signal))!;
+    const item = await inputs().authorizeItem(a, 'execute', signal);
+    expect(item).toMatchObject({
+      inputRoot: path.join(output, 'models/1'), primaryName: 'a', relativePath: 'a',
+      additionalFiles: [{ relativePath: 'b', displayName: 'b', bytes: 10, digest: sha('models/1/b') }],
+    });
+    expect((await api.authorizeItem(b, 'execute', signal))!.additionalFiles).toBeUndefined();
+    for (const patch of [
+      { itemId: b.itemId }, { sessionId: b.sessionId }, { claimOperationId: b.claimOperationId },
+      { userId: 'other' }, { assignedAgentId: 'writer' }, { executionMode: undefined },
+      { sourceKey: b.sourceKey, digest: b.digest, inputRef: b.inputRef }, { manifestDigest: sha('wrong') },
+    ]) { expect(await api.authorizeItem({ ...a, ...patch }, 'execute', signal)).toBeNull(); }
+    const extra = path.join(output, 'models/1/b');
+    await fs.rename(extra, `${extra}.original`);
+    await fs.writeFile(extra, 'models/1/b');
+    for (const purpose of ['execute', 'read', 'submit'] as const) {
+      expect(await inputs().authorizeItem(a, purpose, signal)).toBeNull();
+    }
+    expect(await inputs().authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(grant.listInputs(signal)).rejects.toThrow();
     expect(confirmDirectory).not.toHaveBeenCalled();
   });
 });

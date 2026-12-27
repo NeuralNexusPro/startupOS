@@ -15,7 +15,7 @@ import {
 } from './local-batch-inputs-flow';
 
 import type {
-  StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneItemAccess, StandaloneItemGrant,
+  reopenPathBatch, StandaloneBatchCandidate, StandaloneBatchHost, StandaloneBatchScope, StandaloneItemAccess, StandaloneItemGrant,
   StandaloneItemScope,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
@@ -146,23 +146,30 @@ interface Context {
 
 type InputOptions = FlowBatchInputOptions & { readFlow: ReturnType<typeof createFlowBatchReader> };
 type Purpose = Parameters<StandaloneItemAccess['authorize']>[1];
+type PathContext = { pathBatch: Awaited<ReturnType<typeof reopenPathBatch>> };
 
 async function context(
   options: InputOptions, scope: StandaloneBatchScope | StandaloneItemScope, signal: AbortSignal, purpose?: Purpose,
-): Promise<Context> {
+): Promise<Context | PathContext> {
   const { runId } = scope;
   check(scope.userId === 'default');
   signal.throwIfAborted();
   check(await canProtectCompletions(options.storage));
   const root = await fs.realpath(options.root);
   check(root === options.root);
-  const { binding, message, itemAgentIds, dispatchScope, dispatchDeliveryId, multipleSources, receipt } =
+  const { binding, message, itemAgentIds, dispatchScope, dispatchDeliveryId, multipleSources, receipt, template } =
     await resolveFlowBatchSource(root, options, scope, purpose);
-  const { directory, batchId, attachments } = source(message, binding.boardRequest?.attachments);
   const { scope: { definitionId }, definitionVersion } = binding;
   const { assignedAgentId: dispatchAgentId, workItemId: dispatchId } = dispatchScope;
   const itemAgentId = itemAgentIds[0]!;
   check(safePart(dispatchAgentId) && itemAgentIds.every(safePart));
+  if (template) {
+    check(receipt);
+    const { reopenPathBatch } = await import('@originos/core/modules/collaboration-runtime/facade');
+    const artifactRoot = path.join(getAgentCollaborationRunDirectory(definitionId, runId, root), 'artifacts');
+    return { pathBatch: await reopenPathBatch(artifactRoot, template, receipt, signal) };
+  }
+  const { directory, batchId, attachments } = source(message, binding.boardRequest?.attachments);
   // A previously staged attachment names one specific receiving Agent in each session ID.
   if (batchId) check(itemAgentIds.length === 1);
   if (directory) {
@@ -400,7 +407,25 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
 
   const authorizeBatch: StandaloneBatchHost['authorize'] = async (scope, signal) => {
     try {
-      const ctx = await context(options, scope, signal);
+      const resolved = await context(options, scope, signal);
+      if ('pathBatch' in resolved) {
+        const { grant } = resolved.pathBatch;
+        return {
+          ...grant,
+          async listInputs(listSignal): Promise<readonly StandaloneBatchCandidate[]> {
+            const active = AbortSignal.any([signal, listSignal]);
+            try {
+              const now = await context(options, scope, active);
+              check('pathBatch' in now && now.pathBatch.grant.batchId === grant.batchId);
+              return await now.pathBatch.grant.listInputs(active);
+            } catch {
+              active.throwIfAborted();
+              throw new Error('未获准读取本批文件');
+            }
+          },
+        };
+      }
+      const ctx = resolved;
       check(ctx.dispatchId === scope.workItemId);
       const { attempt } = ctx;
       const saved = await load(ctx, storage, signal);
@@ -409,7 +434,7 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
       let first: Promise<void> | undefined;
       async function current(listSignal: AbortSignal) {
         const now = await context(options, scope, listSignal);
-        check(now.binding === ctx.binding && now.attempt === attempt);
+        check(!('pathBatch' in now) && now.binding === ctx.binding && now.attempt === attempt);
         return now;
       }
       async function freeze(listSignal: AbortSignal): Promise<void> {
@@ -458,6 +483,7 @@ export function createFlowBatchInputs(config: FlowBatchInputOptions) {
 
   async function resolveItem(scope: StandaloneItemScope, signal: AbortSignal, purpose: Purpose): Promise<StandaloneItemGrant> {
     const ctx = await context(options, scope, signal, purpose);
+    if ('pathBatch' in ctx) { return ctx.pathBatch.item(scope); }
     const saved = await load(ctx, storage, signal);
     check(saved && scope.input.ref === saved.ref
       && scope.input.kind === ctx.kind && scope.batchId === (ctx.batchId ?? `local-${saved.ref}`));

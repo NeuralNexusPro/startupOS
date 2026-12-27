@@ -142,6 +142,20 @@ it('C11 checks principal, tool and host grant before creating a manifest capabil
   expect(await batch.authorize(scope, signal)).toBeNull();
 });
 
+it('ACB8-T5 replays a sealed path grant without loading or arming the old dispatch tool', async () => {
+  const { batch, scope, invocation, authorizeBatch, tools } = await fixture();
+  await writeFile(tools, declaration(dispatch, 'invalid/board.cjs'));
+  const listInputs = vi.fn(async () => [{ displayName: '1.bin', inputRef: 'paths-item', digest: digest('one') }]);
+  authorizeBatch.mockImplementation(async owner => ({
+    scope: owner, input: { kind: 'directory', ref: 'paths-grant' }, batchId: 'paths-grant', listInputs,
+  }));
+  Object.assign(scope, { toolCallId: `paths-${scope.sessionId}` });
+  const params = await invocation();
+  expect(params.inputs[0]?.displayName).toBe('1.bin');
+  await expect(batch.executionTool!.execute(scope.toolCallId, params, signal)).rejects.toThrow();
+  expect(listInputs).toHaveBeenCalledOnce();
+});
+
 it('C12 runs the declared manifest-only filter without exposing paths or executing the ordinary module', async () => {
   const { batch, board, tools, invocation } = await fixture();
   await writeFile(tools, declaration(dispatch));
@@ -272,6 +286,21 @@ it('C11 routes a clean session to the managed reader, including read, edit, and 
   await expect(Array.fromAsync(result!.files[0]!.read())).rejects.toThrow();
   expect(await item.authorize(receipt, 'read', signal)).toBeNull();
   expect(await read(session)).toBeNull();
+});
+
+it('ACB8-T5 refuses multi-file grants for a dedicated single-drawing reader before dispatch or promotion', async () => {
+  const { item, tools, session, authorizeItem, read, managed } = await sessionFixture();
+  const { attempt } = session;
+  const scope = { ...attempt, toolCallId: 'session-input' };
+  authorizeItem.mockImplementation(async current => ({
+    scope: current, inputRoot: session.dataRoot, relativePath: 'first', inputBytes: 4, primaryName: 'first',
+    additionalFiles: [{ relativePath: 'second', displayName: 'second', bytes: 4, digest: digest('more') }],
+  }));
+  expect((await item.authorize(scope, 'execute', signal))?.additionalFiles).toHaveLength(1);
+  await writeFile(tools, declaration(native, ''));
+  expect(await item.authorize(scope, 'execute', signal)).toBeNull();
+  expect(await read(session)).toBeNull();
+  expect(managed).not.toHaveBeenCalled();
 });
 
 it.each(['user', 'tool', 'mode', 'call', 'file', 'receipt', 'grant', 'late-revocation', 'disabled', 'build', 'extra'])(
