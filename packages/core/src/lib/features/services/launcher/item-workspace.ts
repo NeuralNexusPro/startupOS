@@ -3,7 +3,7 @@ import { constants, promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { composeChatAttachments, parseChatFiles, type ChatFileReference } from '../../../../types/chat-image';
+import { CHAT_FILE_LIMITS, composeChatAttachments, parseChatFiles, type ChatFileReference } from '../../../../types/chat-image';
 import { getAgentsDataDir, getDataRoot } from '../../../paths';
 
 /** Bytes from an already-authorized host snapshot. No source pathname, URL or directory grant. */
@@ -108,14 +108,31 @@ export async function createItemWorkspace(agentId: string) {
   }
 }
 
+/** Flatten only the authorized display names. Keep the primary and every unambiguous name,
+ * including later names which already have a numeric prefix. Never overwrite a sibling. */
+function itemFiles(attachments: readonly ItemSessionAttachment[]): ChatFileReference[] {
+  if (!attachments.length || attachments.length > CHAT_FILE_LIMITS.maxCount) throw new Error('Invalid item attachment count');
+  const key = (name: string) => name.normalize('NFKC').toLowerCase();
+  const original = new Set(attachments.map(file => key(file.name)));
+  const used = new Set<string>();
+  return attachments.map(({ name, bytes, mimeType, digest }) => {
+    if (reserved.has(key(name)) || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('Invalid item attachment');
+    let local = name;
+    if (used.has(key(name))) {
+      let n = 2;
+      do { local = `${n++}-${name}`; }
+      while (used.has(key(local)) || original.has(key(local)));
+    }
+    used.add(key(local));
+    return { name: local, path: local, size: bytes, mimeType };
+  });
+}
+
 export async function stageItemAttachments(
   directory: string, attachments: readonly ItemSessionAttachment[], text: string,
 ) {
-  if (attachments.length < 1 || attachments.length > 2) throw new Error('Expected one item and at most one supplement');
   const versions: Array<() => Promise<void>> = [];
-  const files: ChatFileReference[] = attachments.map(({ name, bytes, mimeType }) => ({
-    name, path: name, size: bytes, mimeType,
-  }));
+  const files = itemFiles(attachments);
   const message = composeChatAttachments(text, files);
   parseChatFiles(files, message.content, message.images);
   // Preserve the display order, but put the primary file last on disk for latest-upload fallback.
@@ -123,8 +140,7 @@ export async function stageItemAttachments(
     const { name, size } = files[i]!;
     const snapshot = attachments[i]!;
     const digest = snapshot.digest;
-    if (reserved.has(name.toLowerCase()) || !/^[a-f0-9]{64}$/.test(digest)
-      || await fs.realpath(directory) !== directory) throw new Error('Invalid item attachment');
+    if (await fs.realpath(directory) !== directory) throw new Error('Invalid item attachment');
     const file = path.join(directory, name);
     const handle = await fs.open(file, 'wx', 0o400);
     try {

@@ -68,8 +68,8 @@ export async function openItemAgentSession(request: ItemAgentSessionRequest) {
     };
     checkBinding();
     return Object.freeze({
-      sessionId, agent, dataRoot, agentBaseDir,
-      /** First turn takes exactly the primary snapshot and optional supplement. Later authorized replies are text-only. */
+      sessionId, agent, dataRoot, agentBaseDir, assertCurrent,
+      /** Only the first turn receives this item's files and optional, separately authorized supplement. */
       async dispatch(text: string, attachments?: readonly ItemSessionAttachment[]) {
         if (phase !== 'new' && phase !== 'ready') throw new Error('Item session unavailable');
         if (phase === 'new' ? !attachments : attachments || !text.trim()) throw new Error('Invalid item turn');

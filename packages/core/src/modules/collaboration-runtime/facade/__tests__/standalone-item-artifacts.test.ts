@@ -15,6 +15,19 @@ import { toolCallId, toolName } from './standalone-batch-fixture';
 import { bytes, collect, definitionId, fixture, root, sha, userId } from './standalone-item-fixture';
 
 describe('ACB.8-C4 逐项执行隔离', () => {
+  it('旧专用工具不能只取首文件或将目录成员当作单独补料', async () => {
+    const f = await fixture(1);
+    const worker = await f.worker(0);
+    const data = Buffer.from('extra');
+    await writeFile(path.join(f.inputRoot, 'A', 'extra.txt'), data);
+    const host = { ...f.host, authorize: async (scope: StandaloneItemScope) => ({
+      ...await f.authorize(scope), primaryName: '01.dwg',
+      additionalFiles: [{ relativePath: 'A/extra.txt', displayName: 'extra.txt', bytes: data.length, digest: sha(data) }],
+    }) };
+    await expect(worker.run({ ...f.ports, host })).rejects.toThrow('逐项');
+    expect(worker.execute).not.toHaveBeenCalled();
+  });
+
   it('宿主内层对话进入原会话，工具私有内容不进入聊天或外层验收', async () => {
     const f = await fixture(1);
     const worker = await f.worker(0);

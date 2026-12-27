@@ -6,7 +6,7 @@ import { IDENTIFIER } from './contract-execution-shared';
 export const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const id = z.string().regex(collaborationIdPattern);
 const operation = z.string().max(256).regex(IDENTIFIER).refine(s => !s.includes('..'));
-const label = z.string().max(255).refine(s => !!s.trim() && !/[\\/:\p{Cc}]/u.test(s) && s !== '.' && s !== '..');
+export const label = z.string().max(255).refine(s => !!s.trim() && !/[\\/:\p{Cc}]/u.test(s) && s !== '.' && s !== '..');
 const opaque = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/).refine(s => !s.includes('..'));
 export const toolId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).refine(s => !/acb-[a-f0-9]{32}/i.test(s));
 export const claimSchema = z.object({
