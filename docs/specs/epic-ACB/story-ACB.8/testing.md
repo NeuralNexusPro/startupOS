@@ -192,6 +192,30 @@ pnpm --dir packages/web exec vitest run src/components/os/task-board src/service
 
 **人工核验边界**　受控模型消息和历史文件核验无法证明在线模型能完成任意图纸。正式启用前，由受信安装者在测试环境核对并安装 V2 授权，在新运行中提交两张同名不同内容的测试图。先回答其中一项并核对另一项仍可独立交付，再核对各自会话、构建、审核结论和最终报告。重启时确认已完成项不重发。生产授权与旧运行未作迁移。未执行原任务，亦未改变模型预算或助手的审图规则。
 
+## ACB8-T5 验证目标（待实施）
+
+使用临时数据根、普通上游会话、同名不同内容的文件及旧版冻结样本。
+
+| 用例 | 操作及预期 |
+|---|---|
+| C13 / AC13 | 自定义中文、嵌套、纯数字及文件后缀模板通过编辑和发布。拒绝越级、绝对路径、错误变量与保留目录 |
+| C14 / AC14 | 一份附件拆成多份，按 002、10 的数字顺序执行。一个目录两份文件均交给同一会话，其他会话不可见。空目录、重复编号、链接及无匹配不触发下游 |
+| C15 / AC15 | 旧文件与清单回归。模拟重放、审批、重启、替换文件及跨项访问。只恢复原有集合，新文件不增加任务 |
+
+执行 `pnpm --dir packages/core exec vitest run agent-collaboration standalone`、`pnpm --dir packages/desktop exec vitest run local-batch flow-batch collaboration-standalone` 及 `pnpm --dir packages/web exec vitest run task-board chat-input-bar agent-collaborations`。人工核对两节点流程中的目录许可、逐项原生会话和重启回看。自动化不覆盖操作系统真实授权对话框及 CAD 建模质量。
+
+### ACB8-T5 改动前对照
+
+基于当前功能分支 `39f09a0c`，Node.js 24.22.2。向临时数据根导入双节点流程并发布，`outputs-${index}/` 在发布时触发产物路径校验。旧版既不能按目录模板提交，也不会按编号创建子任务。
+
+| 范围 | 原有结果 |
+|---|---|
+| Core 的 agent-collaboration、standalone、item-session、item-workspace、worker-inputs | 31 个文件，546 项通过 |
+| Desktop 的 local-batch、flow-batch、collaboration-standalone、collaboration-batch | 5 个文件，154 项通过 |
+| Web 的 agent-collaboration、chat-input-bar、task-board | 30 个文件，447 项通过 |
+| 三包 `tsc --noEmit --pretty false` | Core 本体旧版数据迁移 9 条，Web 会话侧栏测试及结构记忆 2 条，Desktop 无诊断 |
+| 架构与代码风格 | 1,201 个生产文件无架构诊断，自测和导出核对通过。Web lint 0 错误、3,509 条警告 |
+
 ## 通用批量验收
 
 ACB8-T4 覆盖以下场景，沿用 C1–C9 对原生会话、清单和已提交文件的约束。前述桌面手工 V2 安装步骤仅适用于旧版。
