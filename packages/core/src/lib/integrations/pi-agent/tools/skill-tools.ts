@@ -51,6 +51,15 @@ function logToolEnd(ctx: ToolExecutionContext, result: Record<string, unknown>):
 // 工具: 查询可用技能
 // ============================================================================
 
+function sessionSkills() {
+	const context = getToolContext();
+	const cwd = context.isolated ? context.workingDirectory : getDataRoot();
+	if (!cwd) throw new Error("Missing skill root");
+	const skillPaths = (context.isolated ? ["skills", ".skills"] : ["skills"])
+		.map(dir => path.resolve(cwd, dir)).filter(dir => existsSync(dir));
+	return loadSkills({ cwd, includeDefaults: false, skillPaths });
+}
+
 const ListSkillsParamsSchema = Type.Object({}, {
 	description: "无参数 — 仅返回用户安装的技能（data/skills/ 目录）",
 });
@@ -78,13 +87,7 @@ const ListSkillsTool: ToolRegistration = {
 			logToolStart(ctx, params);
 			checkAbort(ctx.signal);
 
-			// 直接访问根目录下的 data/skills/
-			const userSkillsDir = path.resolve(getDataRoot(), "skills");
-			const result = loadSkills({
-				cwd: getDataRoot(),
-				includeDefaults: false,
-				skillPaths: existsSync(userSkillsDir) ? [userSkillsDir] : [],
-			});
+			const result = sessionSkills();
 			const { skills, diagnostics } = result;
 
 			const filtered = skills.filter(skill => !skill.systemManaged);
@@ -178,13 +181,7 @@ const SkillTool: ToolRegistration = {
 
 			const { skill: skillNameOrCode, args } = params;
 
-			// Only load skills from user-installed skills directory: data/skills/
-			const skillUserSkillsDir = path.resolve(getDataRoot(), "skills");
-			const result = loadSkills({
-				cwd: getDataRoot(),
-				includeDefaults: false,
-				skillPaths: existsSync(skillUserSkillsDir) ? [skillUserSkillsDir] : [],
-			});
+			const result = sessionSkills();
 			const { skills } = result;
 
 			// 查找技能（按 name 或 code 匹配）
@@ -233,20 +230,22 @@ const SkillTool: ToolRegistration = {
 			// 软链接：{workingDir}/.skills/{skillCode}/ → {originalBaseDir}
 			const skillsDir = path.join(workingDir, ".skills");
 			const skillLinkPath = path.join(skillsDir, skillCode);
-			const resolvedBaseDir = existsSync(skillLinkPath) ? skillLinkPath : originalBaseDir;
+			const resolvedBaseDir = !toolContext.isolated && existsSync(skillLinkPath) ? skillLinkPath : originalBaseDir;
 
-			// 创建持久化软链接
-			try {
-				if (!existsSync(skillsDir)) {
-					mkdirSync(skillsDir, { recursive: true });
+			// 逐项会话只使用已装载的只读技能，不建立跨目录软链接。
+			if (!toolContext.isolated) {
+				try {
+					if (!existsSync(skillsDir)) {
+						mkdirSync(skillsDir, { recursive: true });
+					}
+					if (!existsSync(skillLinkPath)) {
+						symlinkSync(originalBaseDir, skillLinkPath, "dir");
+						console.error(`[Tool:Skill] Created symlink: ${skillLinkPath} -> ${originalBaseDir}`);
+					}
+				} catch (error) {
+					console.warn(`[Tool:Skill] Failed to create skill symlink:`, error);
+					// 软链接创建失败不影响技能执行，继续
 				}
-				if (!existsSync(skillLinkPath)) {
-					symlinkSync(originalBaseDir, skillLinkPath, "dir");
-					console.error(`[Tool:Skill] Created symlink: ${skillLinkPath} -> ${originalBaseDir}`);
-				}
-			} catch (error) {
-				console.warn(`[Tool:Skill] Failed to create skill symlink:`, error);
-				// 软链接创建失败不影响技能执行，继续
 			}
 
 			// 构建 skill output 目录：workingDir/output/{skillCode}

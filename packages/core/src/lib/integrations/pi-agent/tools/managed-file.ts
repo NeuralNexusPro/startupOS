@@ -1,6 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { constants, promises as fs } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
+import { containsPrivateBoardInputs, isPrivateBoardInput } from "./managed-board-inputs";
+import { checkWorkerWrite } from "./worker-inputs";
 import { getToolContext } from "./context";
 import { currentToolCall, runManagedOperation } from "./execution-scope";
 import type { ResolvedToolPath } from "./path-utils";
@@ -49,6 +51,12 @@ export async function canonicalToolPath(target: ResolvedToolPath): Promise<strin
 	if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
 		throw new Error("Invalid path: symlink escapes tool boundary");
 	}
+	if (currentToolCall()?.context.isolated && (file !== target.fullPath || boundary !== target.boundary)) {
+		throw new Error("Invalid item path");
+	}
+	if (await isPrivateBoardInput(file) || (target.fullPath !== file && await isPrivateBoardInput(target.fullPath))) {
+		throw new Error("请通过本次任务授权的输入工具读取附件");
+	}
 	return file;
 }
 
@@ -56,10 +64,15 @@ function keyOf(file: string): string {
 	return process.platform === "win32" || process.platform === "darwin" ? file.normalize().toLowerCase() : file;
 }
 
+export function managedFileVersion(stat: BigIntStats): string {
+	return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-");
+}
+
 async function inspect(file: string) {
 	try {
 		const stat = await fs.stat(file, { bigint: true });
-		return { stat, version: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-") };
+		if (currentToolCall()?.context.isolated && stat.isFile() && stat.nlink !== 1n) throw new Error("Invalid item link");
+		return { stat, version: managedFileVersion(stat) };
 	} catch (error) {
 		if (!missing(error)) throw error;
 		return { stat: undefined, version: "missing" };
@@ -138,7 +151,13 @@ export function changeManagedFile(
 		resolving.add(committed);
 		let file: string;
 		try {
+			checkWorkerWrite(target.fullPath);
 			file = await canonicalToolPath(target);
+			checkWorkerWrite(file);
+			// The upload root is also the native tool's fallback search directory. Only generic outputs are writable.
+			if (currentToolCall()?.context.isolated && !file.startsWith(path.join(target.boundary, "output") + path.sep)) {
+				throw new Error("Item file tools can only write under output/");
+			}
 		} finally {
 			resolving.delete(committed);
 		}
@@ -163,12 +182,14 @@ export function changeManagedFile(
 
 			check();
 			let type: "directory" | "file" | "create" | "update";
+			let written: { previousVersion: string; bytesWritten: number; digest: string } | undefined;
 			if (change === "delete") {
 				if (!stat) throw new Error(`File not found: ${target.displayPath}`);
 				if (file === await canonicalPath(target.boundary)) throw new Error("Cannot delete tool boundary");
 				const link = (await fs.lstat(target.fullPath)).isSymbolicLink();
 				type = stat.isDirectory() && !link ? "directory" : "file";
 				if (type === "directory") {
+					if (await containsPrivateBoardInputs(file)) throw new Error("不能删除任务输入");
 					// 目录的时间戳不能反映深层文件变更，删除前也复核本会话读过的后代。
 					for (const [child, previous] of versions) {
 						check();
@@ -192,12 +213,19 @@ export function changeManagedFile(
 				if (stat) await fs.access(file, constants.W_OK);
 				type = stat ? "update" : "create";
 				const content = await change({ exists: Boolean(stat), read: () => fs.readFile(file, "utf8") });
+				// Bind isolated writes to the exact UTF-8 payload, including edits. Never infer it by reopening the path.
+				if (currentToolCall()?.context.isolated) {
+					written = {
+						previousVersion: version, bytesWritten: Buffer.byteLength(content, "utf8"),
+						digest: createHash("sha256").update(content).digest("hex"),
+					};
+				}
 				await replaceFile(file, content, stat ? Number(stat.mode & 0o777n) : undefined, check, beforeCommit);
 			}
 			for (const pending of resolving) pending.add(key);
 			const next = (await inspect(file)).version;
 			versions.set(key, next);
-			return { type, version: next };
+			return { type, version: next, written };
 		} finally {
 			writing.delete(key);
 		}

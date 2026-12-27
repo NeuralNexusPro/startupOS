@@ -39,6 +39,28 @@ function ledger(first: 'pending' | 'waiting_hitl' | 'completed', second: 'pendin
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('AgentCollaborationRunPanel', () => {
+  it('C6 逐项版本只从看板发起，宿主关闭后保留历史且不提供普通执行', async () => {
+    const batch: AgentCollaborationDefinition = {
+      ...definition, deliveries: [definition.deliveries[0]!, {
+        ...definition.deliveries[1]!, execution: { mode: 'forEach', maxConcurrency: 4 },
+      }],
+    };
+    const open = vi.fn();
+    const launch = vi.fn();
+    const list = vi.fn(async () => Response.json({ data: [ledger('pending', 'pending')] }));
+    vi.stubGlobal('fetch', list);
+    const view = render(<AgentCollaborationRunPanel definition={batch} onOpenTaskBoard={open} onLaunchBatch={launch} />);
+    await screen.findByText('写提纲');
+    fireEvent.click(screen.getByRole('button', { name: '去任务看板发起' }));
+    expect(launch).toHaveBeenCalledOnce();
+    view.rerender(<AgentCollaborationRunPanel definition={batch} onOpenTaskBoard={open} />);
+    expect(screen.getByText('当前运行端暂不支持按需并发')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /发起|启动协作|开始新运行|执行交付/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '在任务看板查看' }));
+    expect(open).toHaveBeenCalledWith('run-one');
+    expect(list).toHaveBeenCalledOnce();
+  });
+
   it('opens the selected historical run directly without writing a project', async () => {
     const open = vi.fn();
     const list = vi.fn(async () => ({ ok: true, json: async () => ({ data: [

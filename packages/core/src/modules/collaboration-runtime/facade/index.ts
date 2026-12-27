@@ -78,9 +78,81 @@ export {
   CollaborationWorkItemHandoffError,
 } from "./contract-execution";
 export { createAgentTaskEvidenceSink } from "./task-runtime-evidence-sink";
-export { launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun } from './standalone-board';
-export { executeStandaloneWorkItem, type StandaloneRunExecutionPorts } from './standalone-run-executor';
-export type { StandaloneRunLedger, StandaloneWorkItemState } from './standalone-work-item-plan';
+export {
+  launchStandaloneBoardRun, findStandaloneBoardRun, advanceStandaloneBoardRun,
+  retryStandaloneTask, type StandaloneTaskRetryRequest,
+  isStandaloneItemHistoryQuery, readStandaloneItemHistory,
+  type StandaloneItemHistoryQuery, type StandaloneItemHistoryEntry, type StandaloneItemHistoryResult,
+  type StandaloneBoardReconciliationRequest, type StandaloneBoardRecoveryRequest,
+} from './standalone-board';
+export {
+  isStandaloneItemResumeRequest, StandaloneItemResumeAccessError,
+  type StandaloneItemResumeRequest, type StandaloneItemResumeReceipt,
+} from './standalone-item-resumption';
+export type {
+  StandaloneItemExecutionHost, StandaloneItemSessionCall, StandaloneItemSessionFile, StandaloneItemSessionHost, StandaloneItemSessionReader,
+  StandaloneItemSessionResult, StandaloneItemSessionSource,
+} from './standalone-item-session-result';
+export { readManagedItemSessionResult } from './standalone-item-session';
+export {
+  isStandaloneItemQuestionQuery, isStandaloneItemAnswer, type StandaloneItemQuestion, type StandaloneItemAnswer,
+} from './standalone-item-questions';
+export type { StandaloneItemSupplement } from './standalone-item-schema';
+export {
+  isStandaloneDeliverablesQuery, isStandaloneDeliverableFileQuery,
+  readStandaloneDeliverables, readStandaloneDeliverableFile,
+  type StandaloneDeliverable, type StandaloneDeliverableAccess, type StandaloneDeliverableScope,
+  type StandaloneDeliverablesQuery, type StandaloneDeliverablesResult,
+  type StandaloneDeliverableFileQuery, type StandaloneDeliverableFileResult,
+} from './standalone-deliverables';
+export { standaloneBatchDecisionPayloadHash } from './standalone-batch-handoff';
+export { standaloneStopProgress } from './standalone-batch-stage';
+export type { StandaloneBatchUpstream } from './standalone-batch-upstream';
+export { resolveStandaloneWorkerIdentity } from './standalone-worker-identity';
+export type { StandaloneItemCompletionProof, StandaloneItemSupervision } from './standalone-execution-supervision';
+export type {
+  InspectStandaloneItemRecovery, StandaloneBatchCancellationRequest, StandaloneItemObservation,
+  StandaloneItemReconciliationRequest, StandaloneItemRecoveryTicket, StandaloneItemRenewalRequest,
+} from './standalone-item-recovery';
+export {
+  StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions, type StandaloneBoardCancellationRequest,
+} from './standalone-board-host';
+export {
+  executeStandaloneBatchItem, executeStandaloneWorkItem, type StandaloneItemExecution, type StandaloneItemExecutionPorts,
+  type StandaloneRunExecutionPorts,
+} from './standalone-run-executor';
+export type {
+  StandaloneItemAttempt, StandaloneItemClaim, StandaloneItemLocator, StandaloneItemReceipt, StandaloneItemScope,
+} from './standalone-item-receipt';
+export type {
+  StandaloneItemAccess, StandaloneItemGrant, StandaloneItemHost, StandaloneItemToolParameters,
+  StandaloneSupplementGrant, StandaloneSupplementScope,
+} from './standalone-item-tool';
+export {
+  isStandaloneWorkerSessionQuery, readStandaloneWorkerSession,
+  type StandaloneExecutionSession, type StandaloneWorkerSessionAccess, type StandaloneWorkerSessionQuery,
+  type StandaloneWorkerSessionResult, type StandaloneWorkerSessionEvent,
+} from './standalone-worker-session';
+export {
+  createStandaloneBatchWorker, isCapturedStandaloneBatchReceipt, originOSStandaloneWorker,
+  type StandaloneItemWorkerResult, type StandaloneWorkerPort, type StandaloneWorkerRequest, type StandaloneWorkerResult,
+} from './standalone-agent-worker';
+export {
+  verifyStandaloneBatchReceipt, type StandaloneBatchAttempt, type StandaloneBatchCandidate,
+  type StandaloneBatchGrant, type StandaloneBatchHost,
+  type StandaloneBatchInput, type StandaloneBatchManifest, type StandaloneBatchReceipt, type StandaloneBatchScope,
+  type StandaloneBatchToolParameters, type StandaloneBatchToolResult,
+} from './standalone-batch-manifest';
+export type {
+  StandaloneBatch, StandaloneBatchItem, StandaloneBatchItemAttempt, StandaloneRunLedger, StandaloneWorkItemState,
+} from './standalone-work-item-plan';
+export {
+  isStandaloneBatchProgressQuery, readStandaloneBatchProgress, isStandaloneBatchCandidateQuery, readStandaloneBatchCandidate,
+  type StandaloneBatchObserverScope, type StandaloneBatchWorkbench, type StandaloneBatchProgressAccess,
+  type StandaloneBatchProgressQuery, type StandaloneBatchProgressCursor, type StandaloneBatchProgress,
+  type StandaloneBatchProgressCounts, type StandaloneBatchProgressItem, type StandaloneBatchProgressResult,
+  type StandaloneBatchArtifact, type StandaloneBatchCandidateQuery, type StandaloneBatchCandidateResult,
+} from './standalone-batch-progress';
 export {
   assertCollaborationArtifactIdentifier,
   collaborationArtifactPath,
@@ -119,6 +191,7 @@ export async function createSession(input: CreateSessionInput): Promise<Collabor
 export { getSessionTaskSnapshot } from './protocol-snapshot';
 export {
   readSupervisorTaskBoard,
+  type StandaloneBoardItem,
   type StandaloneTaskBoardRun,
   type SupervisorTaskAcceptance,
   type SupervisorTaskArtifact,

@@ -13,6 +13,7 @@ import path from "path";
 import { getDataRoot } from '../../../paths';
 import { getToolContext } from "./context";
 import { currentToolCall } from "./execution-scope";
+import { boardSearchExclusions } from "./managed-board-inputs";
 import { canonicalToolPath } from "./managed-file";
 import { resolveToolPath } from "./path-utils";
 
@@ -22,10 +23,12 @@ import { resolveToolPath } from "./path-utils";
 
 async function resolveSearchRoot(input?: string) {
 	const baseDir = getToolContext().workingDirectory || getDataRoot();
-	if (!currentToolCall()) return { baseDir, target: path.resolve(baseDir, input || ".") };
-	const target = resolveToolPath(input || ".");
-	await canonicalToolPath(target);
-	return { baseDir, target: target.fullPath };
+	const fullPath = path.resolve(baseDir, input || ".");
+	const location = currentToolCall() ? resolveToolPath(input || ".") : { fullPath, boundary: fullPath, displayPath: fullPath };
+	const canonical = await canonicalToolPath(location);
+	const exclusions = await boardSearchExclusions(canonical);
+	return exclusions.length ? { baseDir: await fs.realpath(baseDir), target: canonical, exclusions }
+		: { baseDir, target: location.fullPath, exclusions };
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -120,7 +123,7 @@ const SearchCodeTool: ToolRegistration = {
 	): Promise<AgentToolResult<unknown>> {
 		try {
 			checkAbort(signal);
-			const { baseDir, target: searchPath } = await resolveSearchRoot(params.path);
+			const { baseDir, target: searchPath, exclusions } = await resolveSearchRoot(params.path);
 
 			sendProgress(onUpdate, signal, `搜索: ${params.pattern}`);
 
@@ -157,7 +160,7 @@ const SearchCodeTool: ToolRegistration = {
 					break;
 			}
 
-			args.push("--", params.pattern, searchPath);
+			args.push(...exclusions, "--", params.pattern, searchPath);
 
 			const { stdout, exitCode } = await runRipgrep(args, baseDir, signal);
 			checkAbort(signal);
@@ -253,7 +256,7 @@ const GlobFilesTool: ToolRegistration = {
 	): Promise<AgentToolResult<unknown>> {
 		try {
 			checkAbort(signal);
-			const { baseDir, target: searchRoot } = await resolveSearchRoot(params.path);
+			const { baseDir, target: searchRoot, exclusions } = await resolveSearchRoot(params.path);
 
 			sendProgress(onUpdate, signal, `查找文件: ${params.pattern}`);
 
@@ -281,7 +284,7 @@ const GlobFilesTool: ToolRegistration = {
 				"--glob", "!node_modules/**",
 				"--glob", "!.next/**",
 				"--glob", "!dist/**",
-				searchRoot,
+				...exclusions, searchRoot,
 			];
 
 			const { stdout, exitCode } = await runRipgrep(args, baseDir, signal);

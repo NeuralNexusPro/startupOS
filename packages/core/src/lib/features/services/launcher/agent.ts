@@ -16,13 +16,12 @@ import { Launcher, type LaunchContext, type LaunchResult, buildAgentPromptBounda
 import { getAgentsDataDir, getDataRoot } from '../../../paths';
 import { ObservationPolicyResolver } from '../../../../modules/memory-core';
 
-const AGENTS_DIR = getAgentsDataDir();
 const MAX_LOCAL_AGENT_SKILLS = 16;
 const MAX_LOCAL_AGENT_SKILL_BYTES = 128 * 1024;
 const SAFE_SKILL_CODE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 
 function resolveAgentDirectory(entryId: string): string {
-  return path.join(AGENTS_DIR, entryId);
+  return path.join(getAgentsDataDir(), entryId);
 }
 
 export interface AgentLocalSkill {
@@ -72,14 +71,15 @@ export class AgentLauncher extends Launcher {
 
   async launch(ctx: LaunchContext): Promise<LaunchResult> {
     try {
-      const agentBaseDir = resolveAgentDirectory(ctx.entryId);
+      const definitionDir = resolveAgentDirectory(ctx.entryId);
+      const agentBaseDir = this.itemWorkspace(ctx)?.agentBaseDir ?? definitionDir;
 
       // 1. 读取入口内容
       const content = await this.loadEntryContent(ctx.entryId);
       const agentMd = content['Agent.md'] || '';
       if (!agentMd.trim()) throw new Error(`找不到 Agent 定义：${ctx.entryId}`);
       const agentType = 'assistant' as const;
-      const localSkills = await loadAgentLocalSkills(agentBaseDir);
+      const localSkills = await loadAgentLocalSkills(definitionDir);
       const skillPrompt = renderAgentLocalSkills(localSkills);
 
       // 2. 构建系统提示词（注入权限授权）

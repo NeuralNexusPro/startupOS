@@ -52,6 +52,7 @@ import { AppWindowContainer } from '@/components/os/window/AppWindowContainer';
 import { AppCard } from '@/components/framework/AppCard';
 import { Button } from '@/components/ui/button';
 import { HOME_APPS } from '@/config/homeApps';
+import { parseBatchIssueTarget, type BatchIssueTarget } from '@/services/agent-collaboration/batch-notification';
 import { AppWindowManager } from '@/services/AppWindowManager';
 import { SupervisorTaskBoardWindow } from '@/components/os/task-board';
 import { MemoryCenter } from '@/components/os/memory';
@@ -382,7 +383,10 @@ export function DesktopLayout(input: {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<HomeSection>('projects');
   const isMacElectron = isElectronEnv && typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
-  const [taskBoardRun, setTaskBoardRun] = React.useState<{ definitionId: string; runId: string }>();
+  const [taskBoardRun, setTaskBoardRun] = React.useState<{
+    definitionId: string; runId: string; batchItem?: BatchIssueTarget; activation?: number;
+  }>();
+  const activation = React.useRef(0);
 
   const collaborationLeave = React.useRef<((proceed: () => void) => void) | null>(null);
   const afterLeaving = React.useCallback((proceed: () => void) => {
@@ -390,11 +394,11 @@ export function DesktopLayout(input: {
     else proceed();
   }, []);
 
-  const openCollaborationNotification = React.useCallback((target: { entryId: string; runId?: string }) => {
+  const openCollaborationNotification = React.useCallback((target: { entryId: string; runId?: string; batchItem?: BatchIssueTarget }) => {
     const { entryId: definitionId, runId } = target;
     if (!runId) return;
     afterLeaving(() => {
-      setTaskBoardRun({ definitionId, runId });
+      setTaskBoardRun({ definitionId, runId, batchItem: target.batchItem, activation: ++activation.current });
       setActiveSection('task-board');
     });
   }, [afterLeaving]);
@@ -406,7 +410,8 @@ export function DesktopLayout(input: {
       const value = target as Record<string, unknown>;
       if (value['entryType'] === 'agent-collaboration' && typeof value['entryId'] === 'string'
         && typeof value['runId'] === 'string') {
-        void openCollaborationNotification({ entryId: value['entryId'], runId: value['runId'] });
+        void openCollaborationNotification({ entryId: value['entryId'], runId: value['runId'],
+          batchItem: parseBatchIssueTarget(value['batchItem']) });
       }
     };
     window.addEventListener('originos:notification-activate', activate);
@@ -781,7 +786,9 @@ export function DesktopLayout(input: {
 
             {activeSection === 'task-board' && (
               <section className="workspace-panel min-h-0 flex-1 overflow-hidden">
-                <SupervisorTaskBoardWindow key={taskBoardRun ? JSON.stringify(taskBoardRun) : 'all'} initialRun={taskBoardRun}
+                <SupervisorTaskBoardWindow key={taskBoardRun ? JSON.stringify(taskBoardRun) : 'all'}
+                  initialRun={taskBoardRun && { definitionId: taskBoardRun.definitionId, runId: taskBoardRun.runId }}
+                  initialItem={taskBoardRun?.batchItem}
                   onBuild={() => navigateToSection('agent-collaboration')} />
               </section>
             )}

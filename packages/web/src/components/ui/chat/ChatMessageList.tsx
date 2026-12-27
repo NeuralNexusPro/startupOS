@@ -88,23 +88,66 @@ function parseToolQuestion(toolExecution: ToolExecution) {
 // ChatMessageList Component
 // ============================================================================
 
-export function ChatMessageList({
-  messages,
-  isLoading,
-  isThinking,
-  toolExecutions,
-  onOpenToolInWorkbench,
-  onQuestionAnswer,
-  answeredQuestions = new Set(),
-  emptyState,
-  showTimestamps = false,
-  className,
-  assistantMessageClassName,
-  assistantMessageExtra,
-  skipIndices = new Set(),
-  footerContent,
-  scrollToBottomKey,
-}: ChatMessageListProps) {
+export type ChatTranscriptEntry = {
+  id: string;
+  role: 'assistant';
+  content: string;
+  timestamp: number;
+} | { id: string; tools: ToolExecution[] };
+
+export interface ChatTranscript {
+  entries: ChatTranscriptEntry[];
+  label: string;
+  truncated: boolean;
+  emptyText: string;
+  context?: React.ReactNode;
+  outcome?: React.ReactNode;
+}
+
+const ChatTools = ({ tools, onOpen, children, recorded }: {
+  tools: ToolExecution[];
+  onOpen?: (tool: ToolExecution) => void;
+  children?: React.ReactNode;
+  recorded?: boolean;
+}): JSX.Element => {
+  return (
+    <div className="flex min-w-0 items-start justify-start gap-2">
+      <div className="mt-3 size-2 shrink-0 rounded-full bg-primary" />
+      <div className={cn('min-w-0 max-w-[85%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm',
+        recorded ? 'border-border bg-card text-card-foreground' : 'border-white/40 bg-white/60')}>
+        <div className={cn('mb-2 flex items-center gap-1.5 text-xs', recorded ? 'text-muted-foreground' : 'text-gray-500')}>
+          <Wrench aria-hidden="true" className="size-3" />
+          <span className="font-medium">工具执行</span>
+        </div>
+        <ToolExecutionFrame executions={tools} onOpenInWorkbench={onOpen} />
+        {children}
+      </div>
+    </div>
+  );
+};
+
+const emptyChat: ChatMessageListProps = { messages: [], isLoading: false, isThinking: false };
+
+export const ChatMessageList = (props: ChatMessageListProps | { transcript: ChatTranscript }): JSX.Element => {
+  const transcript = 'transcript' in props ? props.transcript : undefined;
+  const {
+    messages,
+    isLoading,
+    isThinking,
+    toolExecutions,
+    onOpenToolInWorkbench,
+    onQuestionAnswer,
+    answeredQuestions = new Set(),
+    emptyState,
+    showTimestamps = false,
+    className,
+    assistantMessageClassName,
+    assistantMessageExtra,
+    skipIndices = new Set(),
+    footerContent,
+    scrollToBottomKey,
+  }: ChatMessageListProps = 'transcript' in props ? emptyChat : props;
+  const entries: (ChatTranscriptEntry | ChatMessageItem)[] = transcript?.entries ?? messages;
   const listRef = useRef<HTMLDivElement>(null);
   const prevLengthRef = useRef(0);
   const lastScrollTimeRef = useRef(0);
@@ -133,7 +176,8 @@ export function ChatMessageList({
       pendingScrollFrameRef.current = null;
       const list = listRef.current;
       if (!list || (!force && !isNearBottomRef.current)) return;
-      list.scrollTo({ top: list.scrollHeight, behavior: 'auto' });
+      if (list.scrollTo) { list.scrollTo({ top: list.scrollHeight, behavior: 'auto' }); }
+      else { list.scrollTop = list.scrollHeight; }
       isNearBottomRef.current = true;
     });
   };
@@ -158,13 +202,19 @@ export function ChatMessageList({
   }, []);
 
   // Auto-scroll on new messages
+  const recordedEntries = transcript?.entries;
   useEffect(() => {
+    if (recordedEntries) {
+      const list = listRef.current;
+      if (list && isNearBottomRef.current) { list.scrollTop = list.scrollHeight; }
+      return;
+    }
     if (messages.length > prevLengthRef.current) {
       lastScrollTimeRef.current = 0; // reset throttle for new messages
       scheduleScroll(true);
     }
     prevLengthRef.current = messages.length;
-  }, [messages.length]);
+  }, [messages.length, recordedEntries, transcript?.outcome]);
 
   useEffect(() => {
     if (!scrollToBottomKey) return;
@@ -232,10 +282,17 @@ export function ChatMessageList({
       <div
         ref={listRef}
         onScroll={handleScroll}
-        className="min-h-0 flex-1 overflow-y-auto space-y-4 bg-transparent px-4 py-5"
+        role={transcript ? 'region' : undefined}
+        aria-label={transcript?.label}
+        tabIndex={transcript ? 0 : undefined}
+        className={cn('min-h-0 flex-1 overflow-y-auto space-y-4 bg-transparent px-4 py-5',
+          transcript && 'focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring')}
       >
       {/* Empty state */}
-      {messages.length === 0 && !isLoading && !isThinking && (
+      {transcript?.context}
+      {transcript?.truncated && <p className="text-center text-xs text-muted-foreground">仅显示最近的记录，较早的内容已裁剪。</p>}
+      {transcript && entries.length === 0 && <p className="text-center text-sm text-muted-foreground">{transcript.emptyText}</p>}
+      {!transcript && messages.length === 0 && !isLoading && !isThinking && (
         emptyState || (
           <div className="text-center text-gray-500 text-sm">
             开始对话...
@@ -244,7 +301,9 @@ export function ChatMessageList({
       )}
 
       {/* Messages */}
-      {messages.map((msg, index) => {
+      {entries.map((entry, index) => {
+        if ('tools' in entry) { return <ChatTools key={entry.id} tools={entry.tools} recorded />; }
+        const msg: ChatMessageItem = entry;
         // Skip indices (e.g. hidden system messages)
         if (skipIndices.has(index)) return null;
 
@@ -293,9 +352,12 @@ export function ChatMessageList({
         return (
           <div key={key} className="flex min-w-0 justify-start gap-2 items-start">
             <div className="w-2 h-2 rounded-full bg-primary mt-3 shrink-0" />
-            <div className={cn('min-w-0 max-w-[85%] rounded-2xl rounded-tl-sm px-4 py-3 text-sm bg-white/60 border border-white/40 text-gray-900', assistantMessageClassName)}>
+            <div className={cn('min-w-0 max-w-[85%] rounded-2xl rounded-tl-sm px-4 py-3 text-sm border', transcript ? 'border-border bg-card text-card-foreground' : 'border-white/40 bg-white/60 text-gray-900', assistantMessageClassName)}>
               {assistantMessageExtra?.(msg, index)}
-              {displayContent && (
+              {transcript && displayContent && (
+                <p className="whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">{displayContent}</p>
+              )}
+              {!transcript && displayContent && (
                 <div className="prose prose-sm max-w-none prose-p:leading-relaxed">
                   <MarkdownContent content={displayContent} isStreaming={msg.isStreaming} />
                 </div>
@@ -310,7 +372,10 @@ export function ChatMessageList({
                   disabled={false}
                 />
               )}
-              {showTimestamps && msg.timestamp && (
+              {transcript && msg.timestamp !== undefined && (
+                <div className="mt-1 text-xs tabular-nums text-muted-foreground">{new Date(msg.timestamp).toLocaleTimeString('zh-CN')}</div>
+              )}
+              {showTimestamps && !!msg.timestamp && (
                 <div className="text-xs mt-1 text-gray-500">
                   {new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
                 </div>
@@ -345,43 +410,34 @@ export function ChatMessageList({
 
       {/* Tool execution frames */}
       {toolExecutions && toolExecutions.length > 0 && (
-        <>
-          <div className="flex justify-start items-start">
-            <div className="w-2 h-2 rounded-full bg-primary mt-3 shrink-0" />
-            <div className="max-w-[85%] rounded-2xl rounded-tl-sm px-4 py-3 text-sm bg-white/60 border border-white/40">
-              <div className="flex items-center gap-1.5 mb-2 text-xs text-gray-500">
-                <Wrench className="w-3 h-3" />
-                <span className="font-medium">工具执行</span>
-              </div>
-              <ToolExecutionFrame executions={toolExecutions} onOpenInWorkbench={onOpenToolInWorkbench} />
-              {/* AskUserQuestion tool args/results rendered as interactive cards */}
-              {toolExecutions
-                .filter(t => t.name === 'ask_user_question')
-                .map((toolExec) => {
-                  const parsed = parseToolQuestion(toolExec);
-                  if (!parsed) return null;
-                  const questionKey = `tool-question-${toolExec.id}`;
-                  const isAnswered = answeredQuestions.has(questionKey);
-                  return (
-                    <div key={toolExec.id} className="mt-3 pt-3 border-t border-gray-200/50">
-                      {parsed && onQuestionAnswer && !isAnswered && (
-                        <AskUserQuestionComponent
-                          parsedQuestion={parsed}
-                          onAnswer={onQuestionAnswer.bind(null, questionKey)}
-                          disabled={toolExec.status === 'error'}
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-            </div>
-          </div>
-        </>
+        <ChatTools tools={toolExecutions} onOpen={onOpenToolInWorkbench}>
+          {/* AskUserQuestion tool args/results rendered as interactive cards */}
+          {toolExecutions
+            .filter(t => t.name === 'ask_user_question')
+            .map((toolExec) => {
+              const parsed = parseToolQuestion(toolExec);
+              if (!parsed) { return null; }
+              const questionKey = `tool-question-${toolExec.id}`;
+              const isAnswered = answeredQuestions.has(questionKey);
+              return (
+                <div key={toolExec.id} className="mt-3 pt-3 border-t border-gray-200/50">
+                  {parsed && onQuestionAnswer && !isAnswered && (
+                    <AskUserQuestionComponent
+                      parsedQuestion={parsed}
+                      onAnswer={onQuestionAnswer.bind(null, questionKey)}
+                      disabled={toolExec.status === 'error'}
+                    />
+                  )}
+                </div>
+              );
+            })}
+        </ChatTools>
       )}
 
+      {transcript?.outcome}
       {footerContent}
       <ChatComposerSpacer scrollRef={listRef} />
       </div>
     </div>
   );
-}
+};

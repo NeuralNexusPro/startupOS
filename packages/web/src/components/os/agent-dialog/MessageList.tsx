@@ -4,11 +4,13 @@
  * Uses the shared ChatMessageList component.
  */
 
-import type { ThinkingData } from '@originos/core/types';
 import type { ReactNode } from 'react';
-import type { ChatMessageItem } from '@/components/ui/chat';
+
+import { ChatMessageList, type ChatMessageItem } from '@/components/ui/chat';
+import type { ChatTranscript } from '@/components/ui/chat/ChatMessageList';
 import type { ToolExecution } from '@/components/ui/chat/ToolExecutionFrame';
-import { ChatMessageList } from '@/components/ui/chat';
+
+import type { ThinkingData } from '@originos/core/types';
 
 export interface Message extends ChatMessageItem {
   // AI Thinking data
@@ -25,7 +27,9 @@ interface MessageListProps {
   taskContent?: ReactNode;
 }
 
-export default function MessageList({ messages, isLoading, toolExecutions, onOpenToolInWorkbench, onQuestionAnswer, answeredQuestions, taskContent }: MessageListProps) {
+const MessageList = (props: MessageListProps | { transcript: ChatTranscript }): JSX.Element => {
+  if ('transcript' in props) { return <ChatMessageList transcript={props.transcript} />; }
+  const { messages, isLoading, toolExecutions, onOpenToolInWorkbench, onQuestionAnswer, answeredQuestions, taskContent } = props;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ChatMessageList
@@ -40,4 +44,6 @@ export default function MessageList({ messages, isLoading, toolExecutions, onOpe
       />
     </div>
   );
-}
+};
+
+export default MessageList;

@@ -12,3 +12,7 @@
 2.2 呈现校正沿用原看板 Web 工作包，复用已有投影及请求服务。全局列表、按项目重复分列和回执清单改为共用任务卡与列；独立运行按需读详情。回滚只影响展示，不修改运行数据。
 
 AC7–AC8：Core `task-board-projection.ts` 补充主任务来源和协作分页；Web 通过 `useCollaborationCatalog`、`boardTasks`、`TaskKanban` 与原详情抽屉实现按协作筛选、主卡进度、下钻和验收。无新增写入模型或旧数据迁移。端到端复验步骤见 [testing.md](testing.md#parent-tasks)。
+
+## ACB5-T2 复用聊天输入框发送附件
+
+[工作包](../../../../openspec/changes/attach-files-to-board-launch/tasks.md)。先约定上传回执、运行摘要和授权，再并行改 Core 的 board-request、run-binding 和执行输入，Web 的 TaskConversation、ChatInputBar、board 与路由，Desktop 的批量 IPC 和 local-batch-inputs。集成审查重放、文件作用域、上限及旧请求。无需迁移，回退先停止新上传并保留在途文件。

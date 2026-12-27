@@ -2,11 +2,18 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 import type { AssistantWindowBridge, IpcResponse } from '@originos/core/lib/integrations/electron';
 import type {
+  StandaloneWorkerSessionQuery,
+  StandaloneWorkerSessionResult,
+} from '@originos/core/modules/collaboration-runtime/facade';
+import type {
   ProjectTaskSubscriptionEvent,
   ProjectTaskSubscriptionTermination,
 } from '@originos/core/lib/features/project';
 
-import { IPC_CHANNELS } from './ipc-protocol';
+import {
+  IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult,
+  type StandaloneDeliverablesCommand, type StandaloneDeliverablesReply,
+} from './ipc-protocol';
 
 type IpcListener = (...args: unknown[]) => void;
 type ProjectTaskListener = (
@@ -75,8 +82,42 @@ function subscribeAssistant(
   return () => ipcRenderer.removeListener(channel, wrapped);
 }
 
+function assertGenericChannel(channel: string): void {
+  if (typeof channel !== 'string' || channel === IPC_CHANNELS.COLLAB_WORKER_SESSION_READ
+    || channel === IPC_CHANNELS.COLLAB_DELIVERABLES_READ
+    || channel === IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH) {
+    throw new Error('Unsupported IPC channel');
+  }
+}
+
 const electronApi = {
   isElectron: true,
+  collaboration: {
+    async readStandaloneDeliverables(command: StandaloneDeliverablesCommand): Promise<StandaloneDeliverablesReply> {
+      if (arguments.length !== 1) return { status: 'unavailable' };
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_DELIVERABLES_READ, command);
+      } catch {
+        return { status: 'unavailable' };
+      }
+    },
+    async dispatchStandaloneBatch(command: StandaloneBatchCommand): Promise<StandaloneBatchResult> {
+      if (arguments.length !== 1) return { status: 'rejected', code: 400 };
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_STANDALONE_BATCH_DISPATCH, command);
+      } catch {
+        // A disconnected renderer cannot tell whether the main process committed the command.
+        return { status: 'uncertain' };
+      }
+    },
+    async readStandaloneWorkerSession(query: StandaloneWorkerSessionQuery): Promise<StandaloneWorkerSessionResult> {
+      try {
+        return await ipcRenderer.invoke(IPC_CHANNELS.COLLAB_WORKER_SESSION_READ, query);
+      } catch {
+        return { status: 'unavailable' };
+      }
+    },
+  },
   assistantWindow: {
     invoke: request => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_WINDOW, sanitizeIpcArg(request)),
     onEvent: listener => subscribeAssistant(IPC_CHANNELS.AGENT_EVENT, listener),
@@ -84,16 +125,19 @@ const electronApi = {
   } satisfies AssistantWindowBridge,
   ipcRenderer: {
     send(channel: string, payload?: unknown) {
+      assertGenericChannel(channel);
       if (payload === undefined) {
         ipcRenderer.send(channel);
         return;
       }
       ipcRenderer.send(channel, sanitizeIpcArg(payload));
     },
-    invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
+    async invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
+      assertGenericChannel(channel);
       return ipcRenderer.invoke(channel, ...args.map(sanitizeIpcArg)) as Promise<T>;
     },
     on(channel: string, listener: IpcListener) {
+      assertGenericChannel(channel);
       const wrappedListener = (_event: Electron.IpcRendererEvent, ...args: unknown[]) => {
         listener(...args);
       };

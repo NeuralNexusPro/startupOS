@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AgentCollaborationValidationError, getAgentCollaboration, getPublishedAgentCollaboration, listAgentCollaborations, publishAgentCollaboration, reviseAgentCollaboration, saveAgentCollaboration, validateAgentCollaboration } from '../definition';
 import { buildAgentCollaborationExecutionPlan, getPublishedAgentCollaborationExecutionPlan } from '../execution-plan';
 import { getAgentCollaborationRunDirectory, prepareAgentCollaborationRun, readAgentCollaborationRunBinding } from '../run-binding';
-import { connectionError, cycleIds, removeDelivery } from '../editor';
+import { connectionError, cycleIds, parseCollaborationFlow, removeDelivery } from '../editor';
 import type { AgentCollaborationDefinition, CollaborationEditorLayout } from '../types';
 
 const roots: string[] = [];
@@ -141,6 +141,51 @@ describe('agent collaboration definition', () => {
   });
 });
 
+describe('协作流文件', () => {
+  it('快照和模板只保留工作流字段，导入后独立保存并保留布局、执行方式和助手引用', async () => {
+    const dataRoot = root();
+    const original = definition();
+    original.deliveries[1]!.execution = { mode: 'forEach', maxConcurrency: 4 };
+    original.deliveries[1]!.artifactDisplay = 'markdown';
+    original.editorLayout = { schemaVersion: 1, viewport: { x: 8, y: 20, zoom: 1 }, nodes: { plan: { x: 4, y: 5 } } };
+    await saveAgentCollaboration(original, dataRoot);
+    const published = await publishAgentCollaboration(original.id, dataRoot, new Set(['agent-a', 'agent-b']), { supportsForEach: true });
+    const { name, goal, finalDeliverable, deliveries, editorLayout } = published;
+    const flow = parseCollaborationFlow({
+      ...published, agents: [{ tools: ['private'] }], runs: [{}], supportsForEach: true,
+      deliveries: deliveries.map(task => ({
+        ...task, session: 'private', criteria: task.criteria.map(entry => ({ ...entry, evidence: 'private' })),
+      })),
+      editorLayout: { ...editorLayout, nodes: { ...editorLayout?.nodes, extra: { x: 5, y: 6 } } },
+    });
+    expect(flow).toEqual({ name, goal, finalDeliverable, deliveries, editorLayout });
+    const copy = await saveAgentCollaboration({ ...parseCollaborationFlow(JSON.parse(JSON.stringify(flow))), status: 'draft' }, dataRoot);
+    expect(copy.id).not.toBe(original.id);
+    expect(copy).toMatchObject({ ...flow, status: 'draft', version: 1 });
+    expect(await getAgentCollaboration(original.id, dataRoot)).toEqual(published);
+    await expect(publishAgentCollaboration(copy.id, dataRoot, new Set(), { supportsForEach: true })).rejects.toThrow('所选 Agent 不存在');
+  });
+
+  it('可转移未连线的按需并发草稿，仍由发布检查要求清单来源', () => {
+    const value = definition();
+    value.deliveries[0]!.execution = { mode: 'forEach', maxConcurrency: 1 };
+    expect(parseCollaborationFlow(value).deliveries).toEqual(value.deliveries);
+    expect(validateAgentCollaboration(value, new Set(['agent-a', 'agent-b']), { supportsForEach: true }))
+      .toContainEqual({ path: 'deliveries[0].dependsOn', message: '请为按需并发节点连接一个清单来源' });
+  });
+
+  it('拒绝错误结构、重复任务、断开的依赖、循环及无效并发配置', () => {
+    const value = definition();
+    const [a, b] = value.deliveries;
+    expect(() => parseCollaborationFlow({ agentId: 'agent-a' })).toThrow('工作流格式无效');
+    expect(() => parseCollaborationFlow({ ...value, deliveries: [a, a] })).toThrow('重复');
+    expect(() => parseCollaborationFlow({ ...value, deliveries: [b] })).toThrow('依赖');
+    expect(() => parseCollaborationFlow({ ...value, deliveries: [{ ...a, dependsOn: ['plan'] }, b] })).toThrow('循环');
+    expect(() => parseCollaborationFlow({ ...value, deliveries: [a, { ...b, execution: { mode: 'forEach', maxConcurrency: 0 } }] }))
+      .toThrow('maxConcurrency');
+  });
+});
+
 describe('Flow delivery graph', () => {
   it('accepts fan-out and fan-in, refuses invalid links, and identifies the cycle without its downstream tasks', () => {
     const [a, b] = definition().deliveries;
@@ -222,5 +267,53 @@ describe('Flow layout persistence', () => {
     expect(reopened?.deliveries).toEqual(saved.deliveries);
     expect(reopened?.editorLayout).toBeUndefined();
     expect(readFileSync(file, 'utf8')).toBe(damaged);
+  });
+});
+
+describe('交付物展示方式', () => {
+  const ids = new Set(['agent-a', 'agent-b']);
+  const agents = [...ids].map(id => ({ id, agentType: 'assistant' as const }));
+  it.each([
+    ['html', 'report.HTML'], ['html', 'report.htm'], ['markdown', 'readme.md'],
+    ['markdown', 'readme.markdown'], ['default', 'file.bin'],
+  ] as const)('发布、修订与重放冻结 %s / %s，旧节点不补字段', async (artifactDisplay, artifactPath) => {
+    const dataRoot = root();
+    const draft = definition();
+    Object.assign(draft.deliveries[1]!, { artifactDisplay, artifactPath });
+    await saveAgentCollaboration(draft, dataRoot);
+    await publishAgentCollaboration(draft.id, dataRoot, ids);
+    const run = await prepareAgentCollaborationRun(draft.id, 1, dataRoot, agents);
+    expect(run.plan.levels[0]![0]).not.toHaveProperty('artifactDisplay');
+    expect(run.plan.levels[1]![0]).toMatchObject({ artifactDisplay, artifactPath });
+    const next = await reviseAgentCollaboration(draft.id, dataRoot);
+    expect(next.deliveries[1]).toMatchObject({ artifactDisplay, artifactPath });
+    Object.assign(next.deliveries[1]!, { artifactDisplay: 'default', artifactPath: 'other.txt' });
+    await saveAgentCollaboration(next, dataRoot);
+    await publishAgentCollaboration(draft.id, dataRoot, ids);
+    expect(await readAgentCollaborationRunBinding(draft.id, run.runId, dataRoot)).toEqual(run);
+    const bindingFile = path.join(getAgentCollaborationRunDirectory(draft.id, run.runId, dataRoot), 'binding.json');
+    writeFileSync(bindingFile, JSON.stringify(run, (key, value) => key === 'artifactDisplay' ? undefined : value));
+    await expect(readAgentCollaborationRunBinding(draft.id, run.runId, dataRoot)).rejects.toThrow('不一致');
+  });
+
+  it.each(['report.md', 'a.html?bad', 'report.html.exe', '', '../a.html', 'evidence/a.html',
+    '.items/a.html', '.batch/a.html', 'a\0.html', 'https://example.org/a.html', 'a/../b.html', 'a\\b.html'])(
+    '人工交付也校验路径与格式 %j', async artifactPath => {
+      const dataRoot = root();
+      const value = definition();
+      Object.assign(value.deliveries[0]!, { artifactDisplay: 'html', artifactPath });
+      const issues = validateAgentCollaboration(value, ids);
+      expect(issues.some(issue => issue.path.startsWith('deliveries[0].artifact'))).toBe(true);
+      await saveAgentCollaboration(value, dataRoot);
+      await expect(publishAgentCollaboration(value.id, dataRoot, ids)).rejects.toThrow(AgentCollaborationValidationError);
+    });
+
+  it('拒绝未知值和路径修改后的格式冲突', async () => {
+    const value = definition();
+    Object.assign(value.deliveries[1]!, { artifactDisplay: 'auto' });
+    await expect(saveAgentCollaboration(value, root())).rejects.toThrow('artifactDisplay');
+    expect(validateAgentCollaboration(value, ids).map(x => x.path)).toContain('deliveries[1].artifactDisplay');
+    Object.assign(value.deliveries[1]!, { artifactDisplay: 'markdown', artifactPath: 'other.html' });
+    expect(validateAgentCollaboration(value, ids).map(x => x.path)).toContain('deliveries[1].artifactDisplay');
   });
 });

@@ -25,8 +25,6 @@ import { ObservationPolicyResolver } from '../../../../modules/memory-core';
 
 import { getAgentsDataDir, getDataRoot } from '../../../paths';
 
-const AGENTS_DIR = getAgentsDataDir();
-
 // ============================================================================
 // 角色会话状态（每个 RoleAgent 实例持有）
 // ============================================================================
@@ -227,14 +225,18 @@ export class RoleAgentLauncher extends Launcher {
 
   async launch(ctx: LaunchContext): Promise<LaunchResult> {
     try {
-      const agentBaseDir = path.join(AGENTS_DIR, ctx.entryId);
+      const item = this.itemWorkspace(ctx);
+      const definitionDir = path.join(getAgentsDataDir(), ctx.entryId);
+      const agentBaseDir = item?.agentBaseDir ?? definitionDir;
 
       // 1. 读取入口内容（向后兼容）
       const content = await this.loadEntryContent(ctx.entryId);
       const agentMd = content['Agent.md'] || '';
 
       // 2. 尝试加载 RoleContext（新流程）
-      const roleContext = await loadRoleContext(agentBaseDir);
+      const roleContext = await loadRoleContext(definitionDir);
+      if (item && !roleContext) throw new Error('Missing role Agent definition');
+      if (item && roleContext) roleContext.agentBaseDir = agentBaseDir;
 
       let systemPrompt: string;
       let sessionContext = '';
@@ -294,7 +296,7 @@ export class RoleAgentLauncher extends Launcher {
         sessionId,
         agentId: ctx.entryId,
       });
-      if (roleSessionState) roleSessions.set(sessionId, roleSessionState);
+      if (!item && roleSessionState) roleSessions.set(sessionId, roleSessionState);
 
       // 4. 注册 Agent 到 AgentManager
       await this.registerAgent(sessionId, ctx.entryId, {
@@ -335,7 +337,7 @@ export class RoleAgentLauncher extends Launcher {
   }
 
   async loadEntryContent(id: string): Promise<Record<string, string>> {
-    const agentBaseDir = path.join(AGENTS_DIR, id);
+    const agentBaseDir = path.join(getAgentsDataDir(), id);
     const result: Record<string, string> = {};
 
     for (const file of ['Agent.md', 'Role.md', 'Tool.md', 'Memory.md', 'Taste.md']) {

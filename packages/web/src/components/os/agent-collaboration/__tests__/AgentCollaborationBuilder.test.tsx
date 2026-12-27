@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/agent-collaboration/definitions', () => ({
-  definitions: { list: vi.fn(async () => [
+  definitions: { capabilities: vi.fn(async () => ({ supportsForEach: false })), list: vi.fn(async () => [
     { id: 'draft-one', name: '采购协作草稿', goal: '整理采购', finalDeliverable: '报告', deliveries: [], version: 2, status: 'draft', createdAt: '', updatedAt: '' },
     { id: 'published-one', name: '质量审核协作', goal: '审核质量', finalDeliverable: '结论', deliveries: [{
       id: 'review', agentId: 'reviewer', title: '核对', artifactName: '结论', dependsOn: [],

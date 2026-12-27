@@ -13,7 +13,7 @@ export function openSupervisorTaskBoard(projectId?: string, projectName?: string
     { initialProjectId: projectId, initialProjectName: projectName },
     {
       position: { width: 1440, height: 860 },
-      constraints: { minWidth: 1000, minHeight: 620 },
+      constraints: { minWidth: 400, minHeight: 300 },
       metadata: {
         entryType: 'supervisor-task-board',
         entryId: projectId ?? 'supervisor-task-board',

@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
+import { useNotificationStore } from '@/store/notificationStore';
+
 import { SystemNotificationToastHost } from '../SystemNotificationToastHost';
 
 function emit(detail: { title: string; body: string; activationTarget?: { entryType: 'skill'; entryId: string } }): void {
@@ -8,6 +10,31 @@ function emit(detail: { title: string; body: string; activationTarget?: { entryT
 }
 
 describe('SystemNotificationToastHost details and actions', () => {
+  it('shows a new batch issue once and opens its exact attempt only on click', () => {
+    const saved = useNotificationStore.getState();
+    const markRead = vi.fn();
+    const onActivate = vi.fn();
+    const target = { entryType: 'agent-collaboration', entryId: 'flow', runId: 'run',
+      batchItem: { workItemId: 'parent', itemId: 'item', attemptId: 'try' } };
+    const notice = { id: 'issue', type: 'system_message', status: 'pending', title: '第 1 项待补料',
+      message: '请补充尺寸', createdAt: Date.now(), updatedAt: Date.now(),
+      payload: { source: 'agent-collaboration', kind: 'batch-item-issue', activationTarget: target } };
+    const view = render(<SystemNotificationToastHost onActivate={onActivate} />);
+    try {
+      act(() => useNotificationStore.setState({ markNotificationRead: markRead, notifications: [notice,
+        { ...notice, id: 'old', createdAt: 1 }, { ...notice, id: 'read', status: 'read' }] }));
+      expect(onActivate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /立即处理：第 1 项待补料/ }));
+      expect(onActivate).toHaveBeenCalledWith(target);
+      expect(markRead).toHaveBeenCalledWith('issue');
+      act(() => useNotificationStore.setState({ notifications: [{ ...notice }] }));
+      expect(screen.queryByText(notice.title)).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+      useNotificationStore.setState(saved);
+    }
+  });
+
   it('expands a non-actionable toast to show its full details', () => {
     render(<SystemNotificationToastHost />);
     emit({ title: '需要人工查看的完整标题', body: '第一段完整内容\n第二段完整内容' });

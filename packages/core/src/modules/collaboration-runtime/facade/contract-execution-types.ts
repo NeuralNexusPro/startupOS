@@ -2,6 +2,7 @@
  * contract-execution-types — 协作执行账本的公共类型面——运行/工作项/阶段状态、执行端口与依赖注入契约。
  */
 
+import type { InspectStandaloneItemRecovery } from './standalone-item-recovery';
 import type {
   HitlPolicy,
   SolutionExecutionContract,
@@ -386,6 +387,8 @@ export interface CollaborationExecutionDependencies {
   readonly mutationLock?: CollaborationMutationLockPort;
   readonly hostId?: string;
   readonly claimTtlMs?: number;
+  /** Installed by the trusted service, never by the request or a Worker. */
+  readonly inspectStandaloneItemRecovery?: InspectStandaloneItemRecovery;
   readonly clock?: () => Date;
 }
 

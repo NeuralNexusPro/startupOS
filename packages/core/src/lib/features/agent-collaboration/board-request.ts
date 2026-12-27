@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+
 import { z } from 'zod';
 
 import { getDataRoot } from '../../paths';
 import { listUserAgents, type UserAgent } from '../user-registry';
+import { boardAttachmentsSchema, hasBoardFileSource } from './board-attachment';
 import { getPublishedAgentCollaboration } from './definition';
 import { collaborationIdPattern } from './editor';
 import { buildAgentCollaborationExecutionPlan } from './execution-plan';
+
+import type { BoardAttachment, CollaborationExecutionCapabilities } from './types';
 
 export type BoardAgents = readonly Pick<UserAgent, 'id' | 'agentType'>[];
 export interface BoardLaunchRequest {
@@ -15,6 +19,7 @@ export interface BoardLaunchRequest {
   definitionId: string;
   version: number;
   message: string;
+  attachments?: readonly BoardAttachment[];
 }
 
 export class BoardRequestConflictError extends Error {
@@ -31,7 +36,14 @@ export function normalizeBoardRequest(input: BoardLaunchRequest): BoardLaunchReq
   if (!message || Array.from(message).length > 4000) throw new TypeError('任务要求须为 1–4000 个字符');
   if (!Number.isSafeInteger(input.version) || input.version < 1 || typeof input.definitionId !== 'string'
     || !collaborationIdPattern.test(input.definitionId)) throw new TypeError('已发布协作版本无效');
-  return { ...input, requestId: boardRequestId(input.requestId), message };
+  const request = { definitionId: input.definitionId, version: input.version, requestId: boardRequestId(input.requestId), message };
+  if (input.attachments === undefined) return request;
+  const attachments = boardAttachmentsSchema.safeParse(input.attachments);
+  if (!attachments.success) throw new TypeError('附件引用无效，请重新选择 1 至 100 个文件');
+  if (hasBoardFileSource(message) || 'batchId' in input || 'directory' in input || 'inputDirectory' in input) {
+    throw new TypeError('附件不能与输入目录或批次号同时使用');
+  }
+  return { ...request, attachments: attachments.data as BoardAttachment[] };
 }
 
 export function boardRequestId(value: string): string {
@@ -40,10 +52,15 @@ export function boardRequestId(value: string): string {
 }
 
 export function boardRequestDigest(input: BoardLaunchRequest): string {
-  return createHash('sha256').update(JSON.stringify([input.requestId, input.definitionId, input.version, input.message])).digest('hex');
+  // Preserve the exact four-element encoding of already accepted text requests.
+  const fields: unknown[] = [input.requestId, input.definitionId, input.version, input.message];
+  if (input.attachments !== undefined) {
+    fields.push(input.attachments.map(({ id, name, size, sha256 }) => [id, name, size, sha256]));
+  }
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-function requestFile(root: string, requestId: string): string {
+export function requestFile(root: string, requestId: string): string {
   return path.join(root, 'agent-collaborations', '.board-requests', `${boardRequestId(requestId)}.json`);
 }
 
@@ -85,7 +102,9 @@ async function directories(directory: string) {
 }
 
 /** A draft revision never hides the last launchable published snapshot. */
-export async function listLaunchableAgentCollaborations(root = getDataRoot(), agents: BoardAgents = listUserAgents()) {
+export async function listLaunchableAgentCollaborations(
+  root = getDataRoot(), agents: BoardAgents = listUserAgents(), capabilities?: CollaborationExecutionCapabilities,
+) {
   const base = path.join(root, 'agent-collaborations');
   const entries = await directories(base);
   const result = [];
@@ -99,7 +118,7 @@ export async function listLaunchableAgentCollaborations(root = getDataRoot(), ag
         throw error;
       });
       if (!snapshot || snapshot.id !== id || snapshot.version !== version || !Number.isFinite(Date.parse(snapshot.updatedAt))) continue;
-      try { buildAgentCollaborationExecutionPlan(snapshot, agents); } catch { continue; }
+      try { buildAgentCollaborationExecutionPlan(snapshot, agents, capabilities); } catch { continue; }
       result.push({ id, version, name: snapshot.name, publishedAt: snapshot.updatedAt, deliveryCount: snapshot.deliveries.length });
       break;
     }

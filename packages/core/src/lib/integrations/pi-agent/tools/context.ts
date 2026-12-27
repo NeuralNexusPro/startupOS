@@ -45,6 +45,7 @@ class ToolContextManager {
 			throw new Error("TOOL_CONTEXT_MISMATCH");
 		}
 		const session = this.sessionFor(sessionId);
+		if (session.context?.isolated) throw new Error("TOOL_CONTEXT_MISMATCH");
 		session.context = Object.freeze({ ...context, sessionId });
 	}
 

@@ -8,7 +8,7 @@ import { connectionError, cycleIds, removeDelivery } from '@originos/core/lib/fe
 import { Button } from '@/components/ui/button';
 import { useThemeStore } from '@/store/themeStore';
 import { DeliveryNodeCard, type DeliveryNode } from './DeliveryNode';
-import { Inspector, inputClass } from './Inspector';
+import { Inspector, inputClass, type ExecutionEditor } from './Inspector';
 import { additionViewport, arrange, assistantType, GAP, HEIGHT, newDelivery, outputName, taskName, unoccupied, WIDTH, type Assistant, type Positions } from './graph';
 
 interface Props {
@@ -16,6 +16,7 @@ interface Props {
   agents: Assistant[];
   editorLayout?: Layout;
   locked: boolean;
+  executionEditor?: ExecutionEditor;
   issues: readonly CollaborationValidationIssue[];
   focusIssue?: { path: string } | null;
   onChange: (deliveries: Delivery[], layout: Layout, group?: string) => void;
@@ -47,7 +48,7 @@ function DragSurface({ nodes, onNodeDragStop, ...props }: ReactFlowProps<Deliver
     selectNodesOnDrag={false} autoPanOnNodeDrag={false} />;
 }
 
-function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, onChange, onManageAgents }: Props) {
+function Canvas({ deliveries, agents, editorLayout, locked, executionEditor, issues, focusIssue, onChange, onManageAgents }: Props) {
   const flow = useReactFlow<DeliveryNode>();
   const theme = useThemeStore(state => state.theme);
   const root = useRef<HTMLDivElement>(null);
@@ -134,10 +135,14 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
     const { field } = pendingFocus;
     const panel = root.current?.querySelector('aside');
     const missing = task.criteria.findIndex(entry => !entry.description.trim());
-    const name = field === 'criteria' ? `criteria[${Math.max(0, missing)}]` : field.split('.')[0]!;
-    const input = panel?.querySelector<HTMLElement>(`[name="${CSS.escape(name)}"]`)
-      ?? panel?.querySelector<HTMLElement>(`[data-field="${CSS.escape(field)}"]`);
+    const section = field.startsWith('execution.') ? field : field.split('.')[0]!;
+    const name = field === 'criteria' ? `criteria[${Math.max(0, missing)}]` : section;
+    // A disabled mode selector cannot take focus. Its explanation can.
+    const input = panel?.querySelector<HTMLElement>(`[name="${CSS.escape(name)}"]:not(:disabled)`)
+      ?? panel?.querySelector<HTMLElement>(`[data-field="${CSS.escape(section)}"]`)
+      ?? panel?.querySelector<HTMLElement>('[tabindex="0"]');
     input?.focus();
+    input?.scrollIntoView?.({ block: 'nearest' });
   }, [pendingFocus, picker, task]);
   useEffect(() => {
     if (!focusIssue) return;
@@ -298,7 +303,8 @@ function Canvas({ deliveries, agents, editorLayout, locked, issues, focusIssue, 
         <Button size="icon" className={iconClass} variant="ghost" aria-label="适应画布" title="适应画布" onClick={() => void flow.fitView(fitOptions).then(() => persistView(flow.getViewport()))}><Maximize size={15} /></Button>
       </div>
     </>}
-    {task && !picker && <Inspector task={task} tasks={deliveries} agents={agents} locked={locked} update={(patch, group) => update(task.id, patch, group)}
+    {task && !picker && <Inspector task={task} tasks={deliveries} agents={agents} locked={locked} executionEditor={executionEditor} issues={issues}
+      update={(patch, group) => update(task.id, patch, group)}
       close={close} remove={() => remove(task)} connect={() => open({ type: 'connect', source: task.id })} disconnect={disconnect} />}
     {edge && <div className="absolute inset-x-2 top-2 mx-auto flex w-fit max-w-[95%] items-center gap-2 rounded-xl border border-border bg-card p-2 shadow-md">
       <span className="truncate pl-2">{edge.ariaLabel}</span>

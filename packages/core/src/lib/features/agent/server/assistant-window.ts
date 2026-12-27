@@ -87,7 +87,8 @@ class AssistantWindowService {
 
   /** Filter old list APIs as well as direct get, send, stop, destroy, task and delete paths. */
   isManaged(sessionId: string): boolean {
-    return typeof sessionId === 'string' && this.owners.has(key(sessionId));
+    // Legacy window cleanup can resolve another session by project. Only the item host may release it.
+    return typeof sessionId === 'string' && (this.owners.has(key(sessionId)) || agentManager.hasItemReservation(sessionId));
   }
 
   /** Hold across the entire legacy operation (including a live stream), release in finally. */

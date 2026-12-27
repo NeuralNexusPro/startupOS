@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { SolutionExecutionContractPort } from '../../../lib/features/solution';
 import type {
@@ -103,6 +104,29 @@ export async function runReadRun(
   throw new Error(`Collaboration run not found: ${runId}`);
 }
 
+// A concurrent Windows reader can briefly prevent replacement of ledger.json.
+// Keep the mutation lock and the same staged bytes. Never unlink the live ledger.
+const renameDelaysMs = [10, 20, 40, 80, 160];
+
+export async function replaceRunLedgerFile(
+  temporary: string, filePath: string, beforeRename?: () => void,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    // The lease or shutdown state can change during backoff. Only retry the rename.
+    beforeRename?.();
+    try {
+      await fs.rename(temporary, filePath);
+      return;
+    } catch (error) {
+      const wait = renameDelaysMs[attempt];
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (process.platform !== 'win32' || wait === undefined
+        || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw error;
+      await delay(wait);
+    }
+  }
+}
+
 export async function runWriteRunCas(
   ctx: ContractExecutionCtx,
   snapshot: CollaborationRunSnapshot,
@@ -120,7 +144,7 @@ export async function runWriteRunCas(
   const temporary = `${filePath}.${randomUUID()}.tmp`;
   await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), 'utf8');
   try {
-    await fs.rename(temporary, filePath);
+    await replaceRunLedgerFile(temporary, filePath);
     ctx.observers.get(snapshot.runId)?.observer.checkpoint();
   } finally {
     await fs.unlink(temporary).catch((error: unknown) => {

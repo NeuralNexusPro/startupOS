@@ -133,6 +133,11 @@ export abstract class Launcher {
    */
   abstract launch(ctx: LaunchContext): Promise<LaunchResult>;
 
+  protected itemWorkspace(ctx: Pick<LaunchContext, 'sessionId'>) {
+    // Ordinary launcher adapters do not need to implement item reservations.
+    return ctx.sessionId ? agentManager.initializingItemWorkspace?.(ctx.sessionId) : undefined;
+  }
+
   /**
    * 读取入口内容（Agent.md, SKILL.md, 本体文件等）
    * 返回 key-value 对，key 为文件名（不含扩展名），value 为文件内容
@@ -160,6 +165,13 @@ export abstract class Launcher {
     params: CreateSessionRequest & { agentType: string; agentBaseDir?: string; llmConfig?: LaunchContext['llmConfig'] },
   ): Promise<{ sessionId: string; isNew: boolean }> {
     params.llmConfig = this.resolveLLMConfig(params.llmConfig);
+    const item = this.itemWorkspace(params);
+    if (item) {
+      // Always create. A persisted Worker session is history, never a fresh execution grant.
+      params.projectContext = { ...params.projectContext, userId: item.userId };
+      const session = await agentSessionService.createSession(params);
+      return { sessionId: session.sessionId, isNew: true };
+    }
     // 自动设置工作目录，确保工具使用正确的当前路径
     if (params.agentBaseDir) {
       params.projectContext = {
@@ -175,6 +187,7 @@ export abstract class Launcher {
         params.projectId,
       );
       if (existing) {
+        if ('itemWorker' in existing) throw new Error('Worker history is read-only');
         return { sessionId: existing.sessionId, isNew: false };
       }
     }

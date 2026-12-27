@@ -37,4 +37,18 @@ describe('standalone WorkItem planning', () => {
     const broken = { ...value, plan: { ...value.plan, levels: [[step('plan', ['missing'])]] } };
     expect(() => planStandaloneWorkItems(broken)).toThrow('上游尚未完成');
   });
+
+  it('ACB.7-C5 copies the setting without expanding the parent or defaulting legacy deliveries', () => {
+    for (const execution of [{ mode: 'forEach', maxConcurrency: 1 }, { mode: 'once' }] as const) {
+      const source = binding();
+      const model = { ...step('plan', ['research']), execution };
+      const items = planStandaloneWorkItems({
+        ...source, plan: { ...source.plan, levels: [[step('research')], [model]] },
+      });
+      expect(items).toHaveLength(2);
+      expect(items[0]).not.toHaveProperty('execution');
+      expect(items[1]?.execution).toStrictEqual(execution);
+      expect(items[1]?.execution).not.toBe(execution);
+    }
+  });
 });

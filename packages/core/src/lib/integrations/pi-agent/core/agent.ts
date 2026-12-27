@@ -3,6 +3,7 @@ import { CHAT_IMAGE_LIMITS, ChatImageError, assertChatVision, getChatModelCapabi
  * OriginOSAgent 主类——状态字段、initialize、事件路由与执行编排，completion 逻辑薄委托至 agent-completion.ts。
  */
 
+import { bindToolsToSession } from "../tools/bind-session";
 import { isDeepStrictEqual } from "node:util";
 import type {
 	AgentEvent,
@@ -271,7 +272,8 @@ export class OriginOSAgent {
 		this.healthMonitor.markAsRunning();
 	}
 
-	private createPiAgent(initialState: Pick<Agent["state"], "systemPrompt" | "model" | "thinkingLevel" | "tools" | "messages">): Agent {
+	private createPiAgent(initialState: Pick<Agent["state"], "systemPrompt" | "model" | "thinkingLevel" | "tools" | "messages">, isolated = false): Agent {
+		const compaction = isolated ? new SemanticCompaction() : this.compaction;
 		// Pi snapshots the model at loop start. Each projection prepares exactly one dispatch,
 		// including tool continuations, without writing the resolved window back to the model.
 		let prepared: { model: RuntimeModel; changed: AbortSignal } | undefined;
@@ -345,7 +347,7 @@ export class OriginOSAgent {
 				const messages = history.filter((message, index) =>
 					index >= this.turnHistoryStart || message.role !== "user" || !this.hiddenMessages.has(message)
 					|| getMessageText(message).startsWith("[Internal Task Runtime]"));
-				const turnRecall = await this.prefetchTurnContext(messages, signal);
+				const turnRecall = isolated ? "" : await this.prefetchTurnContext(messages, signal);
 				signal?.throwIfAborted();
 				const { state } = agent;
 				// A switch interrupts only this waiter. Resolve again before projecting onto the new service.
@@ -360,13 +362,13 @@ export class OriginOSAgent {
 				try {
 					const input = {
 						messages, model, stableSystem: state.systemPrompt,
-						sessionContext: this.sessionContext, tools: state.tools, turnRecall,
+						sessionContext: isolated ? "" : this.sessionContext, tools: state.tools, turnRecall,
 						loopWarning: this.loopWarning, retry: this.contextRetry,
 					};
 					// An explicit continue() replays existing input without appending a prompt.
 					const projection = history.length <= this.turnHistoryStart || this.chatRecovery
 						? projectContext(input)
-						: await this.compaction.project(
+						: await compaction.project(
 							input, (context, options) => streamWithCredentials(requestModel, context, options).result(),
 							signal, this.hiddenMessages,
 						);
@@ -1198,6 +1200,39 @@ export class OriginOSAgent {
 
 	isBusy(): boolean {
 		return this.activeOperationCount > 0;
+	}
+
+	/** The active host tool owns this private loop. Its messages never enter the outer receipt stream. */
+	async runIsolatedToolTask(
+		tools: AgentTool[], prompt: string, signal: AbortSignal, observe?: (event: AgentEvent) => void,
+	): Promise<string> {
+		signal.throwIfAborted();
+		if (!this.agent || this.isDestroyed || !this.isBusy() || !tools.length || !prompt.trim()) {
+			throw new Error("缺少活动工具会话");
+		}
+		const { model, thinkingLevel, systemPrompt } = this.agent.state;
+		const worker = this.createPiAgent({
+			model, thinkingLevel, systemPrompt, messages: [],
+			tools: bindToolsToSession(tools, this.sessionId),
+		}, true);
+		// Dedicated transcript observer. Forwarding to the parent emitter would invalidate its single-tool receipt.
+		const unsubscribe = observe && worker.subscribe(observe);
+		const abort = () => worker.abort();
+		signal.addEventListener("abort", abort, { once: true });
+		try {
+			await worker.prompt(prompt);
+			await worker.waitForIdle();
+			signal.throwIfAborted();
+			const last = worker.state.messages.at(-1);
+			if (!last || last.role !== "assistant"
+				|| last.stopReason === "error" || last.stopReason === "aborted") {
+				throw new Error("逐项工具内部执行未完成");
+			}
+			return getMessageText(last);
+		} finally {
+			unsubscribe?.();
+			signal.removeEventListener("abort", abort);
+		}
 	}
 
 	getLastOperationFinishedAt(): number {

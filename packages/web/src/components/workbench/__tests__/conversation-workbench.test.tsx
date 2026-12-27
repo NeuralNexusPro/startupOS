@@ -230,7 +230,7 @@ describe('Conversation Workbench hosts and state', () => {
     expect(screen.getAllByRole('tab')).toHaveLength(2);
     fireEvent.click(screen.getByRole('tab', { name: '未确认方案候选' }));
     expect(screen.getByRole('tab', { name: '未确认方案候选' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByText('工件证据：session/project/build/artifact 绑定已校验')).toBeInTheDocument();
+    expect(screen.queryByText(/工件证据/)).not.toBeInTheDocument();
     expect(screen.queryByText(/质量证据/)).toBeNull();
 
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 700 });

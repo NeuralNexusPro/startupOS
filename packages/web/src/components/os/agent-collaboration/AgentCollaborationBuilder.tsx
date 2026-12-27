@@ -13,9 +13,10 @@ import { Button } from '@/components/ui/button';
 
 import { AgentCollaborationRunPanel } from './AgentCollaborationRunPanel';
 import { CollaborationFlow } from './flow';
+import { FlowFileActions } from './FlowFileActions';
 
 import type { AgentCollaborationExecutionPlan } from '@originos/core/lib/features/agent-collaboration';
-import type { AgentCollaborationDefinition as Definition, CollaborationValidationIssue as Issue } from '@originos/core/lib/features/agent-collaboration/types';
+import type { AgentCollaborationDefinition as Definition, CollaborationFlowData, CollaborationValidationIssue as Issue } from '@originos/core/lib/features/agent-collaboration/types';
 
 interface Props {
   agents: Array<{ id: string; name: string; agentType: 'assistant' | 'role-agent' | 'unknown' }>;
@@ -30,8 +31,11 @@ interface Props {
 type Panel = 'list' | 'goals' | 'issues' | 'runs' | null;
 const fields = { name: '协作名称', goal: '协作目标', finalDeliverable: '最终交付物' } as const;
 const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2 focus-visible:outline-ring';
+const hasInlineIssue = ({ path }: Issue): boolean => /^deliveries\[\d+\]\.(execution\.(mode|maxConcurrency)|dependsOn|artifactPath|artifactDisplay)$/.test(path);
 
-const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & { definition: Definition }): React.JSX.Element => {
+const Runs = ({ definition, onOpenTaskBoard, supportsForEach }: Pick<Props, 'onOpenTaskBoard'> & {
+  definition: Definition; supportsForEach: boolean;
+}): React.JSX.Element => {
   const [plan, setPlan] = useState<AgentCollaborationExecutionPlan>();
   const [error, setError] = useState('');
   useEffect(() => {
@@ -47,14 +51,22 @@ const Runs = ({ definition, onOpenTaskBoard }: Pick<Props, 'onOpenTaskBoard'> & 
     {plan && <details className="mb-4 text-sm"><summary className="cursor-pointer font-medium">执行顺序 · {plan.levels.length} 个阶段</summary>
       <ol className="mt-2 list-inside list-decimal space-y-1 text-muted-foreground">{plan.levels.map((level, i) => <li key={i}>{level.map(step => step.title).join('、')}</li>)}</ol>
     </details>}
-    <AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={board} />
+    <AgentCollaborationRunPanel definition={definition} onOpenTaskBoard={board}
+      onLaunchBatch={supportsForEach ? (): void => onOpenTaskBoard() : undefined} />
   </>;
 }
 
 export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAgents, leaveGuard, agentsLoading, agentLoadError, reloadAgents }: Props): React.JSX.Element => {
   const [store] = useState(createBuilderStore);
-  const { definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history } = useStore(store);
+  const {
+    definition, baseline, items, initialized, past, future, pending, error, serverIssues, change, select, load, write, history,
+    importFlow, exportFlow,
+    executionCapabilities, setExecutionCapabilities, concurrencyInputs, setExecutionMode, setConcurrencyInput, blurConcurrencyInput,
+  } = useStore(store);
   const [panel, setPanel] = useState<Panel>(null);
+  const [imported, setImported] = useState<Definition>();
+  const [fileError, setFileError] = useState('');
+  useEffect(() => { setFileError(''); }, [definition]);
   const [focusIssue, setFocusIssue] = useState<Issue | null>(null);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState(false);
@@ -82,14 +94,19 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const agentIds = useMemo(() => new Set(agents.filter(a => a.agentType !== 'unknown').map(a => a.id)), [agents]);
   const issues = useMemo(() => {
     if (!initialized || published || waitingForAgents) {return [];}
-    const local = validateAgentCollaboration(definition, agentIds);
+    const local = validateAgentCollaboration(definition, agentIds, executionCapabilities);
     return [...local, ...serverIssues.filter(issue => !local.some(item => item.path === issue.path && item.message === issue.message))];
-  }, [definition, agentIds, serverIssues, initialized, published, waitingForAgents]);
+  }, [definition, agentIds, executionCapabilities, serverIssues, initialized, published, waitingForAgents]);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setListError(false);
     const firstLoad = !store.getState().initialized;
+    void definitions.capabilities(controller.signal).then(capabilities => {
+      if (!controller.signal.aborted) {setExecutionCapabilities(capabilities);}
+    }).catch(() => {
+      if (!controller.signal.aborted) {setExecutionCapabilities({ supportsForEach: false });}
+    });
     void load(controller.signal).then(() => {
       const { items: saved, definition: current } = store.getState();
       if (!controller.signal.aborted && firstLoad && saved[0] === current) {setPanel('list');}
@@ -97,7 +114,7 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
       if (!controller.signal.aborted) {setListError(true);}
     }).finally(() => { if (!controller.signal.aborted) {setLoading(false);} });
     return () => controller.abort();
-  }, [load, attempt, store]);
+  }, [load, attempt, store, setExecutionCapabilities]);
 
   const guard = useCallback((proceed: () => void) => {
     const state = store.getState();
@@ -120,9 +137,17 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
   const open = (item?: Definition): void => guard(() => {
     select(item); setPanel(null); setFocusIssue(null);
   });
-  const leave = async (save: boolean): Promise<void> => {
-    if (save && !await write('save')) {return;}
-    dialog.current?.close(); next.current?.(); next.current = null;
+  const openFile = (flow: CollaborationFlowData): void => {
+    if (dialog.current?.open) {return;}
+    setFileError('');
+    guard(() => {
+      void importFlow(flow).then(saved => {
+        if (!saved) {return;}
+        setImported(store.getState().definition);
+        setPanel(null);
+        setFocusIssue(null);
+      });
+    });
   };
   const locate = (issue: Issue): void => {
     if (Object.hasOwn(fields, issue.path)) {
@@ -132,10 +157,24 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
       setPanel(null); setFocusIssue({ ...issue });
     }
   };
-  const publish = async (): Promise<void> => {
-    if (issues.length) { setPanel('issues'); return; }
-    if (await write('publish')) { setPanel(null); setFocusIssue(null); }
-    else if (store.getState().serverIssues.length) {setPanel('issues');}
+  const submit = async (operation: 'save' | 'publish'): Promise<boolean> => {
+    // The store also validates unblurred input, which can differ from the last valid definition.
+    const blocked = operation === 'publish' && issues.length > 0;
+    if (!blocked && await write(operation)) {
+      if (operation === 'publish') { setPanel(null); setFocusIssue(null); }
+      return true;
+    }
+    const problems = blocked ? issues : store.getState().serverIssues;
+    const field = problems.find(hasInlineIssue);
+    if (field) {
+      if (dialog.current?.open) { dialog.current.close(); next.current = null; }
+      locate(field);
+    } else if (operation === 'publish' && problems.length) {setPanel('issues');}
+    return false;
+  };
+  const leave = async (save: boolean): Promise<void> => {
+    if (save && !await submit('save')) {return;}
+    dialog.current?.close(); next.current?.(); next.current = null;
   };
   const name = definition.name || '未命名协作';
   const showStatus = dirty || Boolean(definition.updatedAt);
@@ -150,22 +189,24 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         event.preventDefault();
         // Inline node text commits on blur; submit that value, not the previous draft.
         if (event.target instanceof HTMLInputElement && event.target.closest('.react-flow__node')) event.target.blur();
-        void write('save');
+        void submit('save');
       }
       if (event.key.toLowerCase() === 'z' && !(event.target as HTMLElement).closest('input,textarea,[contenteditable]')) {
         event.preventDefault(); history(event.shiftKey ? 'redo' : 'undo');
       }
     }}>
-    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-3">
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-[1_1_21rem] items-center gap-2">
         <div className="flex shrink-0 items-center gap-1">
           <Button size="sm" variant={panel === 'list' ? 'secondary' : 'outline'} aria-label="我的协作" aria-expanded={panel === 'list'} className="gap-1.5 px-2" onClick={() => toggle('list')}>
             <PanelLeft size={16} className="hidden sm:block" />我的协作
             <span className="rounded bg-secondary px-1.5 text-xs tabular-nums text-secondary-foreground">{loading ? '…' : listError ? '—' : items.length}</span>
           </Button>
-          <Button size="sm" variant="ghost" className="w-8 gap-1 px-0 xl:w-auto xl:px-2" aria-label="新建协作" title="新建协作" onClick={() => open()} disabled={busy}>
-            <Plus size={16}/><span className="hidden xl:inline">新建协作</span>
+          <Button size="sm" variant="ghost" className="w-8 gap-1 px-0 [@container_(min-width:960px)]:w-auto [@container_(min-width:960px)]:px-2" aria-label="新建协作" title="新建协作" onClick={() => open()} disabled={busy}>
+            <Plus size={16}/><span className="hidden [@container_(min-width:960px)]:inline">新建协作</span>
           </Button>
+          <FlowFileActions key={`${definition.id}:${definition.version}:${definition.status}`} disabled={busy || loading}
+            onImport={openFile} onExport={exportFlow} onError={setFileError} />
         </div>
         {initialized && <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -187,12 +228,19 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
           {showStatus && <span role="status" className="mr-1 text-xs text-muted-foreground">{status}</span>}
           <Button size="icon" variant="ghost" className="size-8" aria-label="撤销" title="撤销" disabled={busy || !past.length} onClick={() => history('undo')}><Undo2 size={16}/></Button>
           <Button size="icon" variant="ghost" className="size-8" aria-label="重做" title="重做" disabled={busy || !future.length} onClick={() => history('redo')}><Redo2 size={16}/></Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void write('save')}>保存草稿</Button>
-          <Button size="sm" className="brand-gradient" disabled={busy || waitingForAgents} onClick={() => void publish()}>检查并发布</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void submit('save')}>保存草稿</Button>
+          <Button size="sm" className="brand-gradient" disabled={busy || waitingForAgents} onClick={() => void submit('publish')}>检查并发布</Button>
         </>}
       </div>}
     </header>
-    {error && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
+    {fileError && <p role="alert" className="px-4 py-2 text-destructive">{fileError}</p>}
+    {definition === imported && !error && !fileError && <div role="status" className="flex items-center gap-2 border-b border-border bg-muted/50 px-4 py-1 text-xs">
+      <Check size={14} className="shrink-0 text-primary" />
+      <span>已导入为新草稿。{!waitingForAgents && definition.deliveries.some(item => !agentIds.has(item.agentId))
+        && '部分助手不可用，请单独安装 Agent 包或在节点中重新选择助手。'}</span>
+      <Button size="icon" variant="ghost" aria-label="关闭导入提示" className="ml-auto size-7 shrink-0" onClick={() => setImported(undefined)}><X size={14}/></Button>
+    </div>}
+    {error && !issues.some(issue => hasInlineIssue(issue) && issue.message === error) && <p role="alert" className="px-4 py-2 text-destructive">{error}</p>}
     {listError && <p role="alert" className="px-4 py-2">无法读取协作列表。<button className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button></p>}
     <div className="relative isolate flex min-h-0 flex-1 overflow-hidden [container-type:inline-size]">
       <div className="relative min-w-0 flex-1">
@@ -205,6 +253,7 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
         </div>}
         {initialized && !waitingForAgents && <CollaborationFlow key={`${definition.id}:${definition.version}:${definition.status}`} agents={agents} deliveries={definition.deliveries}
           editorLayout={definition.editorLayout} locked={published || busy} issues={issues} focusIssue={focusIssue} onManageAgents={onManageAgents}
+          executionEditor={{ executionCapabilities, concurrencyInputs, setExecutionMode, setConcurrencyInput, blurConcurrencyInput }}
           onChange={(deliveries, editorLayout, group) => change({ deliveries, editorLayout }, group, group === 'viewport')} />}
       </div>
       {panel && <div className={`absolute inset-0 z-30 flex bg-foreground/5 ${panel === 'list' ? '[@container_(min-width:960px)]:static [@container_(min-width:960px)]:order-first' : ''}`} onClick={event => { if (event.target === event.currentTarget) {setPanel(null);} }}>
@@ -236,7 +285,8 @@ export const AgentCollaborationBuilder = ({ agents, onOpenTaskBoard, onManageAge
                 {task && <span className="mr-2 font-medium">{definition.deliveries[Number(task)]?.title || `任务 ${Number(task) + 1}`} ·</span>}{message}
               </button>;
             })}
-            {panel === 'runs' && published && <Runs definition={definition} onOpenTaskBoard={onOpenTaskBoard}/>}
+            {panel === 'runs' && published && <Runs definition={definition} onOpenTaskBoard={onOpenTaskBoard}
+              supportsForEach={executionCapabilities.supportsForEach} />}
           </div>
         </aside>
       </div>}

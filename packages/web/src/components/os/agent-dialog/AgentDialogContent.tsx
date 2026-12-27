@@ -52,6 +52,7 @@ import { useChatAttachments } from '@/lib/hooks/use-file-upload';
 
 import { parseAgentDialogPresentation, type AgentDialogPresentation } from './agent-dialog-presentation';
 import { shouldShowAgentTaskPanel } from './agent-task-panel-visibility';
+import { AgentDialogFrame } from './AgentDialogFrame';
 import { AgentSessionSidebar, getSessionTitle, type SessionHistoryItem } from './AgentSessionSidebar';
 import { AgentTaskCard } from './AgentTaskCard';
 import { AgentTaskDraftCard } from './AgentTaskDraftCard';
@@ -1068,8 +1069,11 @@ const AgentDialogView = ({
   const workbenchLabel = workbenchOpen ? '收起工作台' : '展开工作台';
 
   const content = (
-    <div ref={hostRef} className="relative flex h-full min-h-0 min-w-0 flex-col text-gray-800 dark:text-gray-200">
-      <header className={`native-drag-region relative z-50 flex h-12 shrink-0 items-center whitespace-nowrap border-b border-black/5 bg-white/30 backdrop-blur-acrylic dark:border-white/10 dark:bg-gray-900/30 ${compactHeader ? 'gap-1 px-2' : 'gap-2 px-3'}`}>
+    <AgentDialogFrame
+      hostRef={hostRef} compact={compactHeader} name={displayName} title={sessionTitle}
+      icon={agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}
+      status={<StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />}
+      navigation={
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
@@ -1093,16 +1097,8 @@ const AgentDialogView = ({
             <HeaderIcon name="new-session" />
           </button>
         </div>
-        <span aria-hidden="true" className="h-4 w-px shrink-0 bg-gray-400/40" />
-        <span aria-hidden="true" className="shrink-0 text-xl">{agent?.icon || (resolvedAgentType === 'role-agent' ? '🎭' : '🤖')}</span>
-        <h2 className="min-w-0 max-w-56 truncate text-sm font-bold text-gray-900 dark:text-white" title={displayName}>
-          {displayName}
-        </h2>
-        <StatusIndicator status={agent?.status || AgentStatus.RUNNING} isThinking={isThinking} />
-        <span aria-hidden="true" className="h-4 w-px shrink-0 bg-gray-400/40" />
-        <span className="min-w-0 flex-1 truncate text-sm text-gray-600 dark:text-gray-300" title={sessionTitle}>
-          {sessionTitle}
-        </span>
+      }
+      actions={<>
         {exportEntryType && (
           <EntryExportButton entryType={exportEntryType} entryId={agentId} />
         )}
@@ -1121,9 +1117,8 @@ const AgentDialogView = ({
             {!compactHeader && '工作台'}
           </button>
         )}
-      </header>
-
-      <div className="relative flex min-h-0 flex-1">
+      </>}
+    >
         {historyOpen && narrow && (
           <button
             type="button"
@@ -1198,8 +1193,7 @@ const AgentDialogView = ({
             />
           )}
         </div>
-      </div>
-    </div>
+    </AgentDialogFrame>
   );
 
   if (!assistant) {

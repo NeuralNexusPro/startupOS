@@ -12,11 +12,13 @@
  *   /api/sandbox/apps/test-app/style.css    → serve data/test-app/style.css
  */
 
-import { NextRequest, NextResponse } from 'next/server';
 import { existsSync, readFileSync, statSync } from 'fs';
 import path from 'path';
-import { getMimeType } from '@originos/core/lib/features/sandbox/mime';
+
+import { NextRequest, NextResponse } from 'next/server';
+
 import { CONSOLE_BRIDGE_SCRIPT } from '@originos/core/lib/features/sandbox/console-bridge';
+import { getMimeType } from '@originos/core/lib/features/sandbox/mime';
 import { getDataRoot } from '@originos/core/lib/paths';
 
 const DATA_DIR = getDataRoot();
