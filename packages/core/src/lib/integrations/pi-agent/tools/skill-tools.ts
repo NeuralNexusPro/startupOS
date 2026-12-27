@@ -12,6 +12,7 @@ import { existsSync, readFileSync, symlinkSync, mkdirSync } from "fs";
 import path from "path";
 import { getDataRoot } from '../../../paths';
 import { getToolContext } from "./context";
+import { workerDelivery } from "./worker-inputs";
 
 // ============================================================================
 // 工具执行辅助
@@ -222,6 +223,7 @@ const SkillTool: ToolRegistration = {
 			const originalBaseDir = targetSkill.baseDir;
 
 			const toolContext = getToolContext();
+			const delivery = workerDelivery();
 			const workingDir = toolContext.workingDirectory || getDataRoot();
 
 			const skillCode = targetSkill.code || targetSkill.name;
@@ -230,10 +232,11 @@ const SkillTool: ToolRegistration = {
 			// 软链接：{workingDir}/.skills/{skillCode}/ → {originalBaseDir}
 			const skillsDir = path.join(workingDir, ".skills");
 			const skillLinkPath = path.join(skillsDir, skillCode);
-			const resolvedBaseDir = !toolContext.isolated && existsSync(skillLinkPath) ? skillLinkPath : originalBaseDir;
+			const linkAllowed = !toolContext.isolated && !delivery;
+			const resolvedBaseDir = linkAllowed && existsSync(skillLinkPath) ? skillLinkPath : originalBaseDir;
 
-			// 逐项会话只使用已装载的只读技能，不建立跨目录软链接。
-			if (!toolContext.isolated) {
+			// 逐项会话和路径交付均不在助手目录建立跨目录软链接。
+			if (linkAllowed) {
 				try {
 					if (!existsSync(skillsDir)) {
 						mkdirSync(skillsDir, { recursive: true });
@@ -249,7 +252,7 @@ const SkillTool: ToolRegistration = {
 			}
 
 			// 构建 skill output 目录：workingDir/output/{skillCode}
-			const outputDir = path.join(workingDir, "output", skillCode);
+			const outputDir = delivery?.directory ?? path.join(workingDir, "output", skillCode);
 
 			// 系统内置 skills 写入 data/ 时指向项目根目录（通过 workingDirectory 已保证）
 
@@ -257,7 +260,7 @@ const SkillTool: ToolRegistration = {
 			const lines: string[] = [];
 
 			// === Base Directory ===
-			if (resolvedBaseDir) {
+			if (resolvedBaseDir && !delivery) {
 				lines.push(`Base directory for this skill: ${resolvedBaseDir}`);
 				lines.push("");
 				lines.push("You are running in the skill's directory. All relative paths are resolved from this directory.");
@@ -269,8 +272,12 @@ const SkillTool: ToolRegistration = {
 			lines.push(`**Output Directory**: ${outputDir}`);
 			lines.push("");
 			lines.push("All generated artifacts MUST be saved to the output directory above.");
-			lines.push("Use paths relative to the working directory when calling file tools, for example `output/{skillCode}/result.md`.");
-			lines.push("For shell commands, use the concrete output directory path shown above.");
+			if (delivery) {
+				lines.push(`请使用本轮交付根下的相对路径，遵循交付模板 ${delivery.template}。`);
+			} else {
+				lines.push("Use paths relative to the working directory when calling file tools, for example `output/{skillCode}/result.md`.");
+				lines.push("For shell commands, use the concrete output directory path shown above.");
+			}
 			lines.push("The output directory will be automatically created if it doesn't exist.");
 			lines.push("");
 

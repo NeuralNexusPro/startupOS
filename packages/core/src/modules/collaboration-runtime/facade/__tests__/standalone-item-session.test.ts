@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getModel, streamSimple, type AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { NotificationManager } from '../../../../lib/integrations/pi-agent/notif
 import { StandaloneBoardHost, StandaloneItemCapacity, type StandaloneBoardHostOptions } from '../standalone-board-host';
 import type { StandaloneItemCompletionProof } from '../standalone-execution-supervision';
 import { readStandaloneDeliverableFile, readStandaloneDeliverables } from '../standalone-deliverables';
+import { checkResumeInputs, checkStandaloneItemFiles } from '../standalone-item-tool';
 import type { StandaloneItemSessionReader, StandaloneItemSessionHost } from '../index';
 import type { StandaloneRunLedger } from '../standalone-work-item-plan';
 import { toolName } from './standalone-batch-fixture';
@@ -27,7 +28,7 @@ afterEach(async () => {
 });
 
 async function setup(
-  count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' | 'length' | 'toolStop' = 'normal',
+  count = 1, question = false, variant: 'normal' | 'preview' | 'duplicate' | 'text' | 'length' | 'toolStop' | 'group' = 'normal',
   boardMessage?: (inputRoot: string) => string,
 ) {
   const f = await fixture(count, count, false, 'parent', undefined, boardMessage);
@@ -43,7 +44,12 @@ async function setup(
     exports.createTools = async ({agentBaseDir, dataRoot}) => ['inspect_note','save_note','preview_note'].map(name => ({
       name, label:name, description:name, category:'system', enabled:true, parameters:{type:'object',properties:{}},
       async execute(callId) {
-        const input = await fs.readFile(path.join(agentBaseDir, '01.dwg'));
+        const files = await fs.readdir(agentBaseDir);
+        const input = await fs.readFile(path.join(agentBaseDir, files.find(file => file.endsWith('.dwg'))));
+        const notes = {};
+        for (const file of files.filter(file => file.endsWith('.txt'))) {
+          notes[file] = await fs.readFile(path.join(agentBaseDir, file), 'utf8');
+        }
         const digest = crypto.createHash('sha256').update(input).digest('hex');
         if (name === 'preview_note') return {content:[], details:{presentationAction:{view:'preview'}}};
         if (name === 'inspect_note' && callId === 'pause-0') return {
@@ -51,7 +57,7 @@ async function setup(
           details: {execution_control: {requires_new_request:true, userSuggestion:'PRIVATE'}}
         };
         if (name === 'save_note') await fs.writeFile(path.join(dataRoot, 'result'), input);
-        return { content:[{type:'text',text:'Done'}], details:{ digest, buildId:'edition-2', callId } };
+        return { content:[{type:'text',text:'Done'}], details:{ digest, buildId:'edition-2', callId, notes } };
       }
     }));`);
   const prompts: string[] = [];
@@ -82,7 +88,7 @@ async function setup(
     const last = calls.at(-1)!;
     expect(first.toolName).toBe('inspect_note');
     expect(last.toolName).toBe('save_note');
-    expect(input.displayName).toBe('01.dwg');
+    expect(input.displayName).toBe(variant === 'group' ? 'part.dwg' : '01.dwg');
     expect(agentBaseDir).toBe(path.join(dataRoot, 'agents/modeler'));
     const data = await readFile(path.join(dataRoot, 'result'));
     expect(sha(data)).toBe(input.digest);
@@ -134,6 +140,198 @@ async function setup(
   return { ...f, current, target, access: { ...target, userId }, locator, create, reader, read, send, journal,
     capacity, item, dependencies, onError, prompts };
 }
+
+async function grouped(count = 1) {
+  const f = await setup(count, false, 'group');
+  const members = await Promise.all(f.names.map(async (name, i) => {
+    const folder = path.posix.dirname(name);
+    return Promise.all(['left', 'right'].map(async side => {
+      const relativePath = `${folder}/${side}/detail.txt`;
+      const data = Buffer.from(`${side}-${i}`);
+      await mkdir(path.join(f.inputRoot, folder, side));
+      await writeFile(path.join(f.inputRoot, relativePath), data);
+      return { relativePath, displayName: 'detail.txt', bytes: data.length, digest: sha(data) };
+    }));
+  }));
+  f.item.authorize = async scope => {
+    const grant = await f.authorize(scope);
+    return { ...grant, primaryName: 'part.dwg', additionalFiles: members[f.names.indexOf(grant.relativePath)]! };
+  };
+  return { ...f, members, member: path.join(f.inputRoot, members[0]![0]!.relativePath) };
+}
+
+describe('ACB8-T5 逐项会话的目录材料', () => {
+  it('目录仅有一份文件仍使用首文件名，保持首件摘要', async () => {
+    const f = await grouped();
+    f.members[0] = [];
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    expect(rows(await f.current())[0]!.status).toBe('submitted');
+    expect(f.prompts[0]).toContain('[附件: part.dwg (part.dwg)]');
+    expect(f.read.mock.calls[0]![0].input).toMatchObject({ displayName: 'part.dwg', digest: sha(f.inputs[0]!) });
+  });
+
+  it('两个目录各启动一次原生会话，同名成员内容互不串用，回执仍绑定首文件', async () => {
+    const f = await grouped(2);
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    const ledger = await f.current();
+    expect(rows(ledger).map(row => row.status)).toEqual(['submitted', 'submitted']);
+    expect(f.read).toHaveBeenCalledTimes(2);
+    expect(new Set(f.read.mock.calls.map(([req]) => req.agentBaseDir)).size).toBe(2);
+    expect(f.prompts).toHaveLength(2);
+    for (const prompt of f.prompts) {
+      expect(prompt).toContain('[附件: part.dwg (part.dwg)、detail.txt (detail.txt)、2-detail.txt (2-detail.txt)]');
+      expect(prompt).not.toContain(f.inputRoot);
+      expect(prompt).not.toContain('01.dwg');
+    }
+    for (const [req] of f.read.mock.calls) {
+      const i = rows(ledger).findIndex(row => row.itemId === req.attempt.itemId);
+      expect(req.input).toMatchObject({ displayName: 'part.dwg', digest: sha(f.inputs[i]!) });
+      for (const call of req.calls) expect(call.details).toEqual(expect.objectContaining({
+        notes: { 'detail.txt': `left-${i}`, '2-detail.txt': `right-${i}` },
+      }));
+      const receipt = rows(ledger)[i]!.workerAttempts![0]!.submission!.receipt;
+      expect(receipt.input).toEqual({ bytes: req.input.bytes, digest: req.input.digest, version: req.input.version });
+      expect(JSON.stringify(receipt)).not.toContain('detail.txt');
+      await expect(realpath(req.agentBaseDir)).rejects.toThrow();
+    }
+    await writeFile(f.member, 'swap-0');
+    expect(await host.store.readStandaloneItemResult(f.locator(ledger))).toEqual({ status: 'unavailable' });
+    const output = rows(ledger)[0]!.workerAttempts![0]!.submission!.receipt.outputs[0]!;
+    const consumer = vi.fn(collect);
+    await expect(host.store.readStandaloneItemFile(f.locator(ledger), output.ref, consumer)).rejects.toThrow();
+    expect(consumer).not.toHaveBeenCalled();
+    expect((await host.store.readStandaloneItemResult(f.locator(ledger, 1))).status).toBe('available');
+  });
+
+  it('组内文件不能充当补料，授权的新补料与原组在新工作区完整交付', async () => {
+    const f = await grouped();
+    const data = Buffer.from('separate');
+    await writeFile(path.join(f.inputRoot, 'extra.txt'), data);
+    f.read.mockResolvedValueOnce(null);
+    f.item.authorizeSupplement = async scope => {
+      const member = f.members[0]![0]!;
+      const file = scope.reference === 'alias' ? member : { relativePath: 'extra.txt', bytes: data.length, digest: sha(data) };
+      return { scope, inputRoot: f.inputRoot, relativePath: file.relativePath, inputBytes: file.bytes,
+        digest: file.digest, displayName: 'detail.txt' };
+    };
+    const host = f.create({
+      inspectIssue: async attempt => ({ attempt, issue: { status: 'needs_input', stopped: true, reason: '需要补充资料' } }),
+    });
+    await host.advance(f.target);
+    await host.drain();
+    const before = await f.current();
+    const command = { ...f.locator(before), expectedItemRevision: rows(before)[0]!.revision,
+      operationId: 'materials', action: 'supplementItem' as const, reference: 'separate' };
+    await expect(host.resumeItem(f.access, { ...command, reference: 'alias' })).rejects.toThrow();
+    expect(await f.current()).toEqual(before);
+    await host.resumeItem(f.access, command);
+    await host.drain();
+    const row = rows(await f.current())[0]!;
+    expect(row.status).toBe('submitted');
+    expect(row.workerAttempts).toHaveLength(2);
+    const first = f.read.mock.calls[0]![0];
+    const next = f.read.mock.calls[1]![0];
+    expect(next.agentBaseDir).not.toBe(first.agentBaseDir);
+    expect(next.attempt.sessionId).not.toBe(first.attempt.sessionId);
+    expect(next.attempt.supplement).toEqual({ reference: 'separate', digest: sha(data) });
+    expect(next.calls[0]!.details).toMatchObject({
+      notes: { 'detail.txt': 'left-0', '2-detail.txt': 'right-0', '3-detail.txt': 'separate' },
+    });
+    expect(f.prompts[0]).not.toContain('3-detail.txt');
+    expect(f.prompts[1]).toContain('3-detail.txt');
+  });
+
+  it.each(['摘要', '长度', '重复路径', '越界', '链接', '附件名'])('任一成员的%s异常时整组不派发', async fault => {
+    const f = await grouped();
+    const member = f.members[0]![1]!;
+    if (fault === '摘要') member.digest = sha('other');
+    if (fault === '长度') member.bytes++;
+    if (fault === '重复路径') Object.assign(member, f.members[0]![0]!);
+    if (fault === '越界') member.relativePath = 'A/../' + member.relativePath;
+    if (fault === '链接') {
+      await symlink(path.join(f.inputRoot, member.relativePath), path.join(f.inputRoot, 'link'));
+      member.relativePath = 'link';
+    }
+    if (fault === '附件名') member.displayName = '../escape.txt';
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    expect(rows(await f.current())[0]!.status).toBe('failed');
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.capacity.available).toBe(1);
+  });
+
+  it.each(['原件', '工作区副本', '授权顺序'])('原生读取器检查时更换%s，拒绝登记或推断退出', async fault => {
+    const f = await grouped();
+    f.read.mockImplementation(async req => {
+      const result = await f.reader(req);
+      if (fault === '授权顺序') f.members[0]!.reverse();
+      else {
+        const file = fault === '原件' ? f.member : path.join(req.agentBaseDir, 'detail.txt');
+        await rename(file, file + '.old');
+        await writeFile(file, 'left-0');
+      }
+      return result;
+    });
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    expect(f.read).toHaveBeenCalledOnce();
+    expect(rows(await f.current())[0]!.status).toBe('unknown');
+    expect(f.journal.size).toBe(0);
+    expect(f.capacity.available).toBe(0);
+    const restarted = f.create({ dependencies: { ...f.dependencies, inspectStandaloneItemRecovery: async ticket => ({
+      attempt: ticket.attempt, ownerId: ticket.ownerId, state: 'exited', proofDigest: sha('exit'),
+    }) } });
+    expect(rows(await restarted.recover({ ...f.target, operationId: 'exit' }))[0]!.status).toBe('failed');
+  });
+
+  it('提交、重试与补料锁前固定全部成员，锁内复核授权和文件版本', async () => {
+    const f = await grouped();
+    const host = f.create();
+    await host.advance(f.target);
+    await host.drain();
+    const { attempt, receipt, evidenceHash } = [...f.journal.values()][0]!;
+    const signal = new AbortController().signal;
+    const submit = await checkStandaloneItemFiles(f.root, f.item, receipt, attempt, evidenceHash);
+    const resume = await checkResumeInputs(f.item, attempt, undefined, signal);
+    const member = f.members[0]![0]!;
+    member.displayName = 'swapped.txt';
+    await expect(submit.recheck()).rejects.toThrow();
+    await expect(resume.recheck()).rejects.toThrow();
+    member.displayName = 'detail.txt';
+    await rename(f.member, f.member + '.old');
+    await writeFile(f.member, 'left-0');
+    await expect(submit.recheck()).rejects.toThrow();
+    await expect(resume.recheck()).rejects.toThrow();
+  });
+
+  it('恢复时非首文件已变化则不晋升已捕获的结果，也不重发', async () => {
+    const f = await grouped();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const host = f.create();
+    vi.spyOn(host.store, 'submitStandaloneItemResult').mockRejectedValueOnce(new Error('中断'));
+    await host.advance(f.target);
+    await host.drain();
+    host.close();
+    expect(f.journal.size).toBe(1);
+    await writeFile(f.member, 'swap-0');
+    vi.setSystemTime(Date.now() + 300_000);
+    const restarted = f.create();
+    const blocked = await restarted.recover({ ...f.target, operationId: 'changed' });
+    expect(rows(blocked)[0]!.workerAttempts![0]!.submission).toBeUndefined();
+    expect(f.capacity.available).toBe(0);
+    const stopped = f.create({ dependencies: { ...f.dependencies, inspectStandaloneItemRecovery: async ticket => ({
+      attempt: ticket.attempt, ownerId: ticket.ownerId, state: 'exited', proofDigest: sha('exit'),
+    }) } });
+    expect(rows(await stopped.recover({ ...f.target, operationId: 'exit' }))[0]!.status).toBe('failed');
+    expect(f.prompts).toHaveLength(1);
+  });
+});
 
 describe('ACB.8 原生会话逐项交付', () => {
   it('C7 两个原生会话收到完整的共同要求，目录和引用只留在原看板请求', async () => {

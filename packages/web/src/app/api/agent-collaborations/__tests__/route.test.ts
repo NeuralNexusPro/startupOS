@@ -126,7 +126,7 @@ describe('ACB.7-C3 direct execution settings', () => {
       expect(await response.json()).toEqual({
         error: '交付契约校验未通过',
         issues: expect.arrayContaining([
-          { path: 'deliveries[1].dependsOn', message: '请为按需并发节点连接一个清单来源' },
+          { path: 'deliveries[1].dependsOn', message: '请为按需并发节点连接一个上游任务' },
           unsupported,
         ]),
       });
@@ -213,7 +213,7 @@ it('ACB.7-C3/C6 passes execution and field issues through the service and accept
   await definitions.save(draft);
   await expect(definitions.version(draft.id, 'publish')).rejects.toMatchObject({
     issues: expect.arrayContaining([
-      { path: 'deliveries[1].dependsOn', message: '请为按需并发节点连接一个清单来源' },
+      { path: 'deliveries[1].dependsOn', message: '请为按需并发节点连接一个上游任务' },
       unsupported,
     ]),
   });

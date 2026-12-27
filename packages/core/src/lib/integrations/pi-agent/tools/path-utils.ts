@@ -1,6 +1,7 @@
 import path from "path";
 import { getDataRoot } from "../../../paths";
 import { getToolContext } from "./context";
+import { checkWorkerRead, workerDelivery } from "./worker-inputs";
 
 export interface ResolvedToolPath {
 	fullPath: string;
@@ -52,6 +53,21 @@ function displayPathFor(fullPath: string, boundary: string): string {
  * always POSIX-like and, for data artifacts, rooted at `data/...`.
  */
 export function resolveToolPath(rawPath: string): ResolvedToolPath {
+	const delivery = workerDelivery();
+	if (delivery) {
+		// No data/ alias or parent traversal in a per-attempt directory.
+		const input = toPosixPath(rawPath);
+		if (input.split("/").includes("..") || isWindowsAbsolutePath(rawPath) && !path.isAbsolute(rawPath)) {
+			throw new Error("本轮交付路径无效");
+		}
+		const fullPath = path.resolve(delivery.directory, input);
+		checkWorkerRead(fullPath);
+		const upstream = delivery.upstreamFiles.includes(fullPath);
+		return {
+			fullPath, boundary: upstream ? fullPath : delivery.directory,
+			displayPath: upstream ? path.basename(fullPath) : toPosixPath(path.relative(delivery.directory, fullPath)) || ".",
+		};
+	}
 	const toolContext = getToolContext();
 	const boundary = toolContext.workingDirectory;
 	if (!boundary) {

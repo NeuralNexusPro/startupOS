@@ -278,6 +278,36 @@ describe('host-bound item Agent sessions', () => {
     expect(prompt).toHaveBeenCalledOnce();
   });
 
+  it('keeps documents and images in order, avoiding both case aliases and pre-existing numbered names', async () => {
+    const session = await open();
+    const prompt = vi.spyOn(session.agent, 'prompt').mockResolvedValue();
+    const images = vi.spyOn(session.agent, 'prepareChatImages').mockResolvedValue([]);
+    await session.dispatch('Inspect', [
+      attachment('first', 'part.txt'), attachment('photo', 'view.png'), attachment('other', 'PART.txt'),
+      attachment('numbered', '2-part.txt'), attachment('second photo', 'view.png'),
+    ]);
+    expect(prompt).toHaveBeenCalledWith('[附件: part.txt (part.txt)、3-PART.txt (3-PART.txt)、2-part.txt (2-part.txt)]\nInspect', []);
+    expect(images).toHaveBeenCalledWith([
+      { name: 'view.png', path: 'view.png', mimeType: 'image/png' },
+      { name: '2-view.png', path: '2-view.png', mimeType: 'image/png' },
+    ]);
+    for (const [name, content] of Object.entries({
+      'part.txt': 'first', 'view.png': 'photo', '3-PART.txt': 'other', '2-part.txt': 'numbered', '2-view.png': 'second photo',
+    })) expect(await readFile(path.join(session.agentBaseDir, name), 'utf8')).toBe(content);
+    await session.dispatch('Continue');
+    expect(prompt).toHaveBeenLastCalledWith('Continue', []);
+  });
+
+  it.each([[101, 'txt'], [11, 'png']] as const)('rejects %i %s attachments before reading any snapshot', async (count, ext) => {
+    const session = await open();
+    const prompt = vi.spyOn(session.agent, 'prompt').mockResolvedValue();
+    const files = Array.from({ length: count }, (_, i) => attachment('input', `${i}.${ext}`));
+    const last = vi.spyOn(files.at(-1)!, 'read');
+    await expect(session.dispatch('Inspect', files)).rejects.toThrow();
+    expect(last).not.toHaveBeenCalled();
+    expect(prompt).not.toHaveBeenCalled();
+  });
+
   it('binds a role Agent to the item and reads only the installed skill snapshot', async () => {
     const skill = path.join(root, 'skills', 'installed');
     await mkdir(skill, { recursive: true });

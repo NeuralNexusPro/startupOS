@@ -281,7 +281,7 @@ export async function readStandaloneItemHistory(
     const { definitionId, runId, workItemId, itemId } = query;
     if (!access?.userId || access.definitionId !== definitionId || access.runId !== runId) return unavailable;
     const { userId } = access;
-    const { ledger, binding } = await standaloneQueryStore(root).inspectStandaloneRunWithBinding(definitionId, runId);
+    const { ledger, binding } = await standaloneQueryStore(root).inspectStandaloneItemWithBinding(query);
     const batch = ledger.workItems.find(item => item.id === workItemId)?.batch;
     const row = batch?.items.find(item => item.itemId === itemId);
     if (!binding.boardRequest || batch?.source.userId !== userId || !row) return unavailable;

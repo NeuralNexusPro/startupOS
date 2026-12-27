@@ -2,13 +2,16 @@ import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { checkSubmittedDelivery, getAgentCollaborationRunDirectory, type DeliveryCheckResult } from '../../../lib/features/agent-collaboration';
+import {
+  checkSubmittedDelivery, getAgentCollaborationRunDirectory, isPathCollection, type DeliveryCheckResult,
+} from '../../../lib/features/agent-collaboration';
 import { readVerifiedFile, sameFileVersion, statCanonicalFile } from '../../../lib/storage';
 import type { BatchDelivery } from './standalone-batch-ledger';
 import { batchWorkerReceipt, standaloneBatchEvidence } from './standalone-batch-manifest';
 import type { StandaloneBatchCollection } from './standalone-batch-collection';
-import type { StandaloneWorkItemState } from './standalone-work-item-plan';
+import type { StandaloneBatchItem, StandaloneWorkItemState } from './standalone-work-item-plan';
 import { standaloneItemEvidenceRef, type StandaloneItemReceipt } from './standalone-item-receipt';
+import { checkFrozenPathFiles } from './standalone-path-batch';
 
 /** Contents are checked outside the ledger lock. Recheck identity/version before committing. */
 type BatchFileCheck = () => Promise<void>;
@@ -88,14 +91,38 @@ export async function checkItemEvidenceFile(
 export interface CheckedBatchDelivery {
   readonly result: DeliveryCheckResult;
   readonly recheck: BatchFileCheck;
-  /** Publish only this attempt, exclusively, at the frozen artifactPath. */
+  /** Publish only this attempt. Path collections already live in their own immutable location. */
   readonly publish: () => Promise<DeliveryCheckResult>;
 }
 
 export async function checkBatchFiles(
-  dataRoot: string, definitionId: string, delivery: BatchDelivery, create = false,
+  dataRoot: string, definitionId: string, delivery: BatchDelivery,
+  options: { create: true } | { row?: StandaloneBatchItem } = {},
 ): Promise<CheckedBatchDelivery> {
   const { item, receipt } = delivery;
+  const create = 'create' in options;
+  const template = item.artifactPath;
+  if (template && isPathCollection(template)) {
+    try {
+      const base = await fs.realpath(dataRoot);
+      const run = getAgentCollaborationRunDirectory(definitionId, receipt.source.runId, base);
+      const root = await directory(base, path.relative(base, path.join(run, 'artifacts')), false);
+      const checkFiles = await checkFrozenPathFiles(root, template, receipt, create ? undefined : options.row);
+      await directory(root, 'evidence', create);
+      const evidence = path.join(root, batchWorkerReceipt(receipt).evidenceRef);
+      const checkEvidence = await verifyFile(evidence, standaloneBatchEvidence(receipt), create, true);
+      // The frozen matches satisfy artifact_exists. Keep the existing human gate and never
+      // publish a synthetic JSON file at the literal template or in the shared run root.
+      const result = await checkSubmittedDelivery({
+        ...item, criteria: item.criteria.filter(criterion => criterion.check !== 'artifact_exists'),
+      }, root);
+      check(result.status === (item.requiresHitl ? 'pending_hitl' : 'accepted'));
+      const recheck = async () => { await checkEvidence(); await checkFiles(); };
+      return { result, recheck, async publish() { await recheck(); return result; } };
+    } catch {
+      throw new Error('本轮路径交付的文件或验收证据缺失、越界或已变更');
+    }
+  }
   return checkFrozenManifest(dataRoot, definitionId, receipt.source.runId, item, {
     evidenceRef: batchWorkerReceipt(receipt).evidenceRef, evidence: standaloneBatchEvidence(receipt),
     folder: receipt.source.sessionId, contents: JSON.stringify(receipt),

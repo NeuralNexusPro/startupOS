@@ -2,6 +2,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
+import { CHAT_FILE_LIMITS } from '../../../types/chat-image';
 import {
   acceptedOutputPin, inspectItemFile, itemInputPath, itemOutputDirectory, recheckItemFile, snapshotItemFile, writeItemFile,
 } from './standalone-item-files';
@@ -9,20 +10,29 @@ import {
   acceptStandaloneItemDetails, standaloneItemFileRef, standaloneItemScope, verifyStandaloneItemReceipt,
   type StandaloneItemAttempt, type StandaloneItemFile, type StandaloneItemOutput, type StandaloneItemScope,
 } from './standalone-item-receipt';
+import { digest, label } from './standalone-item-schema';
 
 export interface StandaloneItemGrant {
   readonly scope: StandaloneItemScope;
-  /** Canonical host-owned grant root and one slash-separated relative file. Never tool arguments. */
+  /** Canonical host-owned root. All members have slash-separated paths relative to this root. */
   readonly inputRoot: string;
   readonly relativePath: string;
   readonly inputBytes: number;
+  /** The row may name a directory. Only its first file supplies the native input digest. */
+  readonly primaryName?: string;
+  readonly additionalFiles?: readonly {
+    readonly relativePath: string;
+    readonly displayName: string;
+    readonly bytes: number;
+    readonly digest: string;
+  }[];
 }
 
 /** A stable, non-bearer reference is valid only for this original input, owner and run. */
 export type StandaloneSupplementScope = Pick<StandaloneItemAttempt,
   'definitionId' | 'runId' | 'workItemId' | 'itemId' | 'userId' | 'manifestDigest' | 'inputRef' | 'digest'>
   & { readonly reference: string };
-export interface StandaloneSupplementGrant extends Omit<StandaloneItemGrant, 'scope'> {
+export interface StandaloneSupplementGrant extends Omit<StandaloneItemGrant, 'scope' | 'primaryName' | 'additionalFiles'> {
   readonly scope: StandaloneSupplementScope;
   readonly digest: string;
   readonly displayName?: string;
@@ -63,18 +73,45 @@ function check(value: unknown): asserts value {
   if (!value) throw new Error('逐项文件授权或回执无效');
 }
 
+type InputFile = Pick<StandaloneItemFile, 'bytes' | 'digest'> & { file: string; displayName?: string };
+type InputPurpose = 'execute' | 'submit' | 'read';
+
+/** The host binds the ordered inventory and its versions to inputRef. Copy the descriptors
+ * before awaiting filesystem checks so an in-place grant change cannot rewrite our comparison. */
 async function authorizedInput(
   host: StandaloneItemAccess, source: StandaloneItemScope,
-  purpose: 'execute' | 'submit' | 'read', signal: AbortSignal,
+  purpose: InputPurpose, signal: AbortSignal, reference?: string,
 ) {
   signal.throwIfAborted();
   check(host.userId === source.userId && host.toolName === source.toolName);
   const grant = await host.authorize(source, purpose, signal);
   check(grant && isDeepStrictEqual(grant.scope, source));
-  const { inputRoot, relativePath, inputBytes } = grant;
-  check(Number.isSafeInteger(inputBytes) && inputBytes >= 0);
+  const { inputRoot, relativePath, inputBytes, primaryName, additionalFiles = [] } = grant;
+  check(Number.isSafeInteger(inputBytes) && inputBytes >= 0
+    && (primaryName === undefined || label.safeParse(primaryName).success));
+  // The dedicated v1 tool has only readInput and readSupplement. Never drop a group member
+  // or pass it as a supplement to make it fit that protocol.
+  check(grant.additionalFiles === undefined || Array.isArray(grant.additionalFiles));
+  check(1 + additionalFiles.length + (reference ? 1 : 0) <= CHAT_FILE_LIMITS.maxCount);
+  if (additionalFiles.length) check(source.executionMode === 'agent-session-v1' && source.input.kind === 'directory');
+  if (source.executionMode) check(inputBytes <= CHAT_FILE_LIMITS.maxBytes);
+  const members = additionalFiles.map(({ relativePath, displayName, bytes, digest: hash }) => {
+    check(typeof relativePath === 'string' && label.safeParse(displayName).success && digest.safeParse(hash).success
+      && Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= CHAT_FILE_LIMITS.maxBytes);
+    return { relativePath, displayName, bytes, digest: hash };
+  });
   signal.throwIfAborted();
-  return { file: await itemInputPath(inputRoot, relativePath), bytes: inputBytes, digest: source.digest };
+  const files: InputFile[] = [{
+    file: await itemInputPath(inputRoot, relativePath), bytes: inputBytes, digest: source.digest, displayName: primaryName,
+  }];
+  for (const { relativePath: relative, ...metadata } of members) {
+    signal.throwIfAborted();
+    files.push({ file: await itemInputPath(inputRoot, relative), ...metadata });
+  }
+  const supplement = reference ? await authorizedSupplement(host, source, reference, signal) : undefined;
+  if (supplement) files.push(supplement);
+  check(new Set(files.map(file => file.file)).size === files.length);
+  return { files, supplement };
 }
 
 async function authorizedSupplement(
@@ -86,75 +123,75 @@ async function authorizedSupplement(
   const scope = Object.freeze({ definitionId, runId, workItemId, itemId, userId, manifestDigest, inputRef, digest, reference });
   const grant = await host.authorizeSupplement?.(scope, signal);
   signal.throwIfAborted();
-  check(grant && isDeepStrictEqual(grant.scope, scope) && /^[0-9a-f]{64}$/.test(grant.digest)
+  check(grant && !('primaryName' in grant) && !('additionalFiles' in grant)
+    && isDeepStrictEqual(grant.scope, scope) && /^[0-9a-f]{64}$/.test(grant.digest)
     && Number.isSafeInteger(grant.inputBytes) && grant.inputBytes > 0);
-  return { file: await itemInputPath(grant.inputRoot, grant.relativePath), bytes: grant.inputBytes, digest: grant.digest, displayName: grant.displayName };
+  const { inputRoot, relativePath, inputBytes, digest: hash, displayName } = grant;
+  if (attempt.executionMode) check(inputBytes <= CHAT_FILE_LIMITS.maxBytes
+    && (displayName === undefined || label.safeParse(displayName).success));
+  return { file: await itemInputPath(inputRoot, relativePath), bytes: inputBytes, digest: hash, displayName };
 }
 
-async function checkedSupplement(
-  host: StandaloneItemAccess, attempt: StandaloneItemAttempt, reference: string, primary: string, signal: AbortSignal,
+async function resolveInputs(
+  host: StandaloneItemAccess, source: StandaloneItemScope, purpose: InputPurpose, signal: AbortSignal, reference?: string,
 ) {
-  const file = await authorizedSupplement(host, attempt, reference, signal);
-  check(file.file !== primary);
-  const metadata = await inspectItemFile(file.file, file, signal);
+  const resolve = () => authorizedInput(host, source, purpose, signal, reference);
+  const group = await resolve();
   return {
-    digest: metadata.digest,
-    async recheck() {
-      check(isDeepStrictEqual(file, await authorizedSupplement(host, attempt, reference, signal)));
-      await recheckItemFile(file.file, metadata);
+    ...group,
+    async recheck(versions: readonly StandaloneItemFile[]) {
+      check(versions.length === group.files.length && isDeepStrictEqual(group, await resolve()));
+      for (const [index, file] of group.files.entries()) {
+        signal.throwIfAborted();
+        await recheckItemFile(file.file, versions[index]!);
+      }
     },
   };
+}
+
+/** Hash every original outside the lock. Only the primary version belongs to the native receipt. */
+async function inspectInputs(
+  host: StandaloneItemAccess, source: StandaloneItemScope, purpose: InputPurpose, signal: AbortSignal,
+  reference?: string, expected?: StandaloneItemFile,
+) {
+  const inputs = await resolveInputs(host, source, purpose, signal, reference);
+  if (expected) check(inputs.files[0]!.bytes === expected.bytes);
+  const versions: StandaloneItemFile[] = [];
+  for (const [index, file] of inputs.files.entries()) {
+    versions.push(await inspectItemFile(file.file, index === 0 && expected ? expected : file, signal));
+  }
+  return { digest: inputs.supplement?.digest, recheck: () => inputs.recheck(versions) };
 }
 
 /** Read-only preflight on the previous attempt. The reserved read scope never produces a tool event or receipt. */
 export async function checkResumeInputs(
   host: StandaloneItemAccess, previous: StandaloneItemAttempt, reference: string | undefined, signal: AbortSignal,
 ) {
-  const scope = standaloneItemScope(previous, 'resume-input');
-  const input = await authorizedInput(host, scope, 'read', signal);
-  const metadata = await inspectItemFile(input.file, input, signal);
-  const extra = reference ? await checkedSupplement(host, previous, reference, input.file, signal) : undefined;
-  return {
-    digest: extra?.digest,
-    async recheck() {
-      check(isDeepStrictEqual(input, await authorizedInput(host, scope, 'read', signal)));
-      await extra?.recheck();
-      await recheckItemFile(input.file, metadata);
-    },
-  };
+  return inspectInputs(host, standaloneItemScope(previous, 'resume-input'), 'read', signal, reference);
 }
 
 // Session input grants precede the first turn. The reserved scope can never be submitted as evidence.
 export async function prepareSessionInputs(
   host: StandaloneItemAccess, source: StandaloneItemScope, displayName: string, signal: AbortSignal,
 ) {
-  const input = await authorizedInput(host, source, 'execute', signal);
-  const primary = await snapshotItemFile(input.file, input, signal);
-  const snapshots = [primary];
+  const inputs = await resolveInputs(host, source, 'execute', signal, source.supplement?.reference);
+  check(inputs.supplement?.digest === source.supplement?.digest);
+  const primaryName = inputs.files[0]!.displayName ?? displayName;
+  const snapshots: Awaited<ReturnType<typeof snapshotItemFile>>[] = [];
   const close = async () => { await Promise.all(snapshots.map(file => file.close())); };
   try {
-    const attachment = (name: string, file: typeof primary) => ({
-      name, bytes: file.metadata.bytes, digest: file.metadata.digest, read: () => file.read(),
-    });
-    const attachments = [attachment(displayName, primary)];
-    const ref = source.supplement?.reference;
-    const extra = ref ? await authorizedSupplement(host, source, ref, signal) : undefined;
-    if (extra) {
-      check(extra.file !== input.file && extra.digest === source.supplement?.digest);
-      const file = await snapshotItemFile(extra.file, extra, signal);
-      snapshots.push(file);
-      attachments.push(attachment(extra.displayName ?? path.basename(extra.file), file));
+    for (const file of inputs.files) {
+      snapshots.push(await snapshotItemFile(file.file, file, signal));
     }
+    const versions = snapshots.map(snapshot => snapshot.metadata);
+    const attachments = snapshots.map(({ metadata, read }, index) => {
+      const file = inputs.files[index]!;
+      const name = index === 0 ? primaryName : file.displayName ?? path.basename(file.file);
+      return { name, bytes: metadata.bytes, digest: metadata.digest, read };
+    });
     return {
-      input: Object.freeze({ ...primary.metadata, displayName }), attachments, close,
-      async recheck() {
-        check(isDeepStrictEqual(input, await authorizedInput(host, source, 'execute', signal)));
-        if (ref && extra) {
-          check(isDeepStrictEqual(extra, await authorizedSupplement(host, source, ref, signal)));
-          await recheckItemFile(extra.file, snapshots[1]!.metadata);
-        }
-        await recheckItemFile(input.file, primary.metadata);
-      },
+      input: Object.freeze({ ...versions[0]!, displayName: primaryName }), attachments, close,
+      recheck: () => inputs.recheck(versions),
     };
   } catch (error) {
     await close();
@@ -166,16 +203,14 @@ export async function prepareSessionInputs(
 export async function prepareStandaloneItemTool(
   root: string, host: StandaloneItemHost, source: StandaloneItemScope, signal: AbortSignal,
 ) {
-  const input = await authorizedInput(host, source, 'execute', signal);
+  const { files, supplement } = await authorizedInput(host, source, 'execute', signal, source.supplement?.reference);
+  check(files.length === (supplement ? 2 : 1) && supplement?.digest === source.supplement?.digest);
+  const input = files[0]!;
   const snapshot = await snapshotItemFile(input.file, input, signal);
   let attachment: Awaited<ReturnType<typeof snapshotItemFile>> | undefined;
   const close = async () => { await Promise.all([snapshot.close(), attachment?.close()]); };
   try {
-    if (source.supplement?.reference) {
-      const file = await authorizedSupplement(host, source, source.supplement.reference, signal);
-      check(file.file !== input.file && file.digest === source.supplement.digest);
-      attachment = await snapshotItemFile(file.file, file, signal);
-    }
+    if (supplement) attachment = await snapshotItemFile(supplement.file, supplement, signal);
     let received = !attachment;
     signal.throwIfAborted();
     const folder = await itemOutputDirectory(root, source, true);
@@ -247,12 +282,9 @@ export async function checkStandaloneItemFiles(
   const { source, outputs } = receipt;
   const signal = new AbortController().signal;
   try {
-    const input = await authorizedInput(host, source, purpose, signal);
-    check(input.bytes === receipt.input.bytes);
-    await inspectItemFile(input.file, receipt.input, signal);
-    const extra = purpose === 'submit' && source.supplement?.reference
-      ? await checkedSupplement(host, source, source.supplement.reference, input.file, signal) : undefined;
-    if (extra) check(extra.digest === source.supplement?.digest);
+    const inputs = await inspectInputs(host, source, purpose, signal,
+      purpose === 'submit' ? source.supplement?.reference : undefined, receipt.input);
+    if (purpose === 'submit') check(inputs.digest === source.supplement?.digest);
     const folder = await itemOutputDirectory(root, source);
     const pins: StandaloneItemOutput[] = [];
     for (const output of outputs) {
@@ -265,10 +297,8 @@ export async function checkStandaloneItemFiles(
       receipt,
       async recheck() {
         try {
-          const current = await authorizedInput(host, source, purpose, signal);
-          check(isDeepStrictEqual(input, current) && folder === await itemOutputDirectory(root, source));
-          await extra?.recheck();
-          await recheckItemFile(input.file, receipt.input);
+          await inputs.recheck();
+          check(folder === await itemOutputDirectory(root, source));
           for (const file of pins) await recheckItemFile(path.join(folder, file.ref), file);
         } catch {
           throw new Error('逐项文件已变更或授权已失效');
@@ -291,16 +321,13 @@ export async function readStandaloneItemArtifact<T>(
   check(output);
   const { source } = receipt;
   try {
-    const input = await authorizedInput(host, source, 'read', signal);
-    check(input.bytes === receipt.input.bytes);
-    await inspectItemFile(input.file, receipt.input, signal);
+    const inputs = await inspectInputs(host, source, 'read', signal, undefined, receipt.input);
     const folder = await itemOutputDirectory(root, source);
     const file = path.join(folder, output.ref);
     const pin = await acceptedOutputPin(root, file, output);
     const snapshot = await snapshotItemFile(file, pin, signal);
     try {
-      check(isDeepStrictEqual(input, await authorizedInput(host, source, 'read', signal)));
-      await recheckItemFile(input.file, receipt.input);
+      await inputs.recheck();
       await recheckItemFile(file, pin);
       return await consume(snapshot.read());
     } finally {

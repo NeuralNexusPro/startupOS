@@ -11,7 +11,7 @@ import { collaborationIdPattern } from '@originos/core/lib/features/agent-collab
 import { SolutionExecutionContractStore, type SolutionExecutionContractPort } from '@originos/core/lib/features/solution';
 import { getDataRoot } from '@originos/core/lib/paths';
 import type {
-  StandaloneBoardHost, StandaloneBoardHostOptions, StandaloneItemCapacity, StandaloneRunLedger,
+  StandaloneBoardHost, StandaloneBoardHostOptions, StandaloneDeliverablesQuery, StandaloneItemCapacity, StandaloneRunLedger,
   StandaloneItemAccess, StandaloneItemExecutionHost, StandaloneItemSessionReader,
 } from '@originos/core/modules/collaboration-runtime/facade';
 import { IPC_CHANNELS, type StandaloneBatchCommand, type StandaloneBatchResult } from '../ipc-protocol';
@@ -411,9 +411,12 @@ export class StandaloneBatchIpc {
     return {
       signal: lifetime.signal, authorized, standaloneItemAccess,
       // The registered store also checks the dispatcher identity against the frozen batch owner.
-      async inspectBinding(target: DesktopRun) {
+      async inspectBinding(target: StandaloneDeliverablesQuery) {
         if (lifetime.signal.aborted || !authorized(target)) return null;
-        const { binding } = await host.store.inspectStandaloneRunWithBinding(target.definitionId, target.runId);
+        const { definitionId, runId, workItemId, itemId } = target;
+        const { binding } = itemId === undefined
+          ? await host.store.inspectStandaloneRunWithBinding(definitionId, runId)
+          : await host.store.inspectStandaloneItemWithBinding({ definitionId, runId, workItemId, itemId }, 'current');
         return !lifetime.signal.aborted && authorized(target) ? binding : null;
       },
     };

@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
+import { isDeliveryArtifactPath } from './delivery-path';
+
 import type { AgentCollaborationExecutionPlan, CollaborationPlanStep } from './execution-plan';
 
 export type DeliveryCheckResult =
@@ -15,8 +17,7 @@ export async function checkSubmittedDelivery(
 ): Promise<DeliveryCheckResult> {
   if (step.criteria.some((criterion) => criterion.check === 'artifact_exists')) {
     const relative = step.artifactPath;
-    if (!relative || relative.includes('\\') || path.isAbsolute(relative)
-      || relative.includes(':') || relative.split('/').some((part) => !part || part === '.' || part === '..')) {
+    if (!relative || !isDeliveryArtifactPath(relative)) {
       throw new Error('交付产物路径无效');
     }
     let root: string;

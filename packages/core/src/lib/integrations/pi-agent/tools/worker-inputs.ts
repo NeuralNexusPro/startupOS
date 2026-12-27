@@ -17,6 +17,13 @@ interface WorkerInputs {
   readonly workItemId: string;
   readonly artifactRoot: string;
   readonly outputPath?: string;
+  /** Only a host-selected collection has a per-attempt directory. The run root stays unchanged. */
+  readonly delivery?: {
+    readonly directory: string;
+    readonly template: string;
+    readonly upstreamFiles: readonly string[];
+    allows(relative: string): boolean;
+  };
   readonly collections: readonly WorkerCollection[];
   readonly boardInputs?: {
     readonly attachments: readonly { id: string; name: string; size: number }[];
@@ -50,6 +57,7 @@ export function workerInputsFor(agentBaseDir: string) {
   const { runId, workItemId, outputPath, boardInputs } = inputs;
   return Object.freeze({
     sessionId: inputs.sessionId, runId, workItemId, outputPath,
+    ...(inputs.delivery && { outputRoot: inputs.delivery.directory, outputTemplate: inputs.delivery.template }),
     ...(boardInputs ? {
       attachments: Object.freeze(boardInputs.attachments.map(({ id, name, size }) => Object.freeze({
         name, size,
@@ -82,10 +90,39 @@ export function workerInputsFor(agentBaseDir: string) {
   });
 }
 
+/** File tools run inside the prompt, including their asynchronous commit checks. */
+export function workerDelivery() {
+  const scope = active.getStore();
+  if (!scope?.inputs.delivery) return;
+  const call = currentToolCall();
+  if (scope.closed || call && call.context.sessionId !== scope.inputs.sessionId) {
+    throw new Error('本轮交付授权已失效');
+  }
+  return scope.inputs.delivery;
+}
+
+/** A direct upstream file may be read, but its containing directory is never a grant. */
+export function checkWorkerRead(file: string): void {
+  const delivery = workerDelivery();
+  if (!delivery) return;
+  const target = path.resolve(file);
+  if (target !== delivery.directory && !target.startsWith(delivery.directory + path.sep)
+    && !delivery.upstreamFiles.includes(target)) throw new Error('只能读取本轮交付目录或已验收的上游文件');
+}
+
 /** Every ordinary Worker has one declared delivery. Other files in the run are host-owned. */
 export function checkWorkerWrite(file: string): void {
   const scope = active.getStore();
   if (!scope) return;
+  const delivery = workerDelivery();
+  if (delivery) {
+    const target = path.resolve(file);
+    const prefix = delivery.directory + path.sep;
+    if (!target.startsWith(prefix) || !delivery.allows(target.slice(prefix.length).split(path.sep).join('/'))) {
+      throw new Error('只能写入本轮交付目录中符合约定路径的文件');
+    }
+    return;
+  }
   const { artifactRoot, outputPath } = scope.inputs;
   const key = (value: string) => process.platform === 'win32' || process.platform === 'darwin'
     ? value.normalize().toLowerCase() : value;

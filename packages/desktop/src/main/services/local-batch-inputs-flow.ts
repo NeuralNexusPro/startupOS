@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 
-import { boardRequestId, readBoardRequestIndex } from '@originos/core/lib/features/agent-collaboration';
+import { boardRequestId, isPathCollection, readBoardRequestIndex } from '@originos/core/lib/features/agent-collaboration';
 
 import type { DesktopProofStorage } from './collaboration-standalone-recovery';
 import type {
-  StandaloneBatchScope, StandaloneItemScope, StandaloneRunLedger, StandaloneWorkItemState,
+  StandaloneBatchReceipt, StandaloneBatchScope, StandaloneItemScope, StandaloneRunLedger, StandaloneWorkItemState,
 } from '@originos/core/modules/collaboration-runtime/facade';
 
 export interface FlowBatchDirectoryInfo {
@@ -32,6 +32,28 @@ export interface FlowBatchInputOptions {
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error('批次输入与执行来源不一致');
+}
+
+/** A path dispatch never obtains a live manifest tool. Only its recorded host capture
+ * can be replayed, even when the request text also looks like a local directory. */
+function checkedTemplate(
+  dispatch: StandaloneWorkItemState, scope: StandaloneBatchScope, receipt?: StandaloneBatchReceipt,
+  parent?: StandaloneWorkItemState,
+): string | undefined {
+  const call = `paths-${scope.sessionId}`;
+  if (!isPathCollection(dispatch.artifactPath)) {
+    check(!receipt?.source.input.ref.startsWith('paths-') && scope.toolCallId !== call);
+    return;
+  }
+  check(receipt && receipt.source.input.kind === 'directory' && receipt.source.input.ref.startsWith('paths-')
+    && scope.toolCallId === call);
+  const { input: _input, ...owner } = receipt.source;
+  check(isDeepStrictEqual(scope, parent ? receipt.source : owner));
+  if (parent) {
+    check(dispatch.status === 'completed' && parent.dependsOn.length === 1 && parent.dependsOn[0] === dispatch.id
+      && parent.batch?.submissionId === dispatch.machineReceipt?.operationId && parent.batch?.manifestDigest === receipt.manifestDigest);
+  }
+  return dispatch.artifactPath;
 }
 
 function checkItem(ledger: StandaloneRunLedger, parent: StandaloneWorkItemState, scope: StandaloneItemScope,
@@ -76,10 +98,14 @@ async function openReader(root: string) {
 /** Reuse only the read-only Core service. Each authorization needs a fresh verified snapshot. */
 export function createFlowBatchReader() {
   let reader: ReturnType<typeof openReader> | undefined;
-  return async (root: string, definitionId: string, runId: string) => {
+  return async (
+    root: string, definitionId: string, runId: string, target?: Pick<StandaloneItemScope, 'workItemId' | 'itemId'>,
+  ) => {
     const current = await (reader ??= openReader(root));
     check(current.root === root);
-    return current.store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
+    return target
+      ? current.store.inspectStandaloneItemWithBinding({ ...target, definitionId, runId }, 'current')
+      : current.store.inspectStandaloneRunWithBinding(definitionId, runId, 'current');
   };
 }
 
@@ -97,7 +123,8 @@ export async function resolveFlowBatchSource(
   const index = await readBoardRequestIndex(requestId, root);
   check(index?.runId === runId && (!('definitionId' in scope) || scope.definitionId === index.definitionId));
   if (purpose) check('itemId' in scope && scope.definitionId === index.definitionId);
-  const { binding, ledger } = await options.readFlow(root, index.definitionId, runId);
+  const target = purpose && 'itemId' in scope ? { workItemId, itemId: scope.itemId } : undefined;
+  const { binding, ledger } = await options.readFlow(root, index.definitionId, runId, target);
   check(binding.boardRequest?.requestId === requestId && binding.definitionVersion === index.version);
   const step = ledger.workItems.find(item => item.id === workItemId);
   check(step && step.assignedAgentId === assignedAgentId);
@@ -115,6 +142,16 @@ export async function resolveFlowBatchSource(
   const receivers = parents.filter(item => item.dependsOn.length === 1 && item.dependsOn[0] === dispatch.id);
   check(receivers.length);
   const receipt = ledger.operations.find(op => op.operationId === dispatch.machineReceipt?.operationId)?.batchReceipt;
+  const template = checkedTemplate(dispatch, dispatchScope, receipt, purpose ? step : undefined);
+  if (template) {
+    // A different reader must not take over existing child attempts after a restart.
+    for (const receiver of receivers) {
+      for (const row of receiver.batch?.items ?? []) {
+        check(row.workerAttempts?.every(entry =>
+          entry.executionMode === 'agent-session-v1' && entry.toolName === options.sessionTool) !== false);
+      }
+    }
+  }
   if (receipt) {
     check(receipt.source.toolCallId === dispatchScope.toolCallId);
   } else {
@@ -122,7 +159,7 @@ export async function resolveFlowBatchSource(
       && dispatch.leaseExpiresAt && Date.parse(dispatch.leaseExpiresAt) > Date.now());
   }
   return {
-    binding, message: binding.boardRequest.message, dispatchScope, dispatchDeliveryId: dispatch.deliveryId,
+    binding, message: binding.boardRequest.message, dispatchScope, dispatchDeliveryId: dispatch.deliveryId, template,
     multipleSources: parents.some(item => item.dependsOn[0] !== dispatch.id),
     itemAgentIds: [...new Set(receivers.map(item => item.assignedAgentId))], receipt,
   };

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent, AgentTool } from '@originos/pi-agent-adapter';
 
+import { isPathCollection } from '../../../lib/features/agent-collaboration';
 import { withWorkerInputs } from '../../../lib/integrations/pi-agent/tools/worker-inputs';
 import {
   prepareStandaloneBatchTool, standaloneBatchEvidence, type StandaloneBatchHost, type StandaloneBatchReceipt,
@@ -15,7 +16,9 @@ import { isSessionHost, type StandaloneItemExecutionHost } from './standalone-it
 import { runItemSession, type ItemSessionTask } from './standalone-item-session';
 import { checkStandaloneItemFiles, prepareStandaloneItemTool } from './standalone-item-tool';
 import { collectionTool, collectionToolName, type StandaloneBatchUpstream } from './standalone-batch-upstream';
-import { boardReader, boardReaderName, type StandaloneBoardInputs } from './standalone-board-inputs';
+import { boardCopy, boardCopyName, boardReader, boardReaderName, type StandaloneBoardInputs } from './standalone-board-inputs';
+import { capturePathBatch, openPathBatchDirectory } from './standalone-path-batch';
+import { pathDelivery, pathDeliveryTools, pathInstructions } from './standalone-path-delivery';
 import { standaloneWorkerSessionId } from './standalone-worker-attempt';
 import type { StandaloneWorkerIdentity } from './standalone-worker-identity';
 import type { StandaloneItemIssue, StandaloneWorkItemState } from './standalone-work-item-plan';
@@ -33,6 +36,10 @@ export interface StandaloneWorkerRequest extends WorkerOwner {
   readonly boardInputs?: StandaloneBoardInputs;
   /** Host-only check of the dispatcher's authorized list. Never copied to the prompt or tool arguments. */
   readonly boardSelectionDigest?: string;
+  /** Host rechecks the frozen dispatcher, confirmation and live lease before granting file access. */
+  readonly assertPathClaim?: () => Promise<void>;
+  /** Stop can fence a late receipt. Process shutdown alone does not cancel an active delivery. */
+  readonly cancellation?: AbortSignal;
   readonly finalDeliverable: string;
   readonly item: StandaloneWorkItemState;
   readonly artifactRoot: string;
@@ -57,6 +64,7 @@ export interface StandaloneWorkerPort {
 
 export function buildStandaloneWorkerPrompt(
   request: StandaloneWorkerRequest, readerName = request.boardInputs ? boardReaderName : collectionToolName,
+  delivery?: { directory: string; template: string; copyName?: string },
 ): string {
   const output = request.item.artifactPath
     ? path.join(request.artifactRoot, request.item.artifactPath)
@@ -76,7 +84,7 @@ export function buildStandaloneWorkerPrompt(
     `本轮交付任务：${request.item.deliveryId}${request.title ? `（${request.title}）` : ''}`,
     `执行操作：${request.operationId}`,
     `交付物：${request.artifactName ?? request.item.outputArtifactRef}`,
-    `交付位置：${output}`,
+    ...(delivery ? pathInstructions(delivery.template, delivery.directory, delivery.copyName) : [`交付位置：${output}`]),
     `外部输入：${request.item.externalInputs.join('；') || '无'}`,
     `已验收上游交付：${request.upstreamArtifacts.map((artifact) =>
       artifact.path ? `${artifact.name}（${artifact.path}）` : artifact.name).join('；') || '无'}`,
@@ -182,11 +190,14 @@ function installWorkerTool(agent: Awaited<ReturnType<typeof launchWorker>>['agen
 }
 
 // A deserialized Worker return, even with correct hashes, cannot establish live tool provenance.
-const captured = new WeakMap<StandaloneBatchReceipt, string | undefined>();
+const captured = new WeakMap<StandaloneBatchReceipt, { selectionDigest?: string; template?: string }>();
 
-export function isCapturedStandaloneBatchReceipt(value: unknown, selectionDigest?: string): value is StandaloneBatchReceipt {
-  const receipt = value as StandaloneBatchReceipt;
-  return captured.has(receipt) && (selectionDigest === undefined || captured.get(receipt) === selectionDigest);
+export function isCapturedStandaloneBatchReceipt(
+  value: unknown, selectionDigest?: string, template?: string,
+): value is StandaloneBatchReceipt {
+  const source = captured.get(value as StandaloneBatchReceipt);
+  return !!source && (selectionDigest === undefined || source.selectionDigest === selectionDigest)
+    && (template === undefined || source.template === template);
 }
 
 /** Select only for the dispatch node identified by the frozen plan. No request selects a host. */
@@ -212,11 +223,17 @@ async function executeWorker(
   const sessionId = standaloneWorkerSessionId(request);
   const { item, operationId, runId, shutdown, artifactRoot, boardInputs, boardSelectionDigest } = request;
   const { artifactPath } = item;
+  // Only the frozen dispatcher's host can select collection mode. Never infer it from a prompt or reply.
+  const template = isPathCollection(artifactPath) ? artifactPath : undefined;
   shutdown?.throwIfAborted();
   const inputs = request.upstreamArtifacts.flatMap(artifact => artifact.collection ? [artifact.collection] : []);
-  if (boardInputs && (batch || item.dependsOn.length || item.execution?.mode === 'forEach'
+  if (boardInputs && (batch && !template || item.dependsOn.length || item.execution?.mode === 'forEach'
     || inputs.length || !request.boardRequest || !boardInputs.attachments.length)) {
     throw new TypeError('仅普通首步可读取本次任务附件');
+  }
+  if (template && (!batch || !request.assertPathClaim || item.execution?.mode === 'forEach'
+    || boardSelectionDigest && !item.dependsOn.length && !boardInputs)) {
+    throw new Error('路径交付缺少本次任务的输入授权');
   }
   const hasReader = !!boardInputs || inputs.length > 0;
   const attempt = item.workerAttempts?.at(-1);
@@ -229,23 +246,28 @@ async function executeWorker(
     throw new Error('独立协作工具缺少有效的 Worker 执行尝试');
   }
   if (inputs.length) {
-    if (batch || !request.batchUserId?.trim() || inputs.some(({ manifest }) =>
+    if (batch && (!template || batch.userId !== request.batchUserId) || !request.batchUserId?.trim() || inputs.some(({ manifest }) =>
       manifest.runId !== runId || !item.dependsOn.includes(manifest.workItemId))) {
       throw new Error('任务缺少本次上游集合授权');
     }
     for (const input of inputs) await input.recheck();
   }
-  await fs.mkdir(artifactRoot, { recursive: true });
+  if (!template) await fs.mkdir(artifactRoot, { recursive: true });
   const userId = batch?.userId ?? request.batchUserId ?? (boardInputs ? 'default' : undefined);
   const { server, agent, launched } = await launchWorker(request, sessionId, userId);
   const { agentSessionService } = server;
   shutdown?.throwIfAborted();
   await request.onSessionStarted?.(launched.sessionId);
+  if (template) await request.assertPathClaim!();
   shutdown?.throwIfAborted();
-  const originalTools = hasReader ? [...agent.getTools()] : undefined;
+  const originalTools = hasReader || template ? [...agent.getTools()] : undefined;
   let readerName = boardInputs ? boardReaderName : collectionToolName;
-  while (originalTools?.some(tool => tool.name === readerName)) readerName += '_';
-  const prompt = buildStandaloneWorkerPrompt(request, readerName);
+  while (originalTools?.some(tool => tool.name === readerName) || template && readerName === batch?.toolName) readerName += '_';
+  const delivery = template ? pathDelivery(await openPathBatchDirectory(artifactRoot, sessionId), template,
+    request.upstreamArtifacts.flatMap(input => input.path ? [input.path] : [])) : undefined;
+  let copyName = delivery && boardInputs ? boardCopyName : undefined;
+  while (copyName && (copyName === batch?.toolName || originalTools?.some(tool => tool.name === copyName))) copyName += '_';
+  const prompt = buildStandaloneWorkerPrompt(request, readerName, delivery && { ...delivery, copyName });
   const state = await agent.getSessionState();
   shutdown?.throwIfAborted();
   const prior = state.messages;
@@ -264,7 +286,7 @@ async function executeWorker(
   const recorder = await agentSessionService.beginWorkerHistory({
     sessionId, runId, agentId: request.item.assignedAgentId, agentType: request.item.agentType, userId: userId ?? 'default',
   });
-  if (hasReader || batch?.executionTool) {
+  if (originalTools || batch?.executionTool) {
     const current = await agent.getSessionState();
     if (agent.isBusy() || server.agentManager.getAgent(sessionId) !== agent || current.sessionId !== sessionId
       || current.messages.length || current.projectContext?.userId !== undefined && current.projectContext.userId !== userId) {
@@ -273,7 +295,7 @@ async function executeWorker(
   }
   shutdown?.throwIfAborted();
   let messages: typeof prior = [];
-  if (batch) {
+  if (batch && !delivery) {
     let receipt: StandaloneBatchReceipt;
     const original = (shutdown || batch.executionTool) && [...agent.getTools()];
     let invoked = false;
@@ -301,7 +323,7 @@ async function executeWorker(
       if (original) agent.setTools(original);
       await recorder.flush(messages);
     }
-    captured.set(receipt, boardSelectionDigest);
+    captured.set(receipt, { selectionDigest: boardSelectionDigest });
     return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
   }
   const unsubscribe = agent.subscribe(recorder.observe);
@@ -309,15 +331,27 @@ async function executeWorker(
     // A reader is scoped to this fresh session. Keep the Agent's ordinary tools and contract.
     if (originalTools) {
       for (const input of inputs) await input.recheck();
-      const reader = boardInputs ? boardReader(boardInputs, readerName) : collectionTool(inputs, readerName);
-      agent.setTools([...originalTools, reader]);
-      const installed = agent.getTools().filter(tool => tool.name === reader.name);
-      if (installed.length !== 1 || installed[0]?.execute !== reader.execute) throw new Error('输入读取工具绑定不一致');
+      const reader = boardInputs ? boardReader(boardInputs, readerName)
+        : inputs.length ? collectionTool(inputs, readerName) : undefined;
+      const tools = reader ? [...originalTools, reader] : [...originalTools];
+      if (delivery && batch) {
+        if (boardInputs && copyName) tools.push(boardCopy(boardInputs, copyName));
+        const scoped = pathDeliveryTools(tools, batch.toolName, delivery, request.assertPathClaim!, request.cancellation);
+        agent.setTools(scoped);
+        const installed = agent.getTools();
+        if (installed.length !== scoped.length || scoped.some((tool, index) => installed[index]?.name !== tool.name
+          || installed[index]?.execute !== tool.execute)) throw new Error('本轮交付工具绑定不一致');
+      } else if (reader) {
+        agent.setTools(tools);
+        const installed = agent.getTools().filter(tool => tool.name === reader.name);
+        if (installed.length !== 1 || installed[0]?.execute !== reader.execute) throw new Error('输入读取工具绑定不一致');
+      }
     }
     shutdown?.throwIfAborted();
     await withWorkerInputs({
       sessionId, agentBaseDir: request.identity.agentBaseDir, runId, workItemId: item.id, artifactRoot,
-      outputPath: artifactPath ? path.join(artifactRoot, artifactPath) : undefined, collections: inputs,
+      outputPath: artifactPath ? path.join(delivery?.directory ?? artifactRoot, artifactPath) : undefined, collections: inputs,
+      delivery,
       boardInputs,
     }, () => agent.prompt(prompt));
     const after = await agent.getSessionState();
@@ -329,6 +363,20 @@ async function executeWorker(
     unsubscribe();
     if (originalTools) agent.setTools(originalTools);
     await recorder.flush(messages);
+  }
+  if (delivery && batch) {
+    const last = messages.at(-1);
+    if (!last || last.role !== 'assistant' || 'stopReason' in last && last.stopReason !== 'stop') {
+      throw new Error('本轮交付会话没有正常完成');
+    }
+    await request.assertPathClaim!();
+    const receipt = await capturePathBatch(artifactRoot, delivery.template, {
+      userId: batch.userId, runId, workItemId: item.id, assignedAgentId: item.assignedAgentId,
+      attemptId: operationId, claimOperationId: operationId, sessionId,
+      toolName: batch.toolName, toolCallId: `paths-${sessionId}`,
+    }, request.cancellation ?? new AbortController().signal);
+    captured.set(receipt, { selectionDigest: boardSelectionDigest, template: delivery.template });
+    return { sessionId, batchReceipt: receipt, evidenceText: standaloneBatchEvidence(receipt) };
   }
   const evidenceText = [...messages].reverse()
     .filter((message) => message && typeof message === 'object' && 'role' in message && message.role === 'assistant')

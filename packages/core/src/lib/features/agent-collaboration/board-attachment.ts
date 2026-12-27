@@ -1,8 +1,12 @@
 import path from 'node:path';
+
 import { z } from 'zod';
 
+import { isPathCollection } from './delivery-path';
 import { imageMime } from '../../integrations/pi-agent/chat-images';
-import type { BoardAttachment } from './types';
+
+import type { CollaborationPlanStep } from './execution-plan';
+import type { BoardAttachment, CollaborationDelivery } from './types';
 
 export const maxBoardFileBytes = 32 * 1024 * 1024;
 const batchFormats = new Set(['.dwg', '.dxf', '.pdf', '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl']);
@@ -29,6 +33,15 @@ export function boardAttachmentFileName(receipt: BoardAttachment): string {
   const parsed = receiptSchema.safeParse(receipt);
   if (!parsed.success) throw new TypeError('附件引用无效');
   return parsed.data.id + path.extname(parsed.data.name).toLowerCase();
+}
+
+/** Upload and binding must agree. A mixed graph still has to satisfy every legacy manifest. */
+export function boardInputMode(steps: readonly (CollaborationDelivery | CollaborationPlanStep)[]): 'ordinary' | 'paths' | 'manifest' {
+  const sources = new Set(steps.filter(step => step.execution?.mode !== 'forEach' && isPathCollection(step.artifactPath))
+    .map(step => 'deliveryId' in step ? step.deliveryId : step.id));
+  const batches = steps.filter(step => step.execution?.mode === 'forEach');
+  if (!batches.length) { return 'ordinary'; }
+  return batches.every(step => step.dependsOn.length === 1 && sources.has(step.dependsOn[0]!)) ? 'paths' : 'manifest';
 }
 
 /** Only the source forms recognized by the desktop count. Instructions remain opaque text. */

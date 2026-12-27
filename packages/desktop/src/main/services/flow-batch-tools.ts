@@ -86,6 +86,14 @@ function manifestHost({ root, current, authorizeBatch }: Options): StandaloneBat
           const lifetime = AbortSignal.any([signal, listSignal]);
           const active = () => { lifetime.throwIfAborted(); check(current()); };
           active();
+          // A path receipt is already sealed by Core. Replaying it must never arm the
+          // old manifest tool or require the dispatcher's optional board adapter.
+          if (grant.input.kind === 'directory' && grant.input.ref.startsWith('paths-')) {
+            check(scope.toolCallId === `paths-${scope.sessionId}`);
+            const rows = await grant.listInputs(lifetime);
+            active();
+            return rows;
+          }
           const agent = await flowAgent(root, scope.assignedAgentId, 'dispatch');
           active();
           const rows = await grant.listInputs(lifetime);
@@ -153,7 +161,7 @@ function itemHost({ root, itemTool, current, authorizeItem, readManagedItemSessi
     const agent = await flowAgent(root, scope.assignedAgentId);
     const declared = candidatePairTools.filter(name => agent.allowed.has(name));
     const approved = declared.filter(name => !agent.disabled.has(name));
-    if (declared.length && (!approved.length || !agent.runtimeModule)) return null;
+    if (declared.length && (!approved.length || !agent.runtimeModule)) { return null; }
     const inputOnly = purpose === 'execute' && scope.toolCallId === 'session-input'
       || purpose === 'read' && scope.toolCallId === 'resume-input';
     if (scope.sessionResult) {
@@ -167,7 +175,9 @@ function itemHost({ root, itemTool, current, authorizeItem, readManagedItemSessi
     const { attempt, calls, agentBaseDir, dataRoot, signal } = request;
     try {
       const access = await authorize({ ...attempt, toolCallId: 'session-input' }, 'execute', signal);
-      if (!access || attempt.digest !== request.input.digest || access.grant.inputBytes !== request.input.bytes) return null;
+      // The session receives every member. Only the frozen first file identifies the source of the result.
+      if (!access || attempt.digest !== request.input.digest || access.grant.inputBytes !== request.input.bytes
+        || (access.grant.primaryName !== undefined && access.grant.primaryName !== request.input.displayName)) { return null; }
       const { agent, approved } = access;
       await agent.verifyWorkspace(dataRoot, agentBaseDir);
       // An undeclared or revoked terminal call must not select an earlier native export or a managed write.

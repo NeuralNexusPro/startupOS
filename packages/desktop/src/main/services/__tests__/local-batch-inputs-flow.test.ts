@@ -68,7 +68,7 @@ afterEach(async () => {
 type Step = [id: string, agent: string, upstream?: string, forEach?: boolean];
 async function launch(id: string, message = directory, steps: Step[] = [
   ['list', 'writer'], ['edit', 'writer', 'list', true],
-], files?: [name: string, text: string][]) {
+], files?: [name: string, text: string][], dispatchPath?: string) {
   const agents = [...new Set(steps.map(step => step[1]))].map(id => ({ id, agentType: 'assistant' as const }));
   for (const agent of agents) {
     const dir = path.join(root, 'agents', agent.id);
@@ -78,7 +78,7 @@ async function launch(id: string, message = directory, steps: Step[] = [
   await saveAgentCollaboration({
     id, name: id, status: 'draft', goal: '校对', finalDeliverable: '文档',
     deliveries: steps.map(([id, agentId, upstream, each]) => ({
-      id, agentId, title: id, artifactName: id, artifactPath: `output/${id}.json`,
+      id, agentId, title: id, artifactName: id, artifactPath: id === 'list' && dispatchPath ? dispatchPath : `output/${id}.json`,
       dependsOn: upstream ? [upstream] : [], externalInputs: upstream ? [] : ['文档'],
       criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '检查交付' }],
       requiresHitl: false, notificationConnectorIds: [],
@@ -113,12 +113,23 @@ async function claim(ledger: StandaloneRunLedger, delivery = 'list'): Promise<St
 }
 
 // Capture the real manifest via the Pi tool loop. Only the model, tool implementation and OS vault are stand-ins.
-async function materialize(ledger: StandaloneRunLedger) {
+async function materialize(ledger: StandaloneRunLedger, deliver?: (prompt: string) => Promise<void>) {
   const { agentManager } = await import('@originos/core/lib/features/agent/server');
   const { advanceStandaloneBoardRun } = await import('@originos/core/modules/collaboration-runtime/facade');
   const tools = await controlledTools(root, 0);
   vi.spyOn(agentManager, 'getAgent').mockImplementation(tools.getAgent);
-  vi.spyOn(agentManager, 'getOrCreateAgent').mockImplementation(tools.getOrCreateAgent);
+  vi.spyOn(agentManager, 'getOrCreateAgent').mockImplementation(async (sessionId, agentId) => {
+    const agent = await tools.getOrCreateAgent(sessionId, agentId);
+    if (deliver) {
+      const prompt = agent.prompt.bind(agent);
+      vi.spyOn(agent, 'prompt').mockImplementation(async task => {
+        if (typeof task !== 'string') throw new Error('缺少交付要求');
+        await deliver(task);
+        await prompt(task);
+      });
+    }
+    return agent;
+  });
   const { runId, scope: { definitionId } } = ledger;
   return advanceStandaloneBoardRun(store, { runId, definitionId }, root, {
     resolveIdentity: async item => ({
@@ -530,5 +541,113 @@ describe('ACB8-T4 运行绑定的清单输入', () => {
     const unavailable = inputs(sessionTool, { ...storage, isAsyncEncryptionAvailable: async () => false });
     expect(await unavailable.authorizeBatch(await claim(await launch('unavailable')), signal)).toBeNull();
     expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+});
+
+describe('ACB8-T5 桌面路径交付授权', () => {
+  it('路径交付在上游验收前不提供清单授权', async () => {
+    const scope = await claim(await launch('author', directory, undefined, undefined, 'parts/${index}.custom'));
+    expect(await api.authorizeBatch(scope, signal)).toBeNull();
+    expect(await api.authorizeBatch({ ...scope, toolCallId: `paths-${scope.sessionId}` }, signal)).toBeNull();
+  });
+
+  // The producer writes the test files. Core captures the real receipt, accepts the delivery,
+  // and confirms each claim. Never stub the ledger inspection used by Desktop authorization.
+  async function delivered(template: string, names: string[]) {
+    const initial = await launch('author', directory, [['list', 'writer'], ['edit', 'reader', 'list', true]], undefined, template);
+    let output = '';
+    const ledger = await materialize(initial, async prompt => {
+      output = prompt.match(/^本轮交付根目录：(.+)$/m)![1]!;
+      for (const name of names) {
+        await fs.mkdir(path.dirname(path.join(output, name)), { recursive: true });
+        await fs.writeFile(path.join(output, name), name);
+      }
+    });
+    const { scopes, dispatch, batch } = await itemScopes(ledger);
+    const run = getAgentCollaborationRunDirectory(initial.scope.definitionId, initial.runId, root);
+    return { dispatch, scopes, output, batch, ledgerFile: path.join(run, 'ledger.json') };
+  }
+
+  it('只按冻结顺序重放，不枚举消息目录，不要求旧批次、图纸格式或专用模块', async () => {
+    const names = ['parts/10.custom', 'parts/02.custom'];
+    const { dispatch, scopes, output, batch, ledgerFile } = await delivered('parts/${index}.custom', names);
+    await fs.writeFile(path.join(output, 'parts/03.custom'), 'added');
+    const enumerate = vi.spyOn(fs, 'opendir');
+    const service = inputs();
+    const grant = (await service.authorizeBatch(dispatch, signal))!;
+    expect(grant.input).toEqual(batch.source.input);
+    const listed = await grant.listInputs(signal);
+    expect(listed.map(row => row.displayName)).toEqual(['02.custom', '10.custom']);
+    expect(JSON.stringify(listed)).not.toContain(root);
+    expect(await service.authorizeItem(scopes[0]!, 'execute', signal)).toMatchObject({
+      inputRoot: path.join(output, 'parts'), primaryName: '02.custom', relativePath: '02.custom', inputBytes: names[1]!.length,
+    });
+    expect(await service.authorizeBatch({ ...dispatch, toolCallId: 'other' }, signal)).toBeNull();
+    expect(await service.authorizeBatch({ ...dispatch, userId: 'other' }, signal)).toBeNull();
+    expect(await inputs('other').authorizeBatch(dispatch, signal)).toBeNull();
+    expect(await inputs('other').authorizeItem(scopes[0]!, 'read', signal)).toBeNull();
+    expect(await inputs(sessionTool, { ...storage, isAsyncEncryptionAvailable: async () => false })
+      .authorizeBatch(dispatch, signal)).toBeNull();
+    expect(enumerate).not.toHaveBeenCalled();
+    expect(confirmDirectory).not.toHaveBeenCalled();
+    const ledger = await fs.readFile(ledgerFile, 'utf8');
+    await fs.writeFile(ledgerFile, ledger.replace('parts/${index}.custom', 'parts/0${index}.custom'));
+    expect(await service.authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(grant.listInputs(signal)).rejects.toThrow();
+    expect(await service.authorizeItem(scopes[0]!, 'submit', signal)).toBeNull();
+  });
+
+  it('目录组只给已确认的对应子项，成员替换后撤销批次及各用途授权', async () => {
+    const { dispatch, scopes, output } = await delivered('models/${index}/', ['models/1/a', 'models/1/b', 'models/2/a']);
+    const a = scopes[0]!;
+    const b = scopes[1]!;
+    const grant = (await api.authorizeBatch(dispatch, signal))!;
+    const item = await inputs().authorizeItem(a, 'execute', signal);
+    expect(item).toMatchObject({
+      inputRoot: path.join(output, 'models/1'), primaryName: 'a', relativePath: 'a',
+      additionalFiles: [{ relativePath: 'b', displayName: 'b', bytes: 10, digest: sha('models/1/b') }],
+    });
+    expect((await api.authorizeItem(b, 'execute', signal))!.additionalFiles).toBeUndefined();
+    for (const patch of [
+      { itemId: b.itemId }, { sessionId: b.sessionId }, { claimOperationId: b.claimOperationId },
+      { userId: 'other' }, { assignedAgentId: 'writer' }, { executionMode: undefined },
+      { sourceKey: b.sourceKey, digest: b.digest, inputRef: b.inputRef }, { manifestDigest: sha('wrong') },
+    ]) { expect(await api.authorizeItem({ ...a, ...patch }, 'execute', signal)).toBeNull(); }
+    const extra = path.join(output, 'models/1/b');
+    await fs.rename(extra, `${extra}.original`);
+    await fs.writeFile(extra, 'models/1/b');
+    for (const purpose of ['execute', 'read', 'submit'] as const) {
+      expect(await inputs().authorizeItem(a, purpose, signal)).toBeNull();
+      expect(await inputs().authorizeItem(b, purpose, signal)).toMatchObject({ inputRoot: path.join(output, 'models/2') });
+    }
+    expect(await inputs().authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(grant.listInputs(signal)).rejects.toThrow();
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  });
+
+  it('已验收后缺少一组的辅助文件只阻止该项授权和整批重放，其他组仍可独立读取', async () => {
+    const { dispatch, scopes, output } = await delivered('交付-${index}/', [
+      '交付-2/a', '交付-2/sub/extra', '交付-10/a', '交付-10/sub/extra',
+    ]);
+    const batch = (await api.authorizeBatch(dispatch, signal))!;
+    await fs.unlink(path.join(output, '交付-2/sub/extra'));
+    const service = inputs();
+    const stat = vi.spyOn(fs, 'lstat');
+    for (const purpose of ['execute', 'submit', 'read'] as const) {
+      expect(await service.authorizeItem(scopes[0]!, purpose, signal)).toBeNull();
+      stat.mockClear();
+      const grant = await service.authorizeItem(scopes[1]!, purpose, signal);
+      const inspected = stat.mock.calls.map(([file]) => file);
+      expect(inspected).toContain(path.join(output, '交付-10/sub/extra'));
+      expect(inspected).not.toContain(path.join(output, '交付-2'));
+      expect(grant).toMatchObject({
+        scope: scopes[1], inputRoot: path.join(output, '交付-10'), relativePath: 'a',
+        additionalFiles: [{ relativePath: 'sub/extra', digest: sha('交付-10/sub/extra') }],
+      });
+      expect(await fs.readFile(path.join(grant!.inputRoot, grant!.additionalFiles![0]!.relativePath), 'utf8'))
+        .toBe('交付-10/sub/extra');
+    }
+    expect(await service.authorizeBatch(dispatch, signal)).toBeNull();
+    await expect(batch.listInputs(signal)).rejects.toThrow();
   });
 });

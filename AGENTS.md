@@ -1,7 +1,7 @@
 # OriginOS 架构规约 (AGENTS.md)
 
-**版本：** 2.6.47
-**日期：** 2026-12-26
+**版本：** 2.6.48
+**日期：** 2026-12-27
 **状态：** 强制执行
 
 > **单一事实源声明：** 本文件是 OriginOS 唯一的架构规约。根目录 `CLAUDE.md` 仅为工具兼容指针（内容为 `@AGENTS.md` 导入），不承载任何规约内容。历史版本（≤ 2.6.2）中与本文冲突的描述一律以本文为准。
@@ -679,12 +679,13 @@ CognitiveManager
 看板会话发起的独立协作（ACB.5）经 `@originos/core/modules/collaboration-runtime/facade` 的 `launchStandaloneBoardRun`、`findStandaloneBoardRun` 和 `advanceStandaloneBoardRun` 受理、定位和推进。普通项目继续使用原 Supervisor 会话。
 
 - `data/agent-collaborations/.board-requests/<requestId>.json` 仅持久化请求摘要和运行定位；按请求 ID 幂等，不存任务正文或进度。单次要求放在 `<definitionId>/runs/<runId>/binding.json` 的可选 `boardRequest`，不改写发布快照和冻结计划。
-- 从看板发送多份附件（ACB5-T2）时，使用共享聊天输入框逐份向本机同源接口上传。Core 按已发布协作和版本核对暂存文件，将有序回执纳入请求摘要与运行绑定，运行输入保存到该运行的 `inputs/`。纯文字保留旧摘要。客户端不传本机路径作为附件引用，浏览器存储、发起命令和请求索引不保存文件字节。普通首步按授权读取本次输入。批量清单只核对绑定的附件，不混用目录、历史批次或散落文件，逐项会话只取得本项文件。
+- 从看板发送多份附件（ACB5-T2）时，使用共享聊天输入框逐份向本机同源接口上传。Core 按已发布协作和版本核对暂存文件，将有序回执纳入请求摘要与运行绑定，运行输入保存到该运行的 `inputs/`。纯文字保留旧摘要。客户端不传本机路径作为附件引用，浏览器存储、发起命令和请求索引不保存文件字节。普通首步按授权读取本次输入。旧批量清单只核对绑定的附件，不混用目录、历史批次或散落文件。使用交付物路径模板时，上传文件与上游产出的项数相互独立。逐项会话只取得本项获准的文件。
 - 单次交付按认领操作登记 `workerAttempts`。预期会话号只用于启动核对，确认后仍需验证访问权限和会话归属。失败或重试保留旧尝试，禁止用看板运行号代替执行会话号。见 [ACB.6 架构](docs/specs/epic-ACB/story-ACB.6/architecture.md)。
 - 会话文件的可选 `workerHistory` 仅存有界公开事件，禁止作为提示或执行状态来源。宿主验证访问者及运行权限后调用 `readStandaloneWorkerSession`，由运行门面反查已确认的尝试并核对历史归属。调用者不得指定真实会话或传入工具回执。Web 限本机同源访问，桌面使用只读专用 IPC 并校验窗口主框架，禁止从通用 IPC 调用。
 - 分发清单仅接纳经宿主授权且由指定工具在本次 Worker 会话内产生的结构化回执。首次提交验证实时捕获来源，重启核对原尝试与证据摘要。分发工具只能提交清单，禁止同时派发前台队列。见 [ACB.8 架构](docs/specs/epic-ACB/story-ACB.8/architecture.md)。
 - Web 旧运行接口只返回公开的计划、状态、验收与结果字段。`operations` 始终返回空数组，只有运行中的交付保留当前 `claimOperationId` 供恢复使用。不得返回会话号、尝试历史或内部确认操作，执行报错与看板失败详情同样隐藏会话标识。
-- 只有受信宿主注入 `standaloneBatchHost` 才可执行清单分发。验收成功与 `StandaloneBatch.items` 写入同一版账本，保持顶层工作项数不变。逐项父节点不持有普通 Worker 租约。重启按冻结计划复核原始清单、尝试、验收和证据，不重新扫描输入目录。公开证据引用不得包含会话号。
+- 按需并发节点的直接上游可在 `artifactPath` 中使用一个 `${index}` 指代数字编号。前后缀与父目录为字面量，末尾斜线表示一个目录整体交给一个会话。上游使用普通会话在本次尝试专属范围内交付。宿主按已发布的路径模板匹配，冻结文件身份、版本与顺序。只在验收通过后派发，每个匹配结果对应一项。禁止加载旧尝试的残留文件或根据文字推断授权，重放不得重新枚举以增减子项。详见 [ACB8-T5](docs/specs/epic-ACB/story-ACB.8/architecture.md)。
+- 只有受信宿主注入 `standaloneBatchHost` 才可执行清单分发。验收成功与 `StandaloneBatch.items` 写入同一版账本，保持顶层工作项数不变。逐项父节点不持有普通 Worker 租约。重启按冻结计划复核冻结的交付项、尝试、验收和证据，不重新扫描输入目录。公开证据引用不得包含会话号。
 - 逐项产物通过 `CollaborationExecutionStore.submitStandaloneItemResult` 绑定到已确认的子项尝试，整组引用、证据和操作在同一版账本发布。首次提交须验证实时工具回执、执行权和文件来源。查看端只传定位和文件引用。宿主通过 `standaloneItemAccess` 重新授权，使用 `readStandaloneItemResult` 核验整组，用 `readStandaloneItemFile` 读取单份已核验快照。不得用目录残留或历史尝试替代当前交付。
 - 协作账本通过 `FileCollaborationMutationLock` 独占 `data/.collaboration-locks/<key>.lock/` 目录。持有者仅移除自己的唯一标记和空目录。等待超时只报告写入冲突，禁止按路径年龄删除现存的锁文件、目录或标记。获取文件锁的等待时限不限制 Worker 执行时长。
 - 子项认领统一调用 Core 的 `claimStandaloneItems`。宿主注入 `standaloneBatchHost` 与 `standaloneItemHost`，以运行和工作项的预期版本参与竞争。按冻结上限扣除正在执行和失联的子项，再受宿主剩余容量限制。只有本次新增的认领允许在锁外启动 Worker。回写按持有者、尝试、子项版本和租约复核，通过 `submitStandaloneItemResult` 提交产物或用 `recordStandaloneItemIssue` 记录异常。过期和失联均不能证明 Worker 已停止。
@@ -1327,7 +1328,9 @@ git worktree add ../startupos-add-agent-task-runtime-task-2 \
 
 ---
 
-**最后更新：** 2026-12-26（v2.6.47，明确看板发起时附件的归属、重放和逐项读取边界）
+**最后更新：** 2026-12-27（v2.6.48，规定交付物路径模板、逐项文件分组与重放边界）
+
+**历史更新：** 2026-12-26（v2.6.47，明确看板发起时附件的归属、重放和逐项读取边界）
 
 **历史更新：** 2026-12-26（v2.6.46，明确工作流 JSON 的可移植字段与新草稿导入规则）
 

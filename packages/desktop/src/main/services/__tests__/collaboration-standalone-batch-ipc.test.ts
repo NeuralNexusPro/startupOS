@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Type } from '@sinclair/typebox';
-import type { AssistantMessageEventStream } from '@originos/pi-agent-adapter/ai';
+import type { AssistantMessageEventStream, Context } from '@originos/pi-agent-adapter/ai';
 import type { BrowserWindow } from 'electron';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -1697,24 +1697,25 @@ describe('ACB8-T4 主进程自动安装', () => {
     return options;
   }
 
-  async function publishNotes(id: string, downstream: boolean) {
+  async function publishNotes(id: string, downstream: boolean, grouped?: { artifactPath: string; requiresHitl: boolean }) {
     const agentId = 'writer';
     const base = path.join(root, 'agents', agentId);
     await mkdir(base, { recursive: true });
     await writeFile(path.join(base, 'Agent.md'), '---\nagentType: assistant\n---\n校对文稿');
-    const deliveries = ['list', 'edit', ...(downstream ? ['review'] : [])];
+    const deliveries = [grouped ? 'group' : 'list', 'edit', ...(downstream ? ['review'] : [])];
     await feature.saveAgentCollaboration({
       id, name: id, goal: '校对', status: 'draft', finalDeliverable: '文稿',
       deliveries: deliveries.map((name, i) => ({
-        id: name, agentId, title: name, artifactName: name,
+        id: name, agentId: i === 0 && grouped ? 'dispatcher' : agentId, title: name, artifactName: name,
         externalInputs: i ? [] : ['文档'], dependsOn: i ? [deliveries[i - 1]!] : [],
         notificationConnectorIds: [],
-        ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency: downstream ? 2 : 1 } } : {}),
+        ...(i === 1 ? { execution: { mode: 'forEach' as const, maxConcurrency: downstream || grouped ? 2 : 1 } } : {}),
         ...(i === 2 ? {
           requiresHitl: true, approverName: '编辑',
           criteria: [{ id: 'check', check: 'human' as const, description: '复核集合' }],
         } : {
-          requiresHitl: false, artifactPath: i ? 'output/notes.md' : 'output/list.json',
+          artifactPath: i ? 'output/notes.md' : grouped?.artifactPath ?? 'output/list.json',
+          ...(i === 0 && grouped?.requiresHitl ? { requiresHitl: true, approverName: '编辑' } : { requiresHitl: false }),
           criteria: [{ id: 'check', check: 'artifact_exists' as const, description: '核验文件' }],
         }),
       })),
@@ -1734,19 +1735,38 @@ describe('ACB8-T4 主进程自动安装', () => {
     return directory;
   }
 
-  // Stub only the model stream. Pi executes the real manifest, isolated file tools and downstream reader.
-  async function noteModel({ stopAfterFirstRead = false } = {}) {
+  type ToolReply = Extract<Context['messages'][number], { role: 'toolResult' }>;
+  // Stub only the model stream. Pi executes the real tools in each session.
+  async function noteStream(select: (context: Context, prior: ToolReply[]) => { name: string; arguments: object } | undefined) {
     const { agentManager } = await import('@originos/core/lib/features/agent/server');
     const { getModel, streamSimple } = await import('@originos/pi-agent-adapter/ai');
     cleanup.push(async () => { agentManager.destroyAll(); });
     vi.stubEnv('ANTHROPIC_API_KEY', 'test-fixture');
     vi.mocked(getModel).mockImplementation(() => { throw new Error('synthetic model'); });
+    return vi.mocked(streamSimple).mockImplementation((model, context) => {
+      const prior = context.messages.filter(message => message.role === 'toolResult');
+      const next = select(context, prior);
+      const message = {
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), role: 'assistant',
+        stopReason: next ? 'toolUse' : 'stop', content: next
+          ? [{ type: 'toolCall', id: 'notes-' + prior.length, ...next }]
+          : [{ type: 'text', text: '已核对' }],
+        usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      return {
+        async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; },
+        result: async () => message,
+      } as unknown as AssistantMessageEventStream;
+    });
+  }
+
+  async function noteModel({ stopAfterFirstRead = false } = {}) {
     const calls: string[] = [];
     const collections: unknown[] = [];
     const results: unknown[] = [];
     const items: { prompt: string; tools: Set<string> }[] = [];
-    vi.mocked(streamSimple).mockImplementation((model, context) => {
-      const prior = context.messages.filter(message => message.role === 'toolResult');
+    await noteStream((context, prior) => {
       const tools = new Set(context.tools?.map(tool => tool.name));
       const input = JSON.stringify(prior[0]?.content ?? '').includes('原文B') ? 'B' : 'A';
       const filePath = 'output/notes.md';
@@ -1768,18 +1788,7 @@ describe('ACB8-T4 主进程自动安装', () => {
       if (previous?.toolName.endsWith('_file')) results.push(previous.details);
       if (prior[0]?.toolName === collection) collections.push(prior[0].details);
       if (next) calls.push(next.name);
-      const message = {
-        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), role: 'assistant',
-        stopReason: next ? 'toolUse' : 'stop', content: next
-          ? [{ type: 'toolCall', id: 'notes-' + prior.length, ...next }]
-          : [{ type: 'text', text: '已核对' }],
-        usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, totalTokens: 2,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-      };
-      return {
-        async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; },
-        result: async () => message,
-      } as unknown as AssistantMessageEventStream;
+      return next;
     });
     return { calls, results, collections, items };
   }
@@ -1885,6 +1894,173 @@ describe('ACB8-T4 主进程自动安装', () => {
     expect(confirmDirectory).not.toHaveBeenCalled();
   }, 30000);
 
+  async function downloadNote(query: StandaloneDeliverablesQuery) {
+    const read = (command: unknown) =>
+      (handlers.get(IPC.COLLAB_DELIVERABLES_READ) as Handler<StandaloneDeliverablesReply>)(desktop.home.event(), command);
+    const list = await read({ action: 'list', query });
+    if (list.status === 'unavailable') return list;
+    if (!('files' in list)) throw new Error('缺少交付');
+    expect(list.files[0]!.displayName).toBe('notes.md');
+    return read({ action: 'file', query: { ...query, ref: list.files[0]!.ref, purpose: 'download' } });
+  }
+
+  async function groupedNotes(definitionId: string, requiresHitl: boolean, pdf?: Buffer) {
+    const confirmDirectory = vi.fn(async () => false);
+    const grant = await restart(await localOptions(confirmDirectory));
+    const artifactPath = '资料-${index}/';
+    await publishNotes(definitionId, false, { artifactPath, requiresHitl });
+    const file = await feature.stageBoardAttachment({
+      definitionId, version: 1, name: pdf ? '原件.pdf' : '原件.txt', bytes: pdf ?? Buffer.from('仅供整理的原稿'),
+    }, root);
+    const request = { ...launch(definitionId), message: '按主题整理并校对', attachments: [file] } satisfies StandaloneBatchCommand;
+    const runId = 'run-board-' + request.requestId;
+    const run = feature.getAgentCollaborationRunDirectory(definitionId, runId, root);
+    const original = path.join(run, 'inputs', feature.boardAttachmentFileName(file));
+    const sessions: { prompt: string; tools: string[]; replies: ToolReply[] }[] = [];
+    const write = (filePath: string, content: string) => ({ name: 'write_file', arguments: { filePath, content } });
+    const read = (filePath: string) => ({ name: 'read_file', arguments: { filePath } });
+    let directory = '';
+    const model = await noteStream((context, prior) => {
+      // The session context may itself be a user message before the actual task.
+      const messages = context.messages.filter(m => m.role === 'user');
+      const content = messages.at(-1)?.content;
+      const task = typeof content === 'string' ? content : content?.find(part => part.type === 'text')?.text ?? '';
+      const tools = context.tools?.map(tool => tool.name) ?? [];
+      const source = tools.includes('read_board_attachment');
+      if (source) directory = /^本轮交付根目录：(.+)$/m.exec(task)?.[1] ?? '';
+      const sibling = task.includes('side.txt') ? '资料-10' : '资料-002';
+      const edited = prior.slice(0, 2).flatMap(reply => {
+        const result: unknown = reply.details;
+        return result && typeof result === 'object' && 'content' in result && typeof result.content === 'string'
+          ? [result.content.replace(/^\d+\t/, '')] : [];
+      }).join('\n');
+      const script = source ? [
+        { name: 'read_board_attachment', arguments: { number: 1 } },
+        write('资料-10/memo.txt', '第十组正文'), write('资料-002/memo.txt', '第二组正文'),
+        pdf ? { name: 'copy_board_attachment', arguments: { number: 1, relativePath: '资料-002/side.pdf' } }
+          : write('资料-002/side.txt', '第二组补充'),
+      ] : [
+        read('memo.txt'), read('side.txt'), read(path.join(directory, sibling, 'memo.txt')), read(original),
+        write('output/notes.md', edited),
+      ];
+      const next = script[prior.length];
+      if (!next) sessions.push({ prompt: JSON.stringify([context.systemPrompt, messages]), tools, replies: prior });
+      return next;
+    });
+    const accepted = await desktop.dispatch(request);
+    expect(accepted).toEqual({ status: 'accepted', definitionId, runId, definitionVersion: 1 });
+    await grant.drain();
+    const { ledger, binding } = await reader.inspectStandaloneRunWithBinding(definitionId, runId);
+    expect(binding.boardRequest?.attachments).toEqual([file]);
+    expect(ledger.workItems[0]?.status, ledger.workItems[0]?.failureReason).toBe(requiresHitl ? 'waiting_hitl' : 'completed');
+    const source = sessions[0]!;
+    expect(source.prompt).toContain(artifactPath);
+    expect(source.prompt).toContain(request.message);
+    expect(source.tools).not.toContain('submit_flow_manifest_v1');
+    expect(source.replies.map(reply => reply.toolName)).toEqual([
+      'read_board_attachment', 'write_file', 'write_file', pdf ? 'copy_board_attachment' : 'write_file',
+    ]);
+    expect(JSON.stringify(source.replies[0]?.content)).toContain(pdf?.toString('base64') ?? '仅供整理的原稿');
+    expect(directory.startsWith(path.join(run, 'artifacts') + path.sep)).toBe(true);
+    if (requiresHitl) {
+      expect(ledger.workItems[1]!.batch).toBeUndefined();
+      expect(sessions).toHaveLength(1);
+    }
+    const approve = {
+      action: 'decide', decision: 'approve', definitionId, runId, workItemId: ledger.workItems[0]!.id,
+      expectedRunRevision: ledger.revision, expectedWorkItemRevision: ledger.workItems[0]!.revision, operationId: randomUUID(),
+    } satisfies StandaloneBatchCommand;
+    return { request, accepted, runId, run, ledger, approve, directory, sessions, model, confirmDirectory, grant };
+  }
+
+  it.each([false, true])('ACB8-T5 C14/C15 一份原稿按编号交接两组，独立会话只读本组，重启不扩项或重跑（审批 %s）', async review => {
+    const definitionId = review ? 'review-groups' : 'groups';
+    const f = await groupedNotes(definitionId, review);
+    const { runId, directory, request, accepted, confirmDirectory } = f;
+    await mkdir(path.join(directory, '资料-3'));
+    await writeFile(path.join(directory, '资料-3/memo.txt'), '迟到的新组');
+    await writeFile(path.join(directory, '资料-10/side.txt'), '迟到的补充');
+    if (review) {
+      const pending = await restart(await localOptions(confirmDirectory));
+      await pending.drain();
+      expect(await reader.inspectStandaloneRun(definitionId, runId)).toEqual(f.ledger);
+      expect(await desktop.dispatch(f.approve)).toEqual(accepted);
+      expect(await desktop.dispatch(advance(runId, definitionId))).toEqual(accepted);
+      await pending.drain();
+    }
+    const ledger = await reader.inspectStandaloneRun(definitionId, runId);
+    expect(ledger.status).toBe('completed');
+    expect(ledger.workItems.map(item => item.assignedAgentId)).toEqual(['dispatcher', 'writer']);
+    expect(ledger.workItems[1]!.execution).toEqual({ mode: 'forEach', maxConcurrency: 2 });
+    expect(rows(ledger)).toMatchObject([
+      { ordinal: 1, displayName: '资料-002', status: 'submitted' }, { ordinal: 2, displayName: '资料-10', status: 'submitted' },
+    ]);
+    expect(f.sessions).toHaveLength(3);
+    const count = f.model.mock.calls.length;
+    const fresh = await restart(await localOptions(confirmDirectory));
+    expect(await desktop.dispatch(request)).toEqual(accepted);
+    await fresh.drain();
+    expect(await reader.inspectStandaloneRun(definitionId, runId)).toEqual(ledger);
+    const sessionIds = new Set<string>();
+    for (const [i, row] of rows(ledger).entries()) {
+      const memo = i ? '第十组正文' : '第二组正文';
+      const session = f.sessions.slice(1).find(s => s.prompt.includes('side.txt') === (i === 0))!;
+      expect(session.prompt).toContain('memo.txt');
+      expect(session.prompt).not.toMatch(/原件\.txt|仅供整理的原稿/);
+      expect(session.prompt).not.toContain(i ? '资料-002' : '资料-10');
+      expect(session.tools).not.toContain('read_board_attachment');
+      expect(session.tools).not.toContain('copy_board_attachment');
+      expect(session.replies.map(reply => reply.details)).toMatchObject([
+        { success: true, content: expect.stringContaining(memo) },
+        i ? { success: false } : { success: true, content: expect.stringContaining('第二组补充') },
+        { success: false, error: 'Invalid item path' }, { success: false, error: 'Invalid item path' }, { success: true },
+      ]);
+      expect(row.workerAttempts).toHaveLength(1);
+      const receipt = row.workerAttempts![0]!.submission!.receipt;
+      expect(receipt.source).toMatchObject({ executionMode: 'agent-session-v1', sessionResult: { toolName: 'write_file' } });
+      sessionIds.add(receipt.source.sessionId);
+      const file = await downloadNote({ definitionId, runId, itemId: row.itemId, workItemId: row.workItemId });
+      const edited = memo + (i ? '' : '\n第二组补充');
+      expect(file).toMatchObject({ status: 'available', bytes: new Uint8Array(Buffer.from(edited)) });
+    }
+    expect(sessionIds.size).toBe(2);
+    expect(f.model).toHaveBeenCalledTimes(count);
+    expect(confirmDirectory).not.toHaveBeenCalled();
+  }, 30000);
+
+  it('ACB8-T5 C15 重启后删除一组的补充文件，另一组仍可下载已交付的文稿且不重跑', async () => {
+    const definitionId = 'missing-group-member';
+    const { ledger, runId, directory, model, confirmDirectory } = await groupedNotes(definitionId, false);
+    expect(ledger.status).toBe('completed');
+    const [group002, group10] = rows(ledger).map(({ workItemId, itemId }) => ({ definitionId, runId, workItemId, itemId }));
+    const calls = model.mock.calls.length;
+    const fresh = await restart(await localOptions(confirmDirectory));
+    await fresh.drain();
+    const note = (text: string) => ({ status: 'available', bytes: new Uint8Array(Buffer.from(text)) });
+    expect(await downloadNote(group002!)).toMatchObject(note('第二组正文\n第二组补充'));
+    expect(await downloadNote(group10!)).toMatchObject(note('第十组正文'));
+
+    await rm(path.join(directory, '资料-002/side.txt'));
+    expect(await downloadNote(group002!)).toEqual({ status: 'unavailable' });
+    const remaining = await downloadNote(group10!);
+    await fresh.drain();
+    expect(model).toHaveBeenCalledTimes(calls);
+    expect(remaining).toMatchObject(note('第十组正文'));
+  }, 30000);
+
+  it('ACB8-T5 C15 二进制附件原样交付，审批前同长替换非首件后拒绝拆项', async () => {
+    const pdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0, 255, 128])]);
+    const f = await groupedNotes('replaced-group', true, pdf);
+    const target = path.join(f.directory, '资料-002/side.pdf');
+    expect(await readFile(target)).toEqual(pdf);
+    await writeFile(target, Buffer.alloc(pdf.length));
+    expect(await desktop.dispatch(f.approve)).toEqual(conflict);
+    await f.grant.drain();
+    expect(JSON.parse(await readFile(path.join(f.run, 'ledger.json'), 'utf8'))).toEqual(f.ledger);
+    expect(f.sessions).toHaveLength(1);
+    expect(f.confirmDirectory).not.toHaveBeenCalled();
+  }, 30000);
+
   it('C10/C12 首项只读后正常结束可重试，自动补位，重启后仅重试首项', async () => {
     const { calls, results } = await noteModel({ stopAfterFirstRead: true });
     const { ledger, capacity, read } = await runNotes('notes-retry', await documents());
@@ -1980,16 +2156,10 @@ describe('ACB8-T4 主进程自动安装', () => {
       definitionId: 'notes', runId: done.runId, dispatchAgentId: 'writer', itemAgentIds: ['writer'], maxDepth: 1,
     }));
     expect(rows(done)).toHaveLength(2);
-    const read = (command: unknown) =>
-      (handlers.get(IPC.COLLAB_DELIVERABLES_READ) as Handler<StandaloneDeliverablesReply>)(desktop.home.event(), command);
     for (const [index, row] of rows(done).entries()) {
       const receipt = row.workerAttempts![0]!.submission!.receipt;
       expect(receipt.source).toMatchObject({ toolName: 'flow_item_session_v1', sessionResult: { toolName: 'edit_file' } });
-      const query = { definitionId: 'notes', runId: done.runId, itemId: row.itemId, workItemId: row.workItemId };
-      const list = await read({ action: 'list', query });
-      if (!('files' in list)) throw new Error('缺少交付');
-      expect(list.files[0]!.displayName).toBe('notes.md');
-      const file = await read({ action: 'file', query: { ...query, ref: list.files[0]!.ref, purpose: 'download' } });
+      const file = await downloadNote({ definitionId: 'notes', runId: done.runId, itemId: row.itemId, workItemId: row.workItemId });
       expect(file).toMatchObject({ status: 'available', bytes: new Uint8Array(Buffer.from((index ? 'B' : 'A') + ' 终稿')) });
     }
     await publishNotes('with-review', true);

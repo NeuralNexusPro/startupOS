@@ -207,7 +207,8 @@ export async function runItemSession(request: {
     },
   });
   const checkIdleSession = async () => {
-    await assertCurrent();
+    // Keep both the source grants and every staged copy pinned while the native reader runs.
+    await session.assertCurrent();
     check(events?.drained && agentManager.getAgent(sessionId) === session.agent && !session.agent.isBusy());
   };
   const runtime: Runtime = { root, session, active: true };
